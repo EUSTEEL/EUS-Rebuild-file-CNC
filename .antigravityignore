@@ -1,0 +1,11 @@
+node_modules/
+dist/
+build/
+.git/
+*.log
+*.dxf
+*.cnc
+*.nc
+*.pdf
+*.xlsx
+!tests/fixtures/**

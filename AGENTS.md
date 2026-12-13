@@ -18,6 +18,7 @@
 
 ### 4. Kỷ luật Remote Workbench & Kiểm chứng
 - Trước khi báo hoàn thành bất kỳ đợt nào, bắt buộc chạy test tự động và `npm run build` sạch lỗi (ưu tiên chạy `/eus-verify`).
+- Tối đa 2 vòng tự sửa nếu gặp lỗi build/test; nếu vẫn fail thì dừng lại báo nguyên nhân gốc, không tự đoán mò sửa tiếp.
 - Khi cần xem trước giao diện trên Remote Workbench, khởi chạy dev/static server trực tiếp từ phiên chat để hiện thẻ Live Preview.
 - Không tự ý chạy `git push --force` hoặc xóa lịch sử nhánh chính.
 
