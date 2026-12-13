@@ -25,7 +25,7 @@
 - Mọi thay đổi trong `src/core/` bắt buộc khóa sai số bằng unit test / Golden Test trong `tests/fixtures/` trước khi nối UI.
 
 ## 4. Trạng thái các Đợt
-- **Đợt 0 (Hoàn thành):** Khởi tạo repo Vite + React JS + Vitest, dựng khung 3 lớp, vỏ giao diện 3 cột tối giản tiếng Việt (chưa viết logic nghiệp vụ), thư mục `tests/fixtures/`, cập nhật `AGENTS.md` Phần B và khởi tạo `SYNC_FOR_GEMINI.md`.
+- **Đợt 0 (Hoàn thành — commit `4dd680e` trên `main`):** Khởi tạo repo Vite + React JS + Vitest, dựng khung 3 lớp, vỏ giao diện 3 cột tối giản tiếng Việt (chưa viết logic nghiệp vụ), thư mục `tests/fixtures/`, cập nhật `AGENTS.md` Phần B và khởi tạo `SYNC_FOR_GEMINI.md`.
 - **Kiểm chứng:** `npm test` (Pass 3/3 test mẫu) và `npm run build` (sạch lỗi).
 - **Tồn đọng:** Chưa nạp file mẫu thật `.CNC`/`.PDF` vào `tests/fixtures/` và chưa cài logic nghiệp vụ.
 
