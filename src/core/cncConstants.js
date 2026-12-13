@@ -10,12 +10,25 @@ export const CNC_GUARDRAILS = Object.freeze({
   MIN_REMNANT_GAP_MM: 4,
   /** Bước băm xương tiêu chuẩn (mm). */
   SKELETON_CHOP_MM: 500,
-  /** Các chế độ cắt hỗ trợ so sánh quãng đường (người dùng phải chọn tường minh). */
+  /** Chế độ cắt hỗ trợ so sánh quãng đường (người dùng phải chọn tường minh). */
   CUT_MODES: Object.freeze([
     { id: 'standard', label: 'Tiêu chuẩn (giữ thứ tự gốc)' },
     { id: 'shortest_path', label: 'Tối ưu quãng đường chạy không tải' },
     { id: 'chop_skeleton', label: 'Cắt kèm băm xương 500mm' },
   ]),
+  /** Khổ tôn chuẩn trục Y mặc định (mm). */
+  DEFAULT_MAX_Y_MM: 1200,
+  /** Giới hạn chốt phụ trục X mặc định (mm). */
+  DEFAULT_MAX_X_MM: 6100,
+  /** Thông số mặc định cho bù đường Rip Cut theo Edge Seek Y. */
+  RIP_CUT_DEFAULTS: Object.freeze({
+    ACTUAL_SHEET_WIDTH_MIN_MM: 1203,
+    ACTUAL_SHEET_WIDTH_MAX_MM: 1206,
+    ACTUAL_SHEET_WIDTH_DEFAULT_MM: 1205,
+    EDGE_SEEK_OFFSET_Y_MM: 2,
+    OVERCUT_MM: 1,
+    CLAMP_Y_TO_ZERO: true,
+  }),
 });
 
 /**
