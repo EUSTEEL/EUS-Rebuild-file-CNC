@@ -29,8 +29,18 @@
 
 ## Phần B — Đặc thù riêng của dự án này
 
-- **Tên dự án & Nhóm:** `EUS-Rebuild-file-CNC` — thuộc họ *Kỹ thuật CAD/CNC*.
-- **File đồng bộ:** `SYNC_FOR_GEMINI.md` *(chưa khởi tạo — repo mới)*.
-- **Bản đồ file lõi:** *(Chưa có mã nguồn — sẽ cập nhật 3–6 file lõi sau khi khởi tạo cấu trúc `core/`, `services/`, `components/`).*
-- **Rào chắn nghiệp vụ bất biến:** *(Chưa có — sẽ bổ sung các quy tắc bất biến cho parser/rebuilder file `.CNC` khi chốt đặc tả kỹ thuật).*
-- **Lệnh kiểm chứng chuẩn:** `npm test` và `npm run build` *(sẽ xác nhận lại sau khi khởi tạo `package.json`)*.
+- **Tên dự án & Nhóm:** `EUS-Rebuild-file-CNC` — thuộc họ *Kỹ thuật CAD/CNC* (xử lý hậu kỳ file `.CNC` SeYoung/Bodor và tách trang `.PDF` CAMduct; Vite + React JS + Vitest, deploy GitHub Pages / Cloudflare Pages).
+- **File đồng bộ:** `SYNC_FOR_GEMINI.md`.
+- **Bản đồ thư mục & file lõi:**
+  - `src/core/cncConstants.js`, `src/core/index.js` — Lõi thuần JS (hằng số rào chắn kỹ thuật, chuẩn hóa tọa độ, sau này chứa parser/rebuilder `.CNC` và tối ưu đường cắt; không phụ thuộc DOM/React).
+  - `src/services/fileService.js` — Lớp dịch vụ I/O đọc/xuất file `.CNC` và tách trang `.PDF`.
+  - `src/App.jsx`, `src/components/SheetListPanel.jsx`, `src/components/CadCanvasPanel.jsx`, `src/components/ParametersPanel.jsx` — Lớp giao diện vỏ 3 cột tiếng Việt (`Danh sách tấm | Canvas CAD 2D + Mô phỏng | Bảng thông số`).
+  - `tests/core/cncConstants.test.js`, `tests/fixtures/` — Bộ unit test Vitest và thư mục chứa file mẫu thật `.CNC`/`.PDF` cho Golden Test.
+- **Rào chắn nghiệp vụ bất biến:**
+  1. **Chuẩn tọa độ SeYoung:** Mọi tọa độ xuất cho SeYoung bắt buộc định dạng đúng **1 chữ số thập phân** (không phát sinh `-0.0`).
+  2. **Khe tôn thừa:** Khoảng cách an toàn với phần tôn thừa bắt buộc **`>= 4mm`**.
+  3. **Băm xương:** Bước băm xương tiêu chuẩn cố định **`500mm`**.
+  4. **Đa chế độ cắt:** Hỗ trợ nhiều chế độ cắt và bắt buộc có **so sánh quãng đường** (tổng quãng đường / chạy không tải) giữa các chế độ; người dùng phải chọn tường minh.
+  5. **Tách trang PDF CAMduct:** Tách và gom trang `.PDF` CAMduct theo **loại tôn / độ dày** chính xác, không trộn vật liệu.
+- **Lệnh kiểm chứng chuẩn:** `npm test` (Vitest) và `npm run build` (Vite).
+

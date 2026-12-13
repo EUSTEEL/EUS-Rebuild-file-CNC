@@ -1,0 +1,22 @@
+import { describe, expect, it } from 'vitest';
+import { CNC_GUARDRAILS, formatSeYoungCoord } from '../../src/core/index.js';
+
+describe('CNC_GUARDRAILS (Đợt 0 — Rào chắn bất biến)', () => {
+  it('khóa đúng các hằng số kỹ thuật cốt lõi', () => {
+    expect(CNC_GUARDRAILS.SEYOUNG_DECIMALS).toBe(1);
+    expect(CNC_GUARDRAILS.MIN_REMNANT_GAP_MM).toBeGreaterThanOrEqual(4);
+    expect(CNC_GUARDRAILS.SKELETON_CHOP_MM).toBe(500);
+    expect(CNC_GUARDRAILS.CUT_MODES.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('định dạng tọa độ chuẩn SeYoung đúng 1 chữ số thập phân', () => {
+    expect(formatSeYoungCoord(120)).toBe('120.0');
+    expect(formatSeYoungCoord(45.26)).toBe('45.3');
+    expect(formatSeYoungCoord(-0.04)).toBe('0.0');
+  });
+
+  it('báo lỗi khi tọa độ không phải số hữu hạn', () => {
+    expect(() => formatSeYoungCoord(Number.NaN)).toThrow(TypeError);
+    expect(() => formatSeYoungCoord(Number.POSITIVE_INFINITY)).toThrow(TypeError);
+  });
+});
