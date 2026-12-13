@@ -48,14 +48,43 @@ export function App() {
 
   const addParsedSheets = (filesData) => {
     if (!filesData.length) return;
-    const created = filesData.map((file) => ({
-      id: `sheet-${sheetSeq++}`,
-      name: file.name,
-      rawText: file.rawText,
-      parsed: parseSeYoungCnc(file.rawText),
-    }));
-    setRawSheets((prev) => [...prev, ...created]);
-    setSelectedId(created[0].id);
+
+    const existingMap = new Map(
+      rawSheets.map((s) => [(s.name || '').trim().toLowerCase(), s]),
+    );
+    const prepared = filesData.map((file) => {
+      const key = (file.name || '').trim().toLowerCase();
+      const existing = existingMap.get(key);
+      return {
+        id: existing ? existing.id : `sheet-${sheetSeq++}`,
+        name: file.name,
+        rawText: file.rawText,
+        parsed: parseSeYoungCnc(file.rawText),
+        isUpdate: Boolean(existing),
+      };
+    });
+
+    setRawSheets((prev) => {
+      const next = [...prev];
+      for (const item of prepared) {
+        const key = (item.name || '').trim().toLowerCase();
+        const idx = next.findIndex((s) => (s.name || '').trim().toLowerCase() === key);
+        const entry = {
+          id: item.id,
+          name: item.name,
+          rawText: item.rawText,
+          parsed: item.parsed,
+        };
+        if (idx !== -1) {
+          next[idx] = { ...entry, id: next[idx].id };
+        } else {
+          next.push(entry);
+        }
+      }
+      return next;
+    });
+
+    setSelectedId(prepared[0].id);
     setErrorMsg(null);
   };
 

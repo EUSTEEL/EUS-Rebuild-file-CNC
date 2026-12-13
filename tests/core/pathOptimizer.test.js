@@ -49,8 +49,8 @@ function assertNoArcStartOrEnd(contours) {
   }
 }
 
-describe('pathOptimizer (Đợt 2 — 3 chế độ cắt, G01 sạch, cầu giữ phôi, cắt nối tiếp & mô phỏng)', () => {
-  it('Golden Test 197.CNC: cả 3 chế độ đều giảm chạy không tải, lỗ cắt trước biên ngoài, chuẩn 1 thập phân & an toàn G02/G03', () => {
+describe('pathOptimizer (Hệ trục chuẩn máy Bodor — 3 chế độ, G01 sạch, cầu giữ phôi, cắt nối tiếp & mô phỏng)', () => {
+  it('Golden Test 197.CNC: cả 3 chế độ xuất phát đầu tấm (X < 1500mm), không nhảy 6m, CĐ 3 < CĐ 1 & CĐ 2, lỗ trước & an toàn G02/G03', () => {
     const parsed = parseSeYoungCnc(loadFixture('197.CNC'));
     const { program } = adjustRipCut(parsed);
     const cmp = compareCuttingModes(program, {
@@ -61,12 +61,29 @@ describe('pathOptimizer (Đợt 2 — 3 chế độ cắt, G01 sạch, cầu gi�
     });
 
     expect(cmp.comparisonRows).toHaveLength(4);
+    const origInter = cmp.original.metrics.interPartRapidDistance;
     const origRapid = cmp.original.metrics.rapidDistance;
 
     for (const modeId of Object.values(OPTIMIZE_MODES)) {
       const res = cmp.modes[modeId];
+      expect(res.metrics.interPartRapidDistance).toBeLessThan(origInter);
       expect(res.metrics.rapidDistance).toBeLessThan(origRapid);
       expect(res.metrics.totalDistance).toBeLessThan(cmp.original.metrics.totalDistance);
+
+      // Điểm cắt đầu tiên bắt buộc ở đầu tấm gần gốc (0,0): X < 1500mm (cấm nhảy 6m ra cuối tấm)
+      expect(res.program.contours[0].startPoint.x).toBeLessThan(1500);
+      // Đường cắt đứt cuối tấm (rip_cut) luôn đặt cuối cùng sát X_max
+      const lastContour = res.program.contours[res.program.contours.length - 1];
+      expect(lastContour.role).toBe('rip_cut');
+      expect(lastContour.startPoint.x).toBeCloseTo(6008.9, 1);
+
+      // Cấm bước nhảy không tải giữa các chi tiết vượt quá 2500mm (hết mũi tên bay 6m)
+      let pos = { x: 0, y: 0 };
+      for (const c of res.program.contours) {
+        const jump = Math.hypot(c.startPoint.x - pos.x, c.startPoint.y - pos.y);
+        expect(jump).toBeLessThan(2500);
+        pos = c.endPoint;
+      }
 
       // Không mở/kết thúc trên cung G02/G03
       assertNoArcStartOrEnd(res.program.contours);
@@ -96,14 +113,17 @@ describe('pathOptimizer (Đợt 2 — 3 chế độ cắt, G01 sạch, cầu gi�
       }
     }
 
-    // Kiểm tra chi tiết đầu tiên sau Rip Cut xuất phát ở vùng góc Dưới-Phải (X > 5000)
-    const mode1Contours = cmp.modes[OPTIMIZE_MODES.CLUSTER_ZIGZAG].program.contours;
-    expect(mode1Contours[0].role).toBe('rip_cut');
-    expect(mode1Contours[0].endPoint.y).toBe(0);
-    expect(mode1Contours[1].startPoint.x).toBeGreaterThan(5000);
+    // Khóa bất đẳng thức: quãng không tải CĐ 3 thực sự ngắn hơn CĐ 1 và CĐ 2
+    const m1 = cmp.modes[OPTIMIZE_MODES.CLUSTER_ZIGZAG].metrics;
+    const m2 = cmp.modes[OPTIMIZE_MODES.NEAREST_PART].metrics;
+    const m3 = cmp.modes[OPTIMIZE_MODES.SHORTEST_FREE].metrics;
+    expect(m3.interPartRapidDistance).toBeLessThan(m1.interPartRapidDistance);
+    expect(m3.interPartRapidDistance).toBeLessThan(m2.interPartRapidDistance);
+    expect(m3.rapidDistance).toBeLessThan(m1.rapidDistance);
+    expect(m3.rapidDistance).toBeLessThan(m2.rapidDistance);
   });
 
-  it('Golden Test 16617.CNC: giảm mạnh chạy không tải ở cả 3 chế độ, bảo toàn 10 cung G02/G03 và tự lọc chi tiết nhỏ chừa cầu giữ phôi', () => {
+  it('Golden Test 16617.CNC: xuất phát đầu tấm (X < 1500mm), CĐ 3 < CĐ 1 & CĐ 2, bảo toàn 10 cung G02/G03 và tự lọc chi tiết nhỏ chừa cầu', () => {
     const parsed = parseSeYoungCnc(loadFixture('16617.CNC'));
     const { program } = adjustRipCut(parsed);
     const validation = validateSheet(program, { excludeRipCutFromYCheck: true });
@@ -119,13 +139,25 @@ describe('pathOptimizer (Đợt 2 — 3 chế độ cắt, G01 sạch, cầu gi�
       bridgeCutEnabled: false,
     });
 
-    const origRapid = cmp.original.metrics.rapidDistance;
-    expect(cmp.modes[OPTIMIZE_MODES.CLUSTER_ZIGZAG].metrics.rapidDistance).toBeLessThan(origRapid * 0.75);
-    expect(cmp.modes[OPTIMIZE_MODES.NEAREST_PART].metrics.rapidDistance).toBeLessThan(origRapid * 0.75);
-    expect(cmp.modes[OPTIMIZE_MODES.SHORTEST_FREE].metrics.rapidDistance).toBeLessThan(origRapid * 0.65);
+    const origInter = cmp.original.metrics.interPartRapidDistance;
+    const m1 = cmp.modes[OPTIMIZE_MODES.CLUSTER_ZIGZAG].metrics;
+    const m2 = cmp.modes[OPTIMIZE_MODES.NEAREST_PART].metrics;
+    const m3 = cmp.modes[OPTIMIZE_MODES.SHORTEST_FREE].metrics;
+
+    expect(m1.interPartRapidDistance).toBeLessThan(origInter * 0.6);
+    expect(m2.interPartRapidDistance).toBeLessThan(origInter * 0.65);
+    expect(m3.interPartRapidDistance).toBeLessThan(origInter * 0.45);
+    expect(m3.interPartRapidDistance).toBeLessThan(m1.interPartRapidDistance);
+    expect(m3.interPartRapidDistance).toBeLessThan(m2.interPartRapidDistance);
+    expect(m3.rapidDistance).toBeLessThan(m1.rapidDistance);
+    expect(m3.rapidDistance).toBeLessThan(m2.rapidDistance);
 
     for (const modeId of Object.values(OPTIMIZE_MODES)) {
       const res = cmp.modes[modeId];
+      // Điểm cắt đầu tiên bắt buộc ở đầu tấm X < 1500mm, cắt đứt cuối tấm ở cuối
+      expect(res.program.contours[0].startPoint.x).toBeLessThan(1500);
+      expect(res.program.contours[res.program.contours.length - 1].role).toBe('rip_cut');
+
       assertNoArcStartOrEnd(res.program.contours);
 
       // Bảo toàn toàn bộ 10 cung G02/G03 trên 5 chi tiết có cung tròn
@@ -235,8 +267,15 @@ describe('pathOptimizer (Đợt 2 — 3 chế độ cắt, G01 sạch, cầu gi�
       .filter((idx) => idx >= 0);
 
     expect(holeIndices).toHaveLength(2);
-    // Ở chế độ 3 khi bỏ chọn holesFirst, các lỗ được dời xuống sau các chuỗi biên ngoài
-    expect(holeIndices[0]).toBeGreaterThan(20);
+    // Khi bỏ chọn holesFirst ở chế độ 3, các lỗ được dời xuống sau các chuỗi biên ngoài của chi tiết mẹ
+    for (const hIdx of holeIndices) {
+      const hole = resFalse.program.contours[hIdx];
+      const lastParentIdx = resFalse.program.contours.reduce(
+        (maxIdx, c, idx) => (c.role === 'part' && c.partId === hole.parentId ? idx : maxIdx),
+        -1,
+      );
+      expect(hIdx).toBeGreaterThan(lastParentIdx);
+    }
   });
 
   it('xây dựng timeline mô phỏng 2D chính xác và findPartAtPoint nhận diện đúng chi tiết khi bấm', () => {

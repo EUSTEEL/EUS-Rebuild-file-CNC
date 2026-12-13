@@ -729,8 +729,53 @@ body,
   margin-left: 4px;
 }
 
+.canvas-header-wrap {
+  flex-wrap: wrap;
+}
+
+.view-mode-switch {
+  display: inline-flex;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-root);
+}
+
+.btn-view-mode {
+  padding: 4px 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+
+.btn-view-mode:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: rgba(59, 130, 246, 0.12);
+}
+
+.btn-view-mode-active {
+  background: rgba(59, 130, 246, 0.28);
+  color: #dbeafe;
+  font-weight: 600;
+}
+
+.btn-view-mode:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .cad-canvas-pointer {
   cursor: pointer;
+}
+
+.dot-origin {
+  background: #22c55e;
+  box-shadow: 0 0 0 1.5px rgba(134, 239, 172, 0.7);
 }
 
 .dot-rapid {

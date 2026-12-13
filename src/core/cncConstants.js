@@ -14,18 +14,18 @@ export const CNC_GUARDRAILS = Object.freeze({
   CUT_MODES: Object.freeze([
     {
       id: 'cluster_zigzag',
-      shortLabel: 'Chế độ 1: Gom cụm & zíc-zắc',
-      label: 'Cắt trọn chi tiết — Gom cụm góc giao & chạy zíc-zắc Phải→Trái, Dưới→Trên',
+      shortLabel: 'Chế độ 1: Gom cụm',
+      label: 'Cắt trọn 100% chi tiết — Gom cụm ngã tư, zíc-zắc Phải→Trái, tiến dần từ gốc (0,0) lên cuối tấm',
     },
     {
       id: 'nearest_part',
-      shortLabel: 'Chế độ 2: Chi tiết gần nhất',
-      label: 'Cắt trọn chi tiết — Chuyển sang chi tiết gần nhất',
+      shortLabel: 'Chế độ 2: Gần nhất',
+      label: 'Cắt trọn 100% chi tiết — Chuyển sang chi tiết gần nhất xuất phát từ gốc máy (0,0)',
     },
     {
       id: 'shortest_free',
-      shortLabel: 'Chế độ 3: Đường ngắn nhất',
-      label: 'Cắt đường ngắn nhất Phải→Trái, Dưới→Trên (không ép cắt hết 1 chi tiết)',
+      shortLabel: 'Chế độ 3: Ngắn nhất',
+      label: 'Cắt đường ngắn nhất không ép hết chi tiết — Chia 2 nửa theo dải, nhảy khe ngắn rồi quay đầu khép kín',
     },
   ]),
   /** Độ dài tối thiểu của đoạn thẳng sạch để đặt điểm mở cắt (mm). */

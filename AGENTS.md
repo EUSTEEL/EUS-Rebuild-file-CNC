@@ -43,5 +43,6 @@
   4. **Đa chế độ cắt:** Hỗ trợ nhiều chế độ cắt và bắt buộc có **so sánh quãng đường** (tổng quãng đường / chạy không tải) giữa các chế độ; người dùng phải chọn tường minh.
   5. **Tách trang PDF CAMduct:** Tách và gom trang `.PDF` CAMduct theo **loại tôn / độ dày** chính xác, không trộn vật liệu.
   6. **100% giao diện thuần Việt dễ hiểu:** Toàn bộ chữ hiển thị trên giao diện phải dùng tiếng Việt tự nhiên để công nhân xưởng đọc là hiểu ngay; tuyệt đối không dùng thuật ngữ kỹ thuật tiếng Anh (`Rip Cut`, `Canvas`, `Offset Edge Seek`, `Gap`, `Bridge Cut`, `G00`, `SeYoung`, v.v.) trên màn hình người dùng.
+  7. **Hệ trục tọa độ thực tế máy Bodor:** Gốc đậu đầu cắt (góc Dưới-Phải bàn máy) là `(X=0, Y=0)`; chiều Phải→Trái ngang khổ tôn là tăng `Y (0 → 1200)`; chiều Dưới→Trên dọc cuộn tôn là tăng `X (0 → X_max)`, cắt tiến dần từ `X=0` đến sát đường cắt đứt cuối tấm `X_max` rồi mới về gốc `(0,0)`. Tuyệt đối cấm nhảy không tải từ `(0,0)` ra `X_max` để cắt ngược.
 - **Lệnh kiểm chứng chuẩn:** `npm test` (Vitest) và `npm run build` (Vite).
 

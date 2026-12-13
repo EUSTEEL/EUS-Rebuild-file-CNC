@@ -46,7 +46,7 @@ export function ParametersPanel({
         {/* 1. Bảng so sánh & Chọn tường minh chế độ cắt */}
         <div className="param-section">
           <div className="section-head-row">
-            <p className="section-title">So sánh &amp; chọn chế độ cắt (từ góc Dưới-Phải)</p>
+            <p className="section-title">So sánh &amp; chọn chế độ cắt (gốc (0,0) → cuối tấm)</p>
           </div>
 
           {!sheet || !comparison ? (
@@ -58,17 +58,23 @@ export function ParametersPanel({
                   <thead>
                     <tr>
                       <th>Chế độ</th>
-                      <th title="Quãng đường chạy không tải">Không tải</th>
-                      <th title="Tổng quãng đường chạy">Tổng</th>
+                      <th title="Không tải giữa chi tiết (không tính đoạn cố định về gốc cuối tấm)">
+                        Giữa CT
+                      </th>
+                      <th title="Tổng không tải (gồm cả đoạn cố định về gốc cuối tấm)">
+                        Tổng KT
+                      </th>
                       <th title="Số lần đục mồi">Mồi</th>
-                      <th title="Tỷ lệ giảm quãng chạy không tải">Giảm</th>
+                      <th title="Tỷ lệ giảm không tải giữa chi tiết so với tệp gốc">
+                        Giảm
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
                     {comparison.comparisonRows.map((row) => {
                       const isSelected = selectedMode === row.id;
                       const isOriginal = row.id === 'original';
-                      const pct = row.rapidReductionPercent;
+                      const pct = row.interPartRapidReductionPercent;
                       const pctText = isOriginal
                         ? 'Gốc'
                         : `${pct > 0 ? '-' : '+'}${Math.abs(pct).toFixed(1)}%`;
@@ -94,8 +100,12 @@ export function ParametersPanel({
                             />
                             <span>{COMPACT_MODE_LABELS[row.id] ?? row.shortLabel}</span>
                           </td>
-                          <td>{formatMetersOrMm(row.metrics.rapidDistance)}</td>
-                          <td>{formatMetersOrMm(row.metrics.totalDistance)}</td>
+                          <td title="Không tải giữa chi tiết">
+                            {formatMetersOrMm(row.metrics.interPartRapidDistance)}
+                          </td>
+                          <td title="Tổng không tải (gồm về gốc cuối tấm)">
+                            {formatMetersOrMm(row.metrics.rapidDistance)}
+                          </td>
                           <td>{row.metrics.pierceCount}</td>
                           <td className={pct > 0 ? 'text-ok' : isOriginal ? 'text-muted' : 'text-warn'}>
                             <strong>{pctText}</strong>
@@ -107,11 +117,22 @@ export function ParametersPanel({
                 </table>
               </div>
 
+              <p className="field-note">
+                Cột <strong>Giữa CT</strong> là không tải giữa chi tiết (không tính đoạn cố định về gốc cuối tấm); <strong>Tổng KT</strong> đã gồm đoạn về gốc.
+              </p>
+
               {activeRow ? (
                 <p className="mode-desc-box">
                   <strong>Đang chọn:</strong> {activeRow.label}
+                  <br />
+                  Không tải giữa chi tiết:{' '}
+                  <strong>{formatMetersOrMm(activeRow.metrics.interPartRapidDistance)}</strong>
+                  {activeRow.id !== 'original' && (
+                    <> ({`-${activeRow.interPartRapidReductionPercent.toFixed(1)}%`})</>
+                  )}
+                  {' · '}Tổng đường: <strong>{formatMetersOrMm(activeRow.metrics.totalDistance)}</strong>
                   {activeRow.bridgeCount > 0 && (
-                    <> · Đã nối tiếp <strong>{activeRow.bridgeCount}</strong> chỗ</>
+                    <> · Nối tiếp <strong>{activeRow.bridgeCount}</strong> chỗ</>
                   )}
                 </p>
               ) : (

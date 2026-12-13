@@ -14,6 +14,11 @@ const MAX_SCALE = 15;
 const BASE_SIM_SPEED_MM_PER_SEC = 500;
 const SPEED_PRESETS = [1, 5, 10, 25, 50];
 
+const VIEW_MODES = Object.freeze({
+  HORIZONTAL: 'horizontal',
+  BODOR_VERTICAL: 'bodor_vertical',
+});
+
 function chooseGridStep(scale) {
   const targetPx = 85;
   const rawMm = targetPx / scale;
@@ -22,6 +27,36 @@ function chooseGridStep(scale) {
     if (s >= rawMm) return s;
   }
   return 2000;
+}
+
+function makeWorldToScreen(view, viewMode) {
+  const { scale, offsetX, offsetY } = view;
+  if (viewMode === VIEW_MODES.BODOR_VERTICAL) {
+    // Dọc chuẩn bàn máy Bodor: Y tăng Phải->Trái, X tăng Dưới->Trên, gốc (0,0) ở Dưới-Phải
+    return (wx, wy) => ({
+      sx: offsetX - wy * scale,
+      sy: offsetY - wx * scale,
+    });
+  }
+  // Ngang vừa màn hình: X tăng Trái->Phải, Y tăng Dưới->Trên, gốc (0,0) ở Dưới-Trái
+  return (wx, wy) => ({
+    sx: offsetX + wx * scale,
+    sy: offsetY - wy * scale,
+  });
+}
+
+function makeScreenToWorld(view, viewMode) {
+  const { scale, offsetX, offsetY } = view;
+  if (viewMode === VIEW_MODES.BODOR_VERTICAL) {
+    return (sx, sy) => ({
+      wx: (offsetY - sy) / scale,
+      wy: (offsetX - sx) / scale,
+    });
+  }
+  return (sx, sy) => ({
+    wx: (sx - offsetX) / scale,
+    wy: (offsetY - sy) / scale,
+  });
 }
 
 function traceContourPath(ctx, contour, worldToScreen) {
@@ -117,6 +152,56 @@ function drawArrowHead(ctx, fromS, toS, color, size = 7) {
   ctx.restore();
 }
 
+function drawOriginMarker(ctx, p00, viewMode) {
+  ctx.save();
+  // Vòng tròn tâm gốc máy màu xanh lá sáng
+  ctx.fillStyle = 'rgba(34, 197, 94, 0.24)';
+  ctx.beginPath();
+  ctx.arc(p00.sx, p00.sy, 11, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#22c55e';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.arc(p00.sx, p00.sy, 6, 0, Math.PI * 2);
+  ctx.moveTo(p00.sx - 10, p00.sy);
+  ctx.lineTo(p00.sx + 10, p00.sy);
+  ctx.moveTo(p00.sx, p00.sy - 10);
+  ctx.lineTo(p00.sx, p00.sy + 10);
+  ctx.stroke();
+
+  ctx.fillStyle = '#4ade80';
+  ctx.beginPath();
+  ctx.arc(p00.sx, p00.sy, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Nhãn nền tối "Gốc máy (0,0)"
+  const label = 'Gốc máy (0,0)';
+  ctx.font = 'bold 11px system-ui, sans-serif';
+  const textW = ctx.measureText(label).width;
+  const padX = 6;
+  const boxW = textW + padX * 2;
+  const boxH = 20;
+
+  const isBodor = viewMode === VIEW_MODES.BODOR_VERTICAL;
+  const bx = isBodor ? p00.sx - boxW + 4 : p00.sx - 4;
+  const by = p00.sy + 12;
+
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+  ctx.strokeStyle = '#22c55e';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(bx, by, boxW, boxH, 5);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#86efac';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, bx + padX, by + boxH / 2);
+  ctx.restore();
+}
+
 function getSimStatusLabel(currentKind, isPlaying, progress) {
   if (progress <= 0.0001 && !isPlaying) return 'Sẵn sàng';
   if (currentKind === 'done' || progress >= 0.9999) return 'Hoàn tất';
@@ -150,6 +235,7 @@ export function CadCanvasPanel({
   });
 
   const [size, setSize] = useState({ width: 0, height: 0 });
+  const [viewMode, setViewMode] = useState(VIEW_MODES.HORIZONTAL);
   const [cursorWorld, setCursorWorld] = useState(null);
   const [hoveredPartId, setHoveredPartId] = useState(null);
   const [zoomPercent, setZoomPercent] = useState(100);
@@ -166,13 +252,13 @@ export function CadCanvasPanel({
     [activeProgram],
   );
 
-  // Khi đổi tấm hoặc đổi chế độ cắt, mặc định hiển thị toàn bộ đường chạy (100%) và dừng mô phỏng
+  // Khi đổi tấm hoặc đổi chế độ cắt, mặc định hiển thị 100% đường cắt (hết mũi tên bay 6m)
   useEffect(() => {
     setIsPlaying(false);
     setSimDistance(timeline ? timeline.totalLength : 0);
   }, [sheet?.id, timeline]);
 
-  // Vòng lặp animation mô phỏng mượt mà ở tốc độ 1x–50x
+  // Vòng lặp animation mô phỏng ở tốc độ 1x–50x
   useEffect(() => {
     if (!isPlaying || !timeline || timeline.totalLength <= 0) return undefined;
 
@@ -230,34 +316,56 @@ export function CadCanvasPanel({
     }
   };
 
-  const fitView = useCallback(() => {
-    const { width, height } = size;
-    if (!width || !height || !validation) return;
+  const fitView = useCallback(
+    (overrideMode = null) => {
+      const { width, height } = size;
+      if (!width || !height || !validation) return;
 
-    const plotW = Math.max(100, width - RULER_LEFT - 24);
-    const plotH = Math.max(100, height - RULER_TOP - 24);
+      const mode = overrideMode ?? viewMode;
+      const plotW = Math.max(100, width - RULER_LEFT - 28);
+      const plotH = Math.max(100, height - RULER_TOP - 44);
 
-    const maxX = Math.max(validation.bounds.maxX, 1000);
-    const maxY = Math.max(
-      validation.bounds.maxY,
-      params.maxY,
-      ripCutInfo ? ripCutInfo.yHigh : 0,
-      1200,
-    );
-    const minY = Math.min(validation.bounds.minY, ripCutInfo ? ripCutInfo.yLow : 0, 0);
+      const maxX = Math.max(validation.bounds.maxX, 1000);
+      const maxY = Math.max(
+        validation.bounds.maxY,
+        params.maxY,
+        ripCutInfo ? ripCutInfo.yHigh : 0,
+        1200,
+      );
+      const minY = Math.min(validation.bounds.minY, ripCutInfo ? ripCutInfo.yLow : 0, 0);
 
-    const worldW = maxX + 120;
-    const worldH = maxY - minY + 120;
-    const scale = Math.max(MIN_SCALE, Math.min(plotW / worldW, plotH / worldH));
+      if (mode === VIEW_MODES.BODOR_VERTICAL) {
+        // Ngang màn hình là Y (Phải->Trái), dọc màn hình là X (Dưới->Trên)
+        const worldW = maxY - minY + 260;
+        const worldH = maxX + 260;
+        const scale = Math.max(MIN_SCALE, Math.min(plotW / worldW, plotH / worldH));
 
-    const offsetX = RULER_LEFT + (plotW - maxX * scale) / 2 + 12;
-    const midY = (minY + maxY) / 2;
-    const offsetY = RULER_TOP + plotH / 2 + midY * scale + 12;
+        const midY = (minY + maxY) / 2;
+        const midX = maxX / 2;
+        const offsetX = RULER_LEFT + plotW / 2 + midY * scale + 14;
+        const offsetY = RULER_TOP + plotH / 2 + midX * scale + 10;
 
-    viewRef.current = { scale, offsetX, offsetY };
-    setZoomPercent(Math.round(scale * 100));
-    setRenderTick((t) => t + 1);
-  }, [size, validation, params.maxY, ripCutInfo]);
+        viewRef.current = { scale, offsetX, offsetY };
+        setZoomPercent(Math.round(scale * 100));
+        setRenderTick((t) => t + 1);
+        return;
+      }
+
+      // Ngang vừa màn hình: ngang màn hình là X (Trái->Phải), dọc màn hình là Y (Dưới->Trên)
+      const worldW = maxX + 180;
+      const worldH = maxY - minY + 180;
+      const scale = Math.max(MIN_SCALE, Math.min(plotW / worldW, plotH / worldH));
+
+      const offsetX = RULER_LEFT + (plotW - maxX * scale) / 2 + 14;
+      const midY = (minY + maxY) / 2;
+      const offsetY = RULER_TOP + plotH / 2 + midY * scale + 6;
+
+      viewRef.current = { scale, offsetX, offsetY };
+      setZoomPercent(Math.round(scale * 100));
+      setRenderTick((t) => t + 1);
+    },
+    [size, validation, params.maxY, ripCutInfo, viewMode],
+  );
 
   useEffect(() => {
     const el = containerRef.current;
@@ -277,12 +385,17 @@ export function CadCanvasPanel({
 
   useEffect(() => {
     if (sheet && size.width > 0 && size.height > 0) {
-      fitView();
+      fitView(viewMode);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sheet?.id, size.width > 0 && size.height > 0]);
+  }, [sheet?.id, viewMode, size.width > 0 && size.height > 0]);
 
-  // Vẽ Bản vẽ 2D + Lớp mô phỏng đường cắt + Mũi tên chạy không tải + Chấm đỏ cầu giữ phôi
+  const handleSwitchViewMode = (nextMode) => {
+    if (nextMode === viewMode) return;
+    setViewMode(nextMode);
+  };
+
+  // Vẽ Bản vẽ 2D + Lớp mô phỏng + Gốc máy (0,0) + Mũi tên chạy không tải + Chấm đỏ cầu giữ phôi
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !size.width || !size.height) return;
@@ -299,16 +412,10 @@ export function CadCanvasPanel({
 
     const W = size.width;
     const H = size.height;
-    const { scale, offsetX, offsetY } = viewRef.current;
-
-    const worldToScreen = (wx, wy) => ({
-      sx: offsetX + wx * scale,
-      sy: offsetY - wy * scale,
-    });
-    const screenToWorld = (sx, sy) => ({
-      wx: (sx - offsetX) / scale,
-      wy: (offsetY - sy) / scale,
-    });
+    const view = viewRef.current;
+    const { scale } = view;
+    const worldToScreen = makeWorldToScreen(view, viewMode);
+    const screenToWorld = makeScreenToWorld(view, viewMode);
 
     // 1. Nền tối vùng bản vẽ
     ctx.fillStyle = '#0a0f16';
@@ -324,28 +431,46 @@ export function CadCanvasPanel({
     ctx.rect(RULER_LEFT, RULER_TOP, W - RULER_LEFT, H - RULER_TOP);
     ctx.clip();
 
-    // 2. Lưới tọa độ
+    // 2. Lưới tọa độ (tự xoay đúng theo 2 hướng nhìn)
     const stepMm = chooseGridStep(scale);
-    const topLeftW = screenToWorld(RULER_LEFT, RULER_TOP);
-    const bottomRightW = screenToWorld(W, H);
+    const c1 = screenToWorld(RULER_LEFT, RULER_TOP);
+    const c2 = screenToWorld(W, H);
 
-    const startX = Math.floor(topLeftW.wx / stepMm) * stepMm;
-    const endX = Math.ceil(bottomRightW.wx / stepMm) * stepMm;
-    const startY = Math.floor(bottomRightW.wy / stepMm) * stepMm;
-    const endY = Math.ceil(topLeftW.wy / stepMm) * stepMm;
+    const minWX = Math.min(c1.wx, c2.wx);
+    const maxWX = Math.max(c1.wx, c2.wx);
+    const minWY = Math.min(c1.wy, c2.wy);
+    const maxWY = Math.max(c1.wy, c2.wy);
+
+    const startX = Math.floor(minWX / stepMm) * stepMm;
+    const endX = Math.ceil(maxWX / stepMm) * stepMm;
+    const startY = Math.floor(minWY / stepMm) * stepMm;
+    const endY = Math.ceil(maxWY / stepMm) * stepMm;
 
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let x = startX; x <= endX; x += stepMm) {
-      const sx = Math.round(worldToScreen(x, 0).sx) + 0.5;
-      ctx.moveTo(sx, RULER_TOP);
-      ctx.lineTo(sx, H);
-    }
-    for (let y = startY; y <= endY; y += stepMm) {
-      const sy = Math.round(worldToScreen(0, y).sy) + 0.5;
-      ctx.moveTo(RULER_LEFT, sy);
-      ctx.lineTo(W, sy);
+    if (viewMode === VIEW_MODES.BODOR_VERTICAL) {
+      for (let y = startY; y <= endY; y += stepMm) {
+        const sx = Math.round(worldToScreen(0, y).sx) + 0.5;
+        ctx.moveTo(sx, RULER_TOP);
+        ctx.lineTo(sx, H);
+      }
+      for (let x = startX; x <= endX; x += stepMm) {
+        const sy = Math.round(worldToScreen(x, 0).sy) + 0.5;
+        ctx.moveTo(RULER_LEFT, sy);
+        ctx.lineTo(W, sy);
+      }
+    } else {
+      for (let x = startX; x <= endX; x += stepMm) {
+        const sx = Math.round(worldToScreen(x, 0).sx) + 0.5;
+        ctx.moveTo(sx, RULER_TOP);
+        ctx.lineTo(sx, H);
+      }
+      for (let y = startY; y <= endY; y += stepMm) {
+        const sy = Math.round(worldToScreen(0, y).sy) + 0.5;
+        ctx.moveTo(RULER_LEFT, sy);
+        ctx.lineTo(W, sy);
+      }
     }
     ctx.stroke();
 
@@ -354,13 +479,24 @@ export function CadCanvasPanel({
     const p00 = worldToScreen(0, 0);
     const pMax = worldToScreen(sheetLengthX, params.maxY);
 
+    const rectLeft = Math.min(p00.sx, pMax.sx);
+    const rectTop = Math.min(p00.sy, pMax.sy);
+    const rectW = Math.abs(pMax.sx - p00.sx);
+    const rectH = Math.abs(pMax.sy - p00.sy);
+
     ctx.fillStyle = 'rgba(30, 41, 59, 0.35)';
-    ctx.fillRect(p00.sx, pMax.sy, pMax.sx - p00.sx, p00.sy - pMax.sy);
+    ctx.fillRect(rectLeft, rectTop, rectW, rectH);
 
     if (validation.partsBounds.maxY > params.maxY + 1e-4) {
-      const pOverTop = worldToScreen(sheetLengthX, validation.partsBounds.maxY);
+      const overA = worldToScreen(0, params.maxY);
+      const overB = worldToScreen(sheetLengthX, validation.partsBounds.maxY);
       ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
-      ctx.fillRect(p00.sx, pOverTop.sy, pMax.sx - p00.sx, pMax.sy - pOverTop.sy);
+      ctx.fillRect(
+        Math.min(overA.sx, overB.sx),
+        Math.min(overA.sy, overB.sy),
+        Math.abs(overB.sx - overA.sx),
+        Math.abs(overB.sy - overA.sy),
+      );
     }
 
     // Đường trục gốc X=0, Y=0
@@ -377,18 +513,18 @@ export function CadCanvasPanel({
     ctx.strokeStyle = validation.exceedsMaxY ? '#ef4444' : '#38bdf8';
     ctx.lineWidth = 1.3;
     ctx.setLineDash([7, 5]);
-    ctx.strokeRect(p00.sx, pMax.sy, pMax.sx - p00.sx, p00.sy - pMax.sy);
+    ctx.strokeRect(rectLeft, rectTop, rectW, rectH);
     ctx.restore();
 
     ctx.fillStyle = validation.exceedsMaxY ? '#fca5a5' : '#93c5fd';
     ctx.font = '11px system-ui, sans-serif';
     ctx.fillText(
       `Khổ chuẩn Y = ${params.maxY} mm`,
-      Math.max(RULER_LEFT + 8, p00.sx + 6),
-      pMax.sy - 6,
+      Math.max(RULER_LEFT + 8, rectLeft + 6),
+      Math.max(RULER_TOP + 14, rectTop - 6),
     );
 
-    // 4. Lớp nền phôi & chi tiết (mờ dịu để làm nổi bật nét cắt đang mô phỏng)
+    // 4. Lớp nền phôi & chi tiết
     const isMidSim = timeline && simDistance < timeline.totalLength - 1e-3;
     for (const item of validation.classifiedContours) {
       if (item.role === 'rip_cut') continue;
@@ -431,7 +567,7 @@ export function CadCanvasPanel({
       ctx.stroke();
     }
 
-    // 5. Đường cắt đứt cuối tấm gốc (nét đứt tím mờ để đối chiếu trước/sau bù)
+    // 5. Đường cắt đứt cuối tấm gốc (nét đứt tím mờ để đối chiếu)
     if (validation.ripCut) {
       const orig = validation.ripCut.contour;
       const origA = worldToScreen(orig.startPoint.x, orig.startPoint.y);
@@ -447,20 +583,25 @@ export function CadCanvasPanel({
       ctx.restore();
 
       if (ripCutInfo) {
-        const adjB = worldToScreen(ripCutInfo.x, ripCutInfo.yHigh);
+        const labelPt =
+          viewMode === VIEW_MODES.BODOR_VERTICAL
+            ? worldToScreen(ripCutInfo.x, ripCutInfo.yLow)
+            : worldToScreen(ripCutInfo.x, ripCutInfo.yHigh);
         ctx.fillStyle = '#fdba74';
         ctx.font = '11px system-ui, sans-serif';
         ctx.fillText(
           `Cắt đứt X${ripCutInfo.x.toFixed(1)} (${ripCutInfo.yLow.toFixed(1)} → ${ripCutInfo.yHigh.toFixed(1)})`,
-          adjB.sx - 185,
-          Math.max(RULER_TOP + 16, adjB.sy - 8),
+          viewMode === VIEW_MODES.BODOR_VERTICAL
+            ? labelPt.sx + 8
+            : labelPt.sx - 195,
+          Math.max(RULER_TOP + 16, labelPt.sy - 8),
         );
       }
     }
 
-    // 6. Lớp Mô phỏng đường cắt (từ đầu đến simDistance) & Đường chạy không tải mũi tên vàng
+    // 6. Lớp Mô phỏng đường cắt & Đường chạy không tải mũi tên vàng (chỉ mũi tên giữa các chi tiết)
     if (timeline && timeline.steps.length > 0) {
-      // 6a. Vẽ trước đường chạy không tải CHƯA đi qua (vàng nhạt nét đứt) nếu bật hiển thị
+      // 6a. Đường chạy không tải giữa chi tiết chưa đi qua (vàng nhạt nét đứt)
       if (showRapidArrows && isMidSim) {
         ctx.save();
         ctx.strokeStyle = 'rgba(250, 204, 21, 0.22)';
@@ -468,7 +609,7 @@ export function CadCanvasPanel({
         ctx.setLineDash([4, 4]);
         ctx.beginPath();
         for (const step of timeline.steps) {
-          if (step.kind !== 'rapid' || step.endDist <= simDistance) continue;
+          if (step.kind !== 'rapid' || step.isReturnHome || step.endDist <= simDistance) continue;
           const a = worldToScreen(step.from.x, step.from.y);
           const b = worldToScreen(step.to.x, step.to.y);
           ctx.moveTo(a.sx, a.sy);
@@ -478,7 +619,7 @@ export function CadCanvasPanel({
         ctx.restore();
       }
 
-      // 6b. Vẽ tất cả các bước ĐÃ đi qua (hoặc đang đi dở tại simDistance)
+      // 6b. Các bước đã đi qua (hoặc đang chạy)
       for (const step of timeline.steps) {
         if (step.startDist > simDistance) break;
         const isPartial = step.endDist > simDistance;
@@ -490,11 +631,23 @@ export function CadCanvasPanel({
           const endW = isPartial ? sampleStepPoint(step, localMax) : step.to;
           const toS = worldToScreen(endW.x, endW.y);
 
+          if (step.isReturnHome) {
+            // Đoạn cố định cuối chương trình về gốc máy: vẽ mờ bằng nét đứt xám dịu, không vẽ mũi tên vàng bay 6m
+            ctx.save();
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+            ctx.lineWidth = 1.1;
+            ctx.setLineDash([3, 6]);
+            ctx.beginPath();
+            ctx.moveTo(fromS.sx, fromS.sy);
+            ctx.lineTo(toS.sx, toS.sy);
+            ctx.stroke();
+            ctx.restore();
+            continue;
+          }
+
           ctx.save();
-          ctx.strokeStyle = step.isReturnHome
-            ? 'rgba(250, 204, 21, 0.65)'
-            : '#facc15';
-          ctx.lineWidth = step.isReturnHome ? 1.3 : 1.5;
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 1.5;
           ctx.setLineDash([6, 4]);
           ctx.beginPath();
           ctx.moveTo(fromS.sx, fromS.sy);
@@ -502,7 +655,6 @@ export function CadCanvasPanel({
           ctx.stroke();
           ctx.restore();
 
-          // Mũi tên vàng chỉ hướng chạy không tải
           drawArrowHead(ctx, fromS, toS, '#facc15', 7);
         } else if (step.kind === 'bridge') {
           ctx.save();
@@ -513,7 +665,6 @@ export function CadCanvasPanel({
           ctx.stroke();
           ctx.restore();
         } else {
-          // Nét cắt chính: phân màu rõ chi tiết / lỗ trong / cắt đứt cuối tấm
           ctx.save();
           if (step.role === 'rip_cut') {
             ctx.strokeStyle = '#f97316';
@@ -532,7 +683,7 @@ export function CadCanvasPanel({
         }
       }
 
-      // 6c. Chấm đỏ cầu giữ phôi (hiển thị nổi bật tại vị trí cầu giữ phôi)
+      // 6c. Chấm đỏ cầu giữ phôi
       if (Array.isArray(microJoints) && microJoints.length > 0) {
         for (const mj of microJoints) {
           const pt = worldToScreen(mj.x, mj.y);
@@ -572,9 +723,12 @@ export function CadCanvasPanel({
       }
     }
 
+    // 7. Đánh dấu rõ điểm Gốc máy (0,0)
+    drawOriginMarker(ctx, p00, viewMode);
+
     ctx.restore(); // kết thúc clip vùng bản vẽ
 
-    // 7. Thanh thước tọa độ X (trên) và Y (trái)
+    // 8. Thanh thước tọa độ trên & trái (tự đổi nhãn trục theo hướng nhìn)
     ctx.fillStyle = '#121923';
     ctx.fillRect(0, 0, W, RULER_TOP);
     ctx.fillRect(0, 0, RULER_LEFT, H);
@@ -591,30 +745,62 @@ export function CadCanvasPanel({
     ctx.fillStyle = '#93a4b8';
     ctx.font = '10px monospace';
 
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    for (let x = startX; x <= endX; x += stepMm) {
-      const sx = worldToScreen(x, 0).sx;
-      if (sx < RULER_LEFT || sx > W) continue;
-      ctx.strokeStyle = '#475569';
-      ctx.beginPath();
-      ctx.moveTo(sx, RULER_TOP - 5);
-      ctx.lineTo(sx, RULER_TOP);
-      ctx.stroke();
-      ctx.fillText(String(x), sx, 4);
-    }
+    if (viewMode === VIEW_MODES.BODOR_VERTICAL) {
+      // Thước trên: trục Y (tăng Phải -> Trái)
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      for (let y = startY; y <= endY; y += stepMm) {
+        const sx = worldToScreen(0, y).sx;
+        if (sx < RULER_LEFT || sx > W) continue;
+        ctx.strokeStyle = '#475569';
+        ctx.beginPath();
+        ctx.moveTo(sx, RULER_TOP - 5);
+        ctx.lineTo(sx, RULER_TOP);
+        ctx.stroke();
+        ctx.fillText(`Y${y}`, sx, 4);
+      }
 
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (let y = startY; y <= endY; y += stepMm) {
-      const sy = worldToScreen(0, y).sy;
-      if (sy < RULER_TOP || sy > H) continue;
-      ctx.strokeStyle = '#475569';
-      ctx.beginPath();
-      ctx.moveTo(RULER_LEFT - 5, sy);
-      ctx.lineTo(RULER_LEFT, sy);
-      ctx.stroke();
-      ctx.fillText(String(y), RULER_LEFT - 7, sy);
+      // Thước trái: trục X (tăng Dưới -> Trên)
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      for (let x = startX; x <= endX; x += stepMm) {
+        const sy = worldToScreen(x, 0).sy;
+        if (sy < RULER_TOP || sy > H) continue;
+        ctx.strokeStyle = '#475569';
+        ctx.beginPath();
+        ctx.moveTo(RULER_LEFT - 5, sy);
+        ctx.lineTo(RULER_LEFT, sy);
+        ctx.stroke();
+        ctx.fillText(String(x), RULER_LEFT - 7, sy);
+      }
+    } else {
+      // Thước trên: trục X (tăng Trái -> Phải)
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      for (let x = startX; x <= endX; x += stepMm) {
+        const sx = worldToScreen(x, 0).sx;
+        if (sx < RULER_LEFT || sx > W) continue;
+        ctx.strokeStyle = '#475569';
+        ctx.beginPath();
+        ctx.moveTo(sx, RULER_TOP - 5);
+        ctx.lineTo(sx, RULER_TOP);
+        ctx.stroke();
+        ctx.fillText(String(x), sx, 4);
+      }
+
+      // Thước trái: trục Y (tăng Dưới -> Trên)
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      for (let y = startY; y <= endY; y += stepMm) {
+        const sy = worldToScreen(0, y).sy;
+        if (sy < RULER_TOP || sy > H) continue;
+        ctx.strokeStyle = '#475569';
+        ctx.beginPath();
+        ctx.moveTo(RULER_LEFT - 5, sy);
+        ctx.lineTo(RULER_LEFT, sy);
+        ctx.stroke();
+        ctx.fillText(String(y), RULER_LEFT - 7, sy);
+      }
     }
 
     ctx.fillStyle = '#161d27';
@@ -622,7 +808,11 @@ export function CadCanvasPanel({
     ctx.fillStyle = '#93a4b8';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('mm', RULER_LEFT / 2, RULER_TOP / 2);
+    ctx.fillText(
+      viewMode === VIEW_MODES.BODOR_VERTICAL ? 'X/Y' : 'mm',
+      RULER_LEFT / 2,
+      RULER_TOP / 2,
+    );
 
     ctx.restore();
   }, [
@@ -639,6 +829,7 @@ export function CadCanvasPanel({
     hoveredPartId,
     params.maxY,
     size,
+    viewMode,
     renderTick,
   ]);
 
@@ -649,18 +840,25 @@ export function CadCanvasPanel({
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
-    const { scale, offsetX, offsetY } = viewRef.current;
-    const wx = (sx - offsetX) / scale;
-    const wy = (offsetY - sy) / scale;
+    const view = viewRef.current;
+    const { wx, wy } = makeScreenToWorld(view, viewMode)(sx, sy);
 
     const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-    const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, scale * factor));
+    const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, view.scale * factor));
 
-    viewRef.current = {
-      scale: nextScale,
-      offsetX: sx - wx * nextScale,
-      offsetY: sy + wy * nextScale,
-    };
+    if (viewMode === VIEW_MODES.BODOR_VERTICAL) {
+      viewRef.current = {
+        scale: nextScale,
+        offsetX: sx + wy * nextScale,
+        offsetY: sy + wx * nextScale,
+      };
+    } else {
+      viewRef.current = {
+        scale: nextScale,
+        offsetX: sx - wx * nextScale,
+        offsetY: sy + wy * nextScale,
+      };
+    }
     setZoomPercent(Math.round(nextScale * 100));
     setRenderTick((t) => t + 1);
   };
@@ -703,9 +901,7 @@ export function CadCanvasPanel({
       setRenderTick((t) => t + 1);
     }
 
-    const { scale, offsetX, offsetY } = viewRef.current;
-    const wx = (sx - offsetX) / scale;
-    const wy = (offsetY - sy) / scale;
+    const { wx, wy } = makeScreenToWorld(viewRef.current, viewMode)(sx, sy);
     setCursorWorld({ x: wx, y: wy });
 
     if (!dragRef.current.active && validation && sx > RULER_LEFT && sy > RULER_TOP) {
@@ -720,15 +916,12 @@ export function CadCanvasPanel({
     dragRef.current.active = false;
     e.currentTarget.releasePointerCapture(e.pointerId);
 
-    // Nếu là cú bấm trực tiếp lên chi tiết -> bật/tắt Chừa cầu giữ phôi cho chi tiết đó
     if (wasClick && sheet && validation && canvasRef.current && onTogglePartMicroJoint) {
       const rect = canvasRef.current.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
       if (sx > RULER_LEFT && sy > RULER_TOP) {
-        const { scale, offsetX, offsetY } = viewRef.current;
-        const wx = (sx - offsetX) / scale;
-        const wy = (offsetY - sy) / scale;
+        const { wx, wy } = makeScreenToWorld(viewRef.current, viewMode)(sx, sy);
         const hit = findPartAtPoint(validation, wx, wy);
         if (hit) {
           onTogglePartMicroJoint(hit.id);
@@ -741,15 +934,23 @@ export function CadCanvasPanel({
     if (!sheet || !size.width || !size.height) return;
     const cx = RULER_LEFT + (size.width - RULER_LEFT) / 2;
     const cy = RULER_TOP + (size.height - RULER_TOP) / 2;
-    const { scale, offsetX, offsetY } = viewRef.current;
-    const wx = (cx - offsetX) / scale;
-    const wy = (offsetY - cy) / scale;
-    const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, scale * multiplier));
-    viewRef.current = {
-      scale: nextScale,
-      offsetX: cx - wx * nextScale,
-      offsetY: cy + wy * nextScale,
-    };
+    const view = viewRef.current;
+    const { wx, wy } = makeScreenToWorld(view, viewMode)(cx, cy);
+    const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, view.scale * multiplier));
+
+    if (viewMode === VIEW_MODES.BODOR_VERTICAL) {
+      viewRef.current = {
+        scale: nextScale,
+        offsetX: cx + wy * nextScale,
+        offsetY: cy + wx * nextScale,
+      };
+    } else {
+      viewRef.current = {
+        scale: nextScale,
+        offsetX: cx - wx * nextScale,
+        offsetY: cy + wy * nextScale,
+      };
+    }
     setZoomPercent(Math.round(nextScale * 100));
     setRenderTick((t) => t + 1);
   };
@@ -766,7 +967,7 @@ export function CadCanvasPanel({
 
   return (
     <section className="panel panel-center" aria-label="Bản vẽ 2D">
-      <div className="panel-header">
+      <div className="panel-header canvas-header-wrap">
         <div className="canvas-title-group">
           <h2>Bản vẽ 2D</h2>
           {sheet && <span className="badge">{sheet.name}</span>}
@@ -775,6 +976,26 @@ export function CadCanvasPanel({
           )}
         </div>
         <div className="sim-toolbar">
+          <div className="view-mode-switch" role="group" aria-label="Chọn hướng nhìn bản vẽ">
+            <button
+              type="button"
+              className={`btn-view-mode ${viewMode === VIEW_MODES.BODOR_VERTICAL ? 'btn-view-mode-active' : ''}`}
+              disabled={!sheet}
+              onClick={() => handleSwitchViewMode(VIEW_MODES.BODOR_VERTICAL)}
+              title="Y chạy Phải→Trái, X chạy Dưới→Trên, Gốc máy (0,0) ở góc Dưới-Phải"
+            >
+              Dọc chuẩn bàn máy Bodor
+            </button>
+            <button
+              type="button"
+              className={`btn-view-mode ${viewMode === VIEW_MODES.HORIZONTAL ? 'btn-view-mode-active' : ''}`}
+              disabled={!sheet}
+              onClick={() => handleSwitchViewMode(VIEW_MODES.HORIZONTAL)}
+              title="X chạy Trái→Phải, Y chạy Dưới→Trên, Gốc máy (0,0) ở góc Dưới-Trái"
+            >
+              Ngang vừa màn hình
+            </button>
+          </div>
           <button
             type="button"
             className="btn-ghost"
@@ -798,7 +1019,7 @@ export function CadCanvasPanel({
             type="button"
             className="btn-ghost"
             disabled={!sheet}
-            onClick={fitView}
+            onClick={() => fitView(viewMode)}
           >
             Vừa khung
           </button>
@@ -913,13 +1134,16 @@ export function CadCanvasPanel({
         {sheet && (
           <div className="canvas-legend" aria-label="Chú giải màu bản vẽ 2D">
             <span>
+              <i className="dot dot-origin" /> Gốc máy (0,0)
+            </span>
+            <span>
               <i className="dot dot-part" /> Nét cắt chi tiết
             </span>
             <span>
               <i className="dot dot-hole" /> Cổ trổ / lỗ tyren
             </span>
             <span>
-              <i className="dot dot-rapid" /> Đường chạy không tải
+              <i className="dot dot-rapid" /> Không tải giữa chi tiết
             </span>
             <span>
               <i className="dot dot-gap" /> Chừa cầu giữ phôi

@@ -1,6 +1,5 @@
 import { CNC_GUARDRAILS } from './cncConstants.js';
 import {
-  classifyContours,
   computeArcGeometry,
   computeSheetBounds,
   isPointInPolygon,
@@ -9,7 +8,12 @@ import {
 } from './sheetValidator.js';
 
 /**
- * Bộ tối ưu đường cắt 3 chế độ từ góc Dưới-Phải + Chừa cầu giữ phôi + Cắt nối tiếp + Dữ liệu mô phỏng 2D.
+ * Bộ tối ưu đường cắt 3 chế độ theo hệ trục thực tế máy Bodor:
+ * - Gốc đậu đầu cắt (góc Dưới-Phải bàn máy): (X = 0, Y = 0)
+ * - Chiều Phải -> Trái ngang khổ tôn: tăng Y (0 -> 1200 mm)
+ * - Chiều Dưới -> Trên dọc cuộn tôn: tăng X (0 -> X_max), kết thúc sát Đường cắt đứt cuối tấm X_max
+ * - Tuyệt đối cấm nhảy từ (0,0) ra X_max rồi cắt ngược.
+ *
  * Lớp lõi thuần JS — tuyệt đối không phụ thuộc DOM hay React.
  */
 
@@ -17,6 +21,7 @@ const EPS = 1e-6;
 const MIN_CLEAN_G01 = CNC_GUARDRAILS.MIN_CLEAN_STRAIGHT_MM; // 15 mm
 const MIN_SPLIT_FRAGMENT_MM = 2.5;
 const CORNER_CLUSTER_RADIUS_MM = 65;
+const ORIGIN_POINT = Object.freeze({ x: 0, y: 0, z: 0 });
 
 export const OPTIMIZE_MODES = Object.freeze({
   CLUSTER_ZIGZAG: 'cluster_zigzag',
@@ -109,11 +114,10 @@ function interpolateOnLine(from, to, distanceFromStart, segLen) {
 
 /**
  * Xây lại danh sách đoạn cắt của contour khép kín bắt đầu tại điểm (segIndex, offsetOnSeg).
- * Đảm bảo đoạn đầu & đoạn cuối luôn là G01, tuyệt đối không cắt/mở trên cung G02/G03.
+ * Đảm bảo đoạn đầu & đoạn cuối luôn là G01, tuyệt đối không mở/kết thúc trên cung G02/G03.
  */
 function buildRotatedClosedContour(contour, segIndex, offsetOnSeg, extraMeta = {}) {
   const segs = contour.segments;
-  const n = segs.length;
   const targetSeg = segs[segIndex];
   const segLen = computeSegmentLength(targetSeg);
 
@@ -188,7 +192,6 @@ export function findBestCleanStartOnContour(contour, targetPoint) {
     const nextIsClean = isCleanStraightSegment(nextSeg, MIN_CLEAN_G01);
     const safeInset = Math.min(5, Math.max(3, segLen * 0.2));
 
-    // Chiếu targetPoint lên đoạn thẳng seg.from -> seg.to
     const dx = seg.to.x - seg.from.x;
     const dy = seg.to.y - seg.from.y;
     let proj = ((targetPoint.x - seg.from.x) * dx + (targetPoint.y - seg.from.y) * dy) / segLen;
@@ -197,7 +200,6 @@ export function findBestCleanStartOnContour(contour, targetPoint) {
     const maxOffset = nextIsClean ? segLen : segLen - safeInset;
     proj = Math.max(minOffset, Math.min(maxOffset, proj));
 
-    // Tránh tạo mảnh G01 siêu nhỏ (< 2.5mm) gần 2 đầu mút
     let chosenOffset = proj;
     if (chosenOffset > 0 && chosenOffset < MIN_SPLIT_FRAGMENT_MM) {
       chosenOffset = prevIsClean ? 0 : Math.max(MIN_SPLIT_FRAGMENT_MM, safeInset);
@@ -205,7 +207,6 @@ export function findBestCleanStartOnContour(contour, targetPoint) {
       chosenOffset = segLen - Math.max(MIN_SPLIT_FRAGMENT_MM, safeInset);
     }
 
-    // Nếu rơi đúng đầu cuối (segLen) và nextSeg cũng sạch -> tương đương offset 0 của nextSeg
     let segIndex = i;
     if (chosenOffset >= segLen - EPS) {
       if (nextIsClean) {
@@ -221,7 +222,6 @@ export function findBestCleanStartOnContour(contour, targetPoint) {
         ? clonePoint(segs[segIndex].from)
         : interpolateOnLine(seg.from, seg.to, chosenOffset, segLen);
 
-    // Đảm bảo sau khi làm tròn 1 chữ số thập phân, 2 mảnh tách không bị trùng đầu mút
     if (chosenOffset > EPS) {
       if (dist2D(pt, seg.from) < 1.5 || dist2D(pt, seg.to) < 1.5) {
         chosenOffset = segLen / 2;
@@ -231,7 +231,12 @@ export function findBestCleanStartOnContour(contour, targetPoint) {
     const finalPt =
       chosenOffset <= EPS
         ? clonePoint(segs[segIndex].from)
-        : interpolateOnLine(segs[segIndex].from, segs[segIndex].to, chosenOffset, computeSegmentLength(segs[segIndex]));
+        : interpolateOnLine(
+            segs[segIndex].from,
+            segs[segIndex].to,
+            chosenOffset,
+            computeSegmentLength(segs[segIndex]),
+          );
 
     const d = dist2D(targetPoint, finalPt);
     if (!best || d < best.distance) {
@@ -267,7 +272,6 @@ export function reanchorContourAtCleanG01(contour, targetPoint, extraMeta = {}) 
     return buildRotatedClosedContour(contour, candidate.segIndex, candidate.offset, extraMeta);
   }
 
-  // Trường hợp contour nhỏ không có đoạn G01 >= 15mm (như lỗ tyren tròn có lead-in/out 1mm)
   const segs = contour.segments;
   const firstIsArc = segs[0].type === 'G02' || segs[0].type === 'G03';
   const lastIsArc = segs[segs.length - 1].type === 'G02' || segs[segs.length - 1].type === 'G03';
@@ -282,7 +286,6 @@ export function reanchorContourAtCleanG01(contour, targetPoint, extraMeta = {}) 
     };
   }
 
-  // Nếu bị mở/kết thúc trên cung tròn nhưng vẫn có đoạn G01 bất kỳ -> tách tại giữa đoạn G01 dài nhất
   let longestG01Idx = -1;
   let longestG01Len = 0;
   for (let i = 0; i < segs.length; i += 1) {
@@ -309,9 +312,9 @@ export function reanchorContourAtCleanG01(contour, targetPoint, extraMeta = {}) 
 }
 
 /**
- * Thu thập danh sách các điểm tách G01 sạch tiềm năng trên 1 contour khép kín (dùng cho Chế độ 3).
+ * Thu thập danh sách các điểm tách G01 sạch trên 1 contour khép kín (hỗ trợ căn theo targetX hoặc targetY).
  */
-function collectCleanSplitPoints(contour, targetY = null) {
+function collectCleanSplitPoints(contour, { targetX = null, targetY = null } = {}) {
   const segs = contour.segments;
   const n = segs.length;
   const points = [];
@@ -340,11 +343,23 @@ function collectCleanSplitPoints(contour, targetY = null) {
         points.push({ segIndex: i, offset: len - inset, point: p2 });
       }
     }
-    // Nếu đoạn thẳng cắt qua cao độ targetY, thêm chính điểm giao đó (cách 2 đầu ít nhất 4mm)
     if (targetY !== null) {
       const dy = seg.to.y - seg.from.y;
       if (Math.abs(dy) >= 10) {
         const t = (targetY - seg.from.y) / dy;
+        const off = t * len;
+        if (off >= 4 && off <= len - 4) {
+          const pt = interpolateOnLine(seg.from, seg.to, off, len);
+          if (dist2D(pt, seg.from) >= 2.5 && dist2D(pt, seg.to) >= 2.5) {
+            points.push({ segIndex: i, offset: off, point: pt });
+          }
+        }
+      }
+    }
+    if (targetX !== null) {
+      const dx = seg.to.x - seg.from.x;
+      if (Math.abs(dx) >= 10) {
+        const t = (targetX - seg.from.x) / dx;
         const off = t * len;
         if (off >= 4 && off <= len - 4) {
           const pt = interpolateOnLine(seg.from, seg.to, off, len);
@@ -360,21 +375,27 @@ function collectCleanSplitPoints(contour, targetY = null) {
 }
 
 /**
- * Tách 1 contour khép kín tại 2 điểm G01 sạch (một phía Phải, một phía Trái) thành 2 chuỗi hở (dùng cho Chế độ 3).
- * Cả 2 chuỗi đều đảm bảo đoạn đầu và đoạn cuối là G01 sạch, tuyệt đối không mở/kết thúc trên cung G02/G03.
+ * Tách 1 contour khép kín thành 2 chuỗi hở sạch (đầu & cuối luôn là G01, tuyệt đối không mở/đóng trên G02/G03).
+ * @param {'x'|'y'} axis 'x': tách 2 đầu theo trục X (cùng cao độ targetY); 'y': tách 2 đầu theo trục Y (cùng hoành độ targetX).
  */
-function splitClosedContourIntoTwoCleanChains(partItem, targetY = null) {
+function splitContourIntoTwoCleanHalves(partItem, axis = 'y', alignCoord = null) {
   const contour = partItem.contour;
   if (!contour.isClosed || contour.segments.length < 4) return null;
 
+  const desiredX =
+    axis === 'y' ? alignCoord ?? (partItem.bounds.minX + partItem.bounds.maxX) / 2 : null;
   const desiredY =
-    targetY ?? (partItem.bounds.minY + partItem.bounds.maxY) / 2;
-  const candidates = collectCleanSplitPoints(contour, desiredY);
+    axis === 'x' ? alignCoord ?? (partItem.bounds.minY + partItem.bounds.maxY) / 2 : null;
+
+  const candidates = collectCleanSplitPoints(contour, {
+    targetX: desiredX,
+    targetY: desiredY,
+  });
   if (candidates.length < 2) return null;
 
-  const minSeparation = Math.max(100, partItem.bounds.width * 0.35);
+  const span = axis === 'x' ? partItem.bounds.width : partItem.bounds.height;
+  const minPrimarySpan = Math.max(80, span * 0.35);
 
-  // Chọn 1 điểm sạch gần biên Phải nhất và 1 điểm sạch gần biên Trái nhất (khác đoạn), cùng cao độ Y gần desiredY
   let bestPair = null;
   let bestScore = Number.NEGATIVE_INFINITY;
 
@@ -386,14 +407,17 @@ function splitClosedContourIntoTwoCleanChains(partItem, targetY = null) {
 
       const dx = Math.abs(ca.point.x - cb.point.x);
       const dy = Math.abs(ca.point.y - cb.point.y);
-      const d = Math.hypot(dx, dy);
-      if (d < minSeparation || dx < minSeparation * 0.75) continue;
+      const primary = axis === 'x' ? dx : dy;
+      const secondary = axis === 'x' ? dy : dx;
+      if (primary < minPrimarySpan) continue;
 
-      const midY = (ca.point.y + cb.point.y) / 2;
-      const distToRowY = Math.abs(midY - desiredY);
+      const alignErr =
+        axis === 'x'
+          ? Math.abs((ca.point.y + cb.point.y) / 2 - desiredY)
+          : Math.abs((ca.point.x + cb.point.x) / 2 - desiredX);
 
-      // Ưu tiên 2 điểm tách nằm ngang nhau (dy nhỏ), sát hai biên Trái-Phải (dx lớn), gần đường giữa hàng
-      const score = dx * 2.2 - dy * 3.5 - distToRowY * 0.6;
+      // Ưu tiên tách xa nhau trên trục chính, thẳng hàng trên trục phụ và sát đường căn alignCoord
+      const score = primary * 2.2 - secondary * 3.5 - alignErr * 1.1;
       if (score > bestScore) {
         bestScore = score;
         bestPair = [ca, cb];
@@ -413,7 +437,7 @@ function splitClosedContourIntoTwoCleanChains(partItem, targetY = null) {
 
   let splitIdx = -1;
   let splitOffset = 0;
-  let bestDist = Number.POSITIVE_INFINITY;
+  let bestErr = Number.POSITIVE_INFINITY;
 
   for (let i = 1; i < rSegs.length - 1; i += 1) {
     const seg = rSegs[i];
@@ -430,8 +454,8 @@ function splitClosedContourIntoTwoCleanChains(partItem, targetY = null) {
     const closest = interpolateOnLine(seg.from, seg.to, proj, len);
     const err = dist2D(closest, pB.point);
 
-    if (err < 0.8 && err < bestDist) {
-      bestDist = err;
+    if (err < 0.8 && err < bestErr) {
+      bestErr = err;
       splitIdx = i;
       splitOffset = proj;
     }
@@ -501,35 +525,26 @@ function splitClosedContourIntoTwoCleanChains(partItem, targetY = null) {
     return null;
   }
 
-  const avgY = (segs) => {
-    let sum = 0;
-    for (const s of segs) sum += (s.from.y + s.to.y) / 2;
-    return sum / segs.length;
-  };
-
-  const c1 = {
-    partId: partItem.id,
-    role: 'part',
-    startPoint: clonePoint(chain1Segs[0].from),
-    endPoint: clonePoint(chain1Segs[chain1Segs.length - 1].to),
-    segments: chain1Segs,
-    isClosed: false,
-    isSplitChain: true,
-    meanY: avgY(chain1Segs),
-  };
-  const c2 = {
-    partId: partItem.id,
-    role: 'part',
-    startPoint: clonePoint(chain2Segs[0].from),
-    endPoint: clonePoint(chain2Segs[chain2Segs.length - 1].to),
-    segments: chain2Segs,
-    isClosed: false,
-    isSplitChain: true,
-    meanY: avgY(chain2Segs),
-  };
-
-  // Trả về [chuỗi thấp hơn (dưới), chuỗi cao hơn (trên)]
-  return c1.meanY <= c2.meanY ? [c1, c2] : [c2, c1];
+  return [
+    {
+      partId: partItem.id,
+      role: 'part',
+      startPoint: clonePoint(chain1Segs[0].from),
+      endPoint: clonePoint(chain1Segs[chain1Segs.length - 1].to),
+      segments: chain1Segs,
+      isClosed: false,
+      isSplitChain: true,
+    },
+    {
+      partId: partItem.id,
+      role: 'part',
+      startPoint: clonePoint(chain2Segs[0].from),
+      endPoint: clonePoint(chain2Segs[chain2Segs.length - 1].to),
+      segments: chain2Segs,
+      isClosed: false,
+      isSplitChain: true,
+    },
+  ];
 }
 
 /**
@@ -578,7 +593,11 @@ export function resolveActiveMicroJointIds(validation, options = {}) {
 }
 
 /**
- * Tính các chỉ số quãng đường của 1 chương trình CNC (khởi hành từ gốc (0,0) và kết thúc về gốc (0,0)).
+ * Tính đầy đủ chỉ số quãng đường của 1 chương trình CNC:
+ * - interPartRapidDistance: Không tải giữa các chi tiết (từ gốc (0,0) qua mọi chi tiết & cắt đứt cuối tấm, KHÔNG tính đoạn cố định về gốc cuối tấm)
+ * - returnHomeDistance: Đoạn cố định cuối chương trình quay về gốc máy (0,0)
+ * - rapidDistance: Tổng không tải (interPartRapidDistance + returnHomeDistance)
+ * - cutDistance, totalDistance, pierceCount
  */
 export function computeProgramMetrics(programOrContours) {
   const contours = Array.isArray(programOrContours)
@@ -586,7 +605,7 @@ export function computeProgramMetrics(programOrContours) {
     : programOrContours?.contours ?? [];
 
   let pos = { x: 0, y: 0 };
-  let rapidDistance = 0;
+  let interPartRapidDistance = 0;
   let cutDistance = 0;
   let bridgeDistance = 0;
   let pierceCount = 0;
@@ -594,7 +613,7 @@ export function computeProgramMetrics(programOrContours) {
   for (const contour of contours) {
     if (!contour?.segments?.length) continue;
     const start = contour.startPoint ?? contour.segments[0].from;
-    rapidDistance += dist2D(pos, start);
+    interPartRapidDistance += dist2D(pos, start);
     pierceCount += 1;
 
     for (const seg of contour.segments) {
@@ -607,13 +626,13 @@ export function computeProgramMetrics(programOrContours) {
     pos = contour.endPoint ?? lastSeg.to;
   }
 
-  if (contours.length > 0) {
-    rapidDistance += dist2D(pos, { x: 0, y: 0 });
-  }
-
+  const returnHomeDistance = contours.length > 0 ? dist2D(pos, { x: 0, y: 0 }) : 0;
+  const rapidDistance = interPartRapidDistance + returnHomeDistance;
   const totalDistance = rapidDistance + cutDistance;
 
   return {
+    interPartRapidDistance: Number(interPartRapidDistance.toFixed(1)),
+    returnHomeDistance: Number(returnHomeDistance.toFixed(1)),
     rapidDistance: Number(rapidDistance.toFixed(1)),
     cutDistance: Number(cutDistance.toFixed(1)),
     bridgeDistance: Number(bridgeDistance.toFixed(1)),
@@ -624,17 +643,20 @@ export function computeProgramMetrics(programOrContours) {
 }
 
 /**
- * Chuẩn bị đường cắt đứt cuối tấm ở đầu chương trình:
- * chạy từ trên xuống dưới (Y cao -> Y thấp) để mỏ cắt hạ đúng góc Dưới-Phải trước khi quét Phải -> Trái.
+ * Chuẩn bị Đường cắt đứt cuối tấm đặt ở CUỐI chương trình (tại X_max),
+ * chọn chiều cắt (Y_low -> Y_high hay Y_high -> Y_low) sao cho đầu vào gần vị trí kết thúc của chi tiết cuối cùng nhất.
  */
-function prepareLeadingRipCut(ripCutItem) {
+function prepareTrailingRipCut(ripCutItem, fromPos) {
   if (!ripCutItem) return null;
   const orig = ripCutItem.contour;
-  const startY = orig.startPoint.y;
-  const endY = orig.endPoint.y;
+  const fwdStart = orig.startPoint;
+  const fwdEnd = orig.endPoint;
+
+  const costFwd = dist2D(fromPos, fwdStart) + 0.1 * dist2D(fwdEnd, ORIGIN_POINT);
+  const costRev = dist2D(fromPos, fwdEnd) + 0.1 * dist2D(fwdStart, ORIGIN_POINT);
 
   const segments =
-    startY < endY ? reverseSegments(orig.segments) : orig.segments.map(cloneSegment);
+    costRev < costFwd ? reverseSegments(orig.segments) : orig.segments.map(cloneSegment);
   const startPoint = clonePoint(segments[0].from);
   const endPoint = clonePoint(segments[segments.length - 1].to);
 
@@ -650,7 +672,7 @@ function prepareLeadingRipCut(ripCutItem) {
 }
 
 /**
- * Sắp xếp cắt các lỗ trong của 1 chi tiết theo khoảng cách gần nhất từ currentPos.
+ * Sắp xếp cắt các lỗ trong (cổ trổ & lỗ tyren) của 1 chi tiết theo khoảng cách gần nhất từ startPos.
  */
 function emitHolesForPart(holes, startPos) {
   const remaining = [...holes];
@@ -686,9 +708,9 @@ function emitHolesForPart(holes, startPos) {
 
 /**
  * Tinh chỉnh điểm mở cắt G01 sạch cho chuỗi contour khép kín (3 lượt tối ưu cục bộ)
- * sao cho tổng quãng chạy không tải từ điểm trước -> điểm mở cắt -> điểm sau đạt nhỏ nhất.
+ * tiến dần từ initialStartPos -> endTargetPos (đầu đường cắt đứt cuối tấm X_max).
  */
-function refineClosedAnchors(orderedContours, initialStartPos) {
+function refineClosedAnchors(orderedContours, initialStartPos, endTargetPos) {
   if (orderedContours.length === 0) return orderedContours;
   const result = orderedContours.map((c) => ({ ...c }));
 
@@ -698,7 +720,7 @@ function refineClosedAnchors(orderedContours, initialStartPos) {
       if (c.role !== 'part' || !c.isClosed) continue;
 
       const prevPt = i === 0 ? initialStartPos : result[i - 1].endPoint;
-      const nextPt = i === result.length - 1 ? { x: 0, y: 0 } : result[i + 1].startPoint;
+      const nextPt = i === result.length - 1 ? endTargetPos : result[i + 1].startPoint;
 
       const probes = [
         prevPt,
@@ -731,10 +753,7 @@ function refineClosedAnchors(orderedContours, initialStartPos) {
   return result;
 }
 
-/**
- * Tạo chuỗi contour từ danh sách thứ tự chi tiết đã chốt (tự động chèn lỗ trước nếu holesFirst = true).
- */
-function buildContoursFromItemOrder(orderedItems, holesByParent, startPos, holesFirst) {
+function buildContoursFromItemOrder(orderedItems, holesByParent, startPos, endTarget, holesFirst) {
   const orderedContours = [];
   let pos = startPos;
 
@@ -758,13 +777,53 @@ function buildContoursFromItemOrder(orderedItems, holesByParent, startPos, holes
     pos = anchored.endPoint;
   }
 
-  return refineClosedAnchors(orderedContours, startPos);
+  return refineClosedAnchors(orderedContours, startPos, endTarget);
 }
 
 /**
- * CHẾ ĐỘ 1: Cắt trọn chi tiết — Gom cụm góc giao & chạy zíc-zắc Phải→Trái, Dưới→Trên.
+ * Chia danh sách chi tiết thành các dải theo trục X tăng dần (0 -> X_max).
  */
-function optimizeMode1ClusterZigZag(validation, startPos, holesFirst) {
+function groupItemsIntoXBands(items) {
+  const sortedByCx = [...items].sort((a, b) => {
+    const cxa = (a.bounds.minX + a.bounds.maxX) / 2;
+    const cxb = (b.bounds.minX + b.bounds.maxX) / 2;
+    if (Math.abs(cxa - cxb) > 10) return cxa - cxb;
+    return a.bounds.minY - b.bounds.minY;
+  });
+
+  const avgWidth =
+    items.reduce((sum, p) => sum + Math.max(60, p.bounds.width), 0) / Math.max(1, items.length);
+  const bandTol = Math.max(80, avgWidth * 0.48);
+
+  const bands = [];
+  for (const item of sortedByCx) {
+    const cx = (item.bounds.minX + item.bounds.maxX) / 2;
+    const lastBand = bands[bands.length - 1];
+    if (lastBand && Math.abs(cx - lastBand.meanCx) <= bandTol) {
+      lastBand.items.push(item);
+      lastBand.minX = Math.min(lastBand.minX, item.bounds.minX);
+      lastBand.maxX = Math.max(lastBand.maxX, item.bounds.maxX);
+      lastBand.meanCx =
+        lastBand.items.reduce((s, it) => s + (it.bounds.minX + it.bounds.maxX) / 2, 0) /
+        lastBand.items.length;
+    } else {
+      bands.push({
+        items: [item],
+        minX: item.bounds.minX,
+        maxX: item.bounds.maxX,
+        meanCx: cx,
+      });
+    }
+  }
+
+  return bands;
+}
+
+/**
+ * CHẾ ĐỘ 1: Cắt trọn 100% chi tiết theo cụm ngã tư, xuất phát từ gốc (0,0),
+ * tiến dần dọc cuộn tôn X: 0 -> X_max và quét zíc-zắc ngang khổ tôn Y: 0 -> 1200 rồi 1200 -> 0.
+ */
+function optimizeMode1ClusterZigZag(validation, startPos, endTarget, holesFirst) {
   const holesByParent = new Map();
   for (const h of validation.holes) {
     const list = holesByParent.get(h.parentId) ?? [];
@@ -778,56 +837,32 @@ function optimizeMode1ClusterZigZag(validation, startPos, holesFirst) {
 
   if (items.length === 0) return [];
 
-  // Chia cột dọc từ Phải -> Trái dựa theo tâm X để không bỏ sót chi tiết cùng cột
-  const sortedByCx = [...items].sort((a, b) => {
-    const cxa = (a.bounds.minX + a.bounds.maxX) / 2;
-    const cxb = (b.bounds.minX + b.bounds.maxX) / 2;
-    if (Math.abs(cxb - cxa) > 10) return cxb - cxa;
-    return a.bounds.minY - b.bounds.minY;
-  });
+  const bands = groupItemsIntoXBands(items);
 
-  const avgWidth =
-    items.reduce((sum, p) => sum + Math.max(60, p.bounds.width), 0) / items.length;
-  const colTolerance = Math.max(80, avgWidth * 0.48);
-
-  const columns = [];
-  for (const item of sortedByCx) {
-    const cx = (item.bounds.minX + item.bounds.maxX) / 2;
-    const lastCol = columns[columns.length - 1];
-    if (lastCol && Math.abs(cx - lastCol.meanCx) <= colTolerance) {
-      lastCol.items.push(item);
-      lastCol.meanCx =
-        lastCol.items.reduce((s, it) => s + (it.bounds.minX + it.bounds.maxX) / 2, 0) /
-        lastCol.items.length;
-    } else {
-      columns.push({ items: [item], meanCx: cx });
-    }
-  }
-
-  // Gán chỉ số cột cho từng chi tiết và sắp zíc-zắc Phải -> Trái, bắt đầu Dưới -> Trên ở cột 0
-  const colIndexById = new Map();
+  // Gán chỉ số dải X (0 -> X_max) và sắp zíc-zắc Y: 0 -> 1200 ở dải chẵn, 1200 -> 0 ở dải lẻ
+  const bandIndexById = new Map();
   const baseOrder = [];
-  columns.forEach((col, colIdx) => {
-    const ascendingY = colIdx % 2 === 0;
-    col.items.sort((a, b) =>
+  bands.forEach((band, bandIdx) => {
+    const ascendingY = bandIdx % 2 === 0;
+    band.items.sort((a, b) =>
       ascendingY ? a.bounds.minY - b.bounds.minY : b.bounds.maxY - a.bounds.maxY,
     );
-    for (const it of col.items) {
-      colIndexById.set(it.id, colIdx);
+    for (const it of band.items) {
+      bandIndexById.set(it.id, bandIdx);
       baseOrder.push(it);
     }
   });
 
-  // Gom cụm góc giao giữa cột hiện tại và tối đa cột liền kề bên trái (colIdx + 1) để tránh nhảy ngược về phải
+  // Gom cụm ngã tư trong cùng dải X hiện tại và tối đa dải kế tiếp (bandIdx + 1) để luôn tiến theo X tăng
   const visited = new Set();
   const orderedContours = [];
   let pos = startPos;
 
   const getCorners = (b) => [
-    { x: b.minX, y: b.minY },
-    { x: b.minX, y: b.maxY },
     { x: b.maxX, y: b.minY },
     { x: b.maxX, y: b.maxY },
+    { x: b.minX, y: b.minY },
+    { x: b.minX, y: b.maxY },
   ];
 
   const distToBox = (b, hub) => {
@@ -838,9 +873,8 @@ function optimizeMode1ClusterZigZag(validation, startPos, holesFirst) {
 
   for (const seed of baseOrder) {
     if (visited.has(seed.id)) continue;
-    const seedCol = colIndexById.get(seed.id) ?? 0;
+    const seedBand = bandIndexById.get(seed.id) ?? 0;
 
-    // Ưu tiên góc giao bên Trái của seed để gom cùng cột hoặc cột kế tiếp bên Trái
     const corners = getCorners(seed.bounds);
     let bestHub = null;
     let bestCluster = [seed];
@@ -849,8 +883,8 @@ function optimizeMode1ClusterZigZag(validation, startPos, holesFirst) {
     for (const hub of corners) {
       const neighbors = baseOrder.filter((other) => {
         if (visited.has(other.id) || other.id === seed.id) return false;
-        const otherCol = colIndexById.get(other.id) ?? 0;
-        if (otherCol < seedCol || otherCol > seedCol + 1) return false;
+        const otherBand = bandIndexById.get(other.id) ?? 0;
+        if (otherBand < seedBand || otherBand > seedBand + 1) return false;
         return distToBox(other.bounds, hub) <= CORNER_CLUSTER_RADIUS_MM;
       });
       if (neighbors.length === 0) continue;
@@ -866,11 +900,10 @@ function optimizeMode1ClusterZigZag(validation, startPos, holesFirst) {
     }
 
     if (bestHub && bestCluster.length >= 2) {
-      // Sắp các chi tiết trong cụm theo cột Phải -> Trái, sau đó gần vị trí hiện tại
       bestCluster.sort((a, b) => {
-        const ca = colIndexById.get(a.id) ?? 0;
-        const cb = colIndexById.get(b.id) ?? 0;
-        if (ca !== cb) return ca - cb;
+        const ba = bandIndexById.get(a.id) ?? 0;
+        const bb = bandIndexById.get(b.id) ?? 0;
+        if (ba !== bb) return ba - bb;
         return dist2D(pos, { x: a.bounds.minX, y: a.bounds.minY }) -
           dist2D(pos, { x: b.bounds.minX, y: b.bounds.minY });
       });
@@ -920,13 +953,14 @@ function optimizeMode1ClusterZigZag(validation, startPos, holesFirst) {
     }
   }
 
-  return refineClosedAnchors(orderedContours, startPos);
+  return refineClosedAnchors(orderedContours, startPos, endTarget);
 }
 
 /**
- * CHẾ ĐỘ 2: Cắt trọn chi tiết — Chuyển sang chi tiết gần nhất (xuất phát từ góc Dưới-Phải + tinh chỉnh 2-opt).
+ * CHẾ ĐỘ 2: Cắt trọn 100% chi tiết theo lân cận gần nhất, xuất phát từ chi tiết gần gốc (0,0) nhất
+ * và tiến dần tới đầu đường cắt đứt cuối tấm X_max.
  */
-function optimizeMode2NearestPart(validation, startPos, holesFirst) {
+function optimizeMode2NearestPart(validation, startPos, endTarget, holesFirst) {
   const holesByParent = new Map();
   for (const h of validation.holes) {
     const list = holesByParent.get(h.parentId) ?? [];
@@ -969,26 +1003,25 @@ function optimizeMode2NearestPart(validation, startPos, holesFirst) {
     pos = cleanCand ? cleanCand.point : chosen.contour.startPoint;
   }
 
-  // Tinh chỉnh 2-opt nhẹ theo tâm chi tiết (giữ nguyên chi tiết đầu tại góc Dưới-Phải) để gỡ nút chéo
+  // Tinh chỉnh 2-opt nhẹ giữ chi tiết đầu sát (0,0) và kết thúc sát endTarget (X_max)
   const centerOf = (item) => ({
     x: (item.bounds.minX + item.bounds.maxX) / 2,
     y: (item.bounds.minY + item.bounds.maxY) / 2,
   });
 
   if (orderedItems.length >= 4) {
-    const home = { x: 0, y: 0 };
     const tourCost = (arr) => {
       let sum = dist2D(startPos, centerOf(arr[0]));
       for (let i = 0; i < arr.length - 1; i += 1) {
         sum += dist2D(centerOf(arr[i]), centerOf(arr[i + 1]));
       }
-      sum += dist2D(centerOf(arr[arr.length - 1]), home);
+      sum += dist2D(centerOf(arr[arr.length - 1]), endTarget);
       return sum;
     };
 
     let improved = true;
     let iter = 0;
-    while (improved && iter < 12) {
+    while (improved && iter < 80) {
       improved = false;
       iter += 1;
       const baseCost = tourCost(orderedItems);
@@ -1010,16 +1043,34 @@ function optimizeMode2NearestPart(validation, startPos, holesFirst) {
     }
   }
 
-  return buildContoursFromItemOrder(orderedItems, holesByParent, startPos, holesFirst);
+  return buildContoursFromItemOrder(orderedItems, holesByParent, startPos, endTarget, holesFirst);
 }
 
 /**
- * CHẾ ĐỘ 3: Cắt đường ngắn nhất Phải→Trái, Dưới→Trên (không ép cắt hết 1 chi tiết).
- * Tách mỗi chi tiết thành 2 chuỗi sạch (nửa dưới & nửa trên nối biên Phải <-> biên Trái),
- * gom thành các dải ngang Dưới→Trên để mỏ cắt chạy luồn liên tục Phải→Trái / Trái→Phải
- * qua các chi tiết liền kề với bước nhảy chỉ vài milimet, không phải vòng lại đóng từng chi tiết.
+ * Tính nhanh quãng không tải giữa chi tiết của 1 dãy contour ứng viên (kèm đường cắt đứt cuối tấm).
  */
-function optimizeMode3ShortestFree(validation, startPos, holesFirst) {
+function measureCandidateInterPartRapid(bodyContours, ripCutItem) {
+  let pos = ORIGIN_POINT;
+  let rapid = 0;
+  for (const c of bodyContours) {
+    rapid += dist2D(pos, c.startPoint);
+    pos = c.endPoint;
+  }
+  if (ripCutItem) {
+    const rip = prepareTrailingRipCut(ripCutItem, pos);
+    rapid += dist2D(pos, rip.startPoint);
+  }
+  return rapid;
+}
+
+/**
+ * Chế độ 3 — Chiến lược A: Dải ngang theo cột X (tiến X: 0 -> X_max).
+ * Trên mỗi cột có >= 2 chi tiết xếp theo Y, chia mỗi chi tiết thành 2 nửa dọc theo cùng 1 đường thẳng đứng targetX:
+ * - Nửa tiến: đi từ đầu dải sang cuối dải (Y: 0 -> 1200 hoặc 1200 -> 0), nhảy khe 4mm giữa các chi tiết.
+ * - Cuối dải quay đầu cắt nửa còn lại để khép kín.
+ * Xen kẽ targetX ở biên trên (maxX) cột chẵn và biên dưới (minX) cột lẻ để nhảy giữa 2 cột liền kề chỉ ~4mm!
+ */
+function buildMode3ColumnHalfStrips(validation, startPos, endTarget, holesFirst, invertParity = false) {
   const holesByParent = new Map();
   for (const h of validation.holes) {
     const list = holesByParent.get(h.parentId) ?? [];
@@ -1028,19 +1079,158 @@ function optimizeMode3ShortestFree(validation, startPos, holesFirst) {
   }
 
   const parts = [...validation.parts];
-  if (parts.length === 0 && validation.holes.length === 0) return [];
+  if (parts.length === 0) {
+    return validation.holes.length > 0 ? emitHolesForPart(validation.holes, startPos).emitted : [];
+  }
 
-  // Chia các chi tiết thành các hàng ngang từ Dưới -> Trên theo tọa độ Y
-  const sortedByY = [...parts].sort((a, b) => {
-    const cya = (a.bounds.minY + a.bounds.maxY) / 2;
-    const cyb = (b.bounds.minY + b.bounds.maxY) / 2;
-    return cya - cyb;
+  const bands = groupItemsIntoXBands(parts);
+  const emittedHolesForPart = new Set();
+  const orderedContours = [];
+  let pos = startPos;
+
+  const emitPartHolesIfNeeded = (partId) => {
+    if (!holesFirst || emittedHolesForPart.has(partId)) return;
+    emittedHolesForPart.add(partId);
+    const childHoles = holesByParent.get(partId) ?? [];
+    if (childHoles.length > 0) {
+      const { emitted, endPos } = emitHolesForPart(childHoles, pos);
+      orderedContours.push(...emitted);
+      pos = endPos;
+    }
+  };
+
+  bands.forEach((band, bandIdx) => {
+    // Sắp chi tiết trong dải theo Y tăng dần (0 -> 1200)
+    const bandParts = [...band.items].sort((a, b) => a.bounds.minY - b.bounds.minY);
+
+    if (bandParts.length === 1) {
+      // Dải chỉ có 1 chi tiết: giữ trọn 1 vòng khép kín, chọn điểm mở sạch gần pos (hoặc gần dải sau)
+      const part = bandParts[0];
+      emitPartHolesIfNeeded(part.id);
+      const nextBand = bands[bandIdx + 1];
+      const nextAnchor = nextBand ? { x: nextBand.minX, y: pos.y } : endTarget;
+      const targetProbe = bandIdx % 2 === 0 ? nextAnchor : pos;
+      const anchored = reanchorContourAtCleanG01(part.contour, targetProbe, {
+        partId: part.id,
+        role: 'part',
+        applyGapAtEnd: true,
+      });
+      orderedContours.push(anchored);
+      pos = anchored.endPoint;
+      return;
+    }
+
+    // Xen kẽ đường chia giữa biên maxX (cột chẵn) và minX (cột lẻ) để khe nhảy sang cột kế chỉ ~4mm
+    const alignToMaxX = invertParity ? bandIdx % 2 === 1 : bandIdx % 2 === 0;
+    const targetX = alignToMaxX ? band.maxX : band.minX;
+
+    // Xác định hướng tiến dọc trục Y gần pos nhất (Y: 0 -> 1200 hay 1200 -> 0)
+    const firstPart = bandParts[0];
+    const lastPart = bandParts[bandParts.length - 1];
+    const dLow = dist2D(pos, { x: targetX, y: firstPart.bounds.minY });
+    const dHigh = dist2D(pos, { x: targetX, y: lastPart.bounds.maxY });
+    const goUpY = bandIdx === 0 ? true : dLow <= dHigh;
+    const seq = goUpY ? bandParts : [...bandParts].reverse();
+
+    const splitEntries = seq.map((part) => ({
+      part,
+      halves: splitContourIntoTwoCleanHalves(part, 'y', targetX),
+    }));
+
+    // 1. NỬA TIẾN dọc theo dải Y (nhảy khe ngắn giữa các chi tiết liền kề)
+    const cutCount = new Map();
+    for (const entry of splitEntries) {
+      const { part, halves } = entry;
+      emitPartHolesIfNeeded(part.id);
+
+      if (halves) {
+        const ch = halves[0];
+        const fwdGoesUp = ch.endPoint.y >= ch.startPoint.y;
+        const useRev = fwdGoesUp !== goUpY;
+        const segs = useRev ? reverseSegments(ch.segments) : ch.segments.map(cloneSegment);
+        const contourOut = {
+          id: part.id,
+          partId: part.id,
+          role: 'part',
+          startPoint: clonePoint(segs[0].from),
+          endPoint: clonePoint(segs[segs.length - 1].to),
+          segments: segs,
+          isClosed: false,
+          isSplitChain: true,
+          applyGapAtEnd: false,
+        };
+        orderedContours.push(contourOut);
+        pos = contourOut.endPoint;
+        cutCount.set(part.id, 1);
+      } else {
+        const anchored = reanchorContourAtCleanG01(part.contour, pos, {
+          partId: part.id,
+          role: 'part',
+          applyGapAtEnd: true,
+        });
+        orderedContours.push(anchored);
+        pos = anchored.endPoint;
+        cutCount.set(part.id, 2);
+      }
+    }
+
+    // 2. CUỐI DẢI QUAY ĐẦU cắt nửa còn lại để khép kín toàn bộ chi tiết trong dải
+    for (let i = splitEntries.length - 1; i >= 0; i -= 1) {
+      const { part, halves } = splitEntries[i];
+      if (!halves || (cutCount.get(part.id) ?? 0) >= 2) continue;
+
+      const ch = halves[1];
+      const fwdGoesReturn = ch.endPoint.y >= ch.startPoint.y;
+      const wantGoUp = !goUpY;
+      const useRev = fwdGoesReturn !== wantGoUp;
+      const segs = useRev ? reverseSegments(ch.segments) : ch.segments.map(cloneSegment);
+      const contourOut = {
+        id: part.id,
+        partId: part.id,
+        role: 'part',
+        startPoint: clonePoint(segs[0].from),
+        endPoint: clonePoint(segs[segs.length - 1].to),
+        segments: segs,
+        isClosed: false,
+        isSplitChain: true,
+        applyGapAtEnd: true,
+      };
+      orderedContours.push(contourOut);
+      pos = contourOut.endPoint;
+    }
   });
 
+  if (!holesFirst && validation.holes.length > 0) {
+    const { emitted } = emitHolesForPart(validation.holes, pos);
+    orderedContours.push(...emitted);
+  }
+
+  return refineClosedAnchors(orderedContours, startPos, endTarget);
+}
+
+/**
+ * Chế độ 3 — Chiến lược B: Dải dọc theo X (dải chính tiến thẳng X: 0 -> X_max về đường cắt đứt cuối tấm,
+ * các dải phụ chia 2 nửa tiến/về để nhảy khe 4mm dọc dải và quay về đúng điểm rẽ mà không vòng ngược).
+ */
+function buildMode3RowBackboneWithHalfDetours(validation, startPos, endTarget, holesFirst) {
+  const holesByParent = new Map();
+  for (const h of validation.holes) {
+    const list = holesByParent.get(h.parentId) ?? [];
+    list.push(h);
+    holesByParent.set(h.parentId, list);
+  }
+
+  const parts = [...validation.parts];
+  if (parts.length === 0) {
+    return validation.holes.length > 0 ? emitHolesForPart(validation.holes, startPos).emitted : [];
+  }
+
+  // Chia các chi tiết thành các hàng dọc theo cuộn tôn (cùng dải Y)
+  const sortedByY = [...parts].sort(
+    (a, b) => (a.bounds.minY + a.bounds.maxY) / 2 - (b.bounds.minY + b.bounds.maxY) / 2,
+  );
   const avgHeight =
-    parts.length > 0
-      ? parts.reduce((s, p) => s + Math.max(60, p.bounds.height), 0) / parts.length
-      : 300;
+    parts.reduce((s, p) => s + Math.max(60, p.bounds.height), 0) / parts.length;
   const rowTol = Math.max(80, avgHeight * 0.45);
 
   const rows = [];
@@ -1057,176 +1247,75 @@ function optimizeMode3ShortestFree(validation, startPos, holesFirst) {
     }
   }
 
-  // Tạo các lượt quét (sweeps): mỗi hàng tách thành lượt quét chuỗi dưới & lượt quét chuỗi trên
-  const sweeps = [];
-  const totalChainsPerPart = new Map();
-  const cutChainsPerPart = new Map();
-  const emittedHolesForPart = new Set();
+  if (rows.length < 2) {
+    return buildMode3ColumnHalfStrips(validation, startPos, endTarget, holesFirst, false);
+  }
 
-  rows.forEach((row, rowIdx) => {
-    // Sắp chi tiết trong hàng theo trục X giảm dần (Phải -> Trái)
-    row.parts.sort((a, b) => b.bounds.maxX - a.bounds.maxX);
+  // Sắp mỗi hàng theo X tăng dần (0 -> X_max)
+  for (const r of rows) {
+    r.parts.sort((a, b) => a.bounds.minX - b.bounds.minX);
+    r.minX = r.parts[0].bounds.minX;
+    r.maxX = r.parts[r.parts.length - 1].bounds.maxX;
+  }
 
-    const lowerItems = [];
-    const upperItems = [];
-
-    for (const part of row.parts) {
-      const splitChains = splitClosedContourIntoTwoCleanChains(part, row.meanCy);
-      if (splitChains) {
-        totalChainsPerPart.set(part.id, 2);
-        cutChainsPerPart.set(part.id, 0);
-        lowerItems.push({ kind: 'chain', part, chain: splitChains[0] });
-        upperItems.push({ kind: 'chain', part, chain: splitChains[1] });
-      } else {
-        totalChainsPerPart.set(part.id, 1);
-        cutChainsPerPart.set(part.id, 0);
-        lowerItems.push({ kind: 'whole', part });
-      }
-    }
-
-    const sweepEndpoints = (items) => {
-      const first = items[0];
-      const last = items[items.length - 1];
-      const rightPt =
-        first.kind === 'chain'
-          ? first.chain.startPoint.x >= first.chain.endPoint.x
-            ? first.chain.startPoint
-            : first.chain.endPoint
-          : { x: first.part.bounds.maxX, y: (first.part.bounds.minY + first.part.bounds.maxY) / 2 };
-      const leftPt =
-        last.kind === 'chain'
-          ? last.chain.startPoint.x <= last.chain.endPoint.x
-            ? last.chain.startPoint
-            : last.chain.endPoint
-          : { x: last.part.bounds.minX, y: (last.part.bounds.minY + last.part.bounds.maxY) / 2 };
-      return { rightPt, leftPt };
-    };
-
-    if (lowerItems.length > 0) {
-      const ep = sweepEndpoints(lowerItems);
-      sweeps.push({
-        rowIdx,
-        subIdx: 0,
-        items: lowerItems,
-        rightPt: ep.rightPt,
-        leftPt: ep.leftPt,
-      });
-    }
-    if (upperItems.length > 0) {
-      const ep = sweepEndpoints(upperItems);
-      sweeps.push({
-        rowIdx,
-        subIdx: 1,
-        items: upperItems,
-        rightPt: ep.rightPt,
-        leftPt: ep.leftPt,
-      });
-    }
-  });
-
-  // Chọn thứ tự thực thi các lượt quét: lượt đầu tiên xuất phát tại góc Dưới-Phải (Row 0, Phải -> Trái),
-  // các lượt còn lại tối ưu tổng quãng nhảy kể cả bước cuối quay về gốc (0,0)
-  const orderedSweeps = [];
-  if (sweeps.length > 0) {
-    const firstSweep = sweeps[0];
-    const rest = sweeps.slice(1);
-    const home = { x: 0, y: 0 };
-
-    if (rest.length <= 7) {
-      // Tìm chính xác thứ tự & chiều quét tốt nhất cho tối đa 7 lượt còn lại (tối đa 5040 tổ hợp, chạy < 2ms)
-      let bestCost = Number.POSITIVE_INFINITY;
-      let bestPlan = null;
-
-      const dfs = (curPos, usedMask, accCost, plan) => {
-        if (accCost >= bestCost) return;
-        if (plan.length === rest.length) {
-          const total = accCost + dist2D(curPos, home);
-          if (total < bestCost) {
-            bestCost = total;
-            bestPlan = [...plan];
-          }
-          return;
-        }
-        for (let i = 0; i < rest.length; i += 1) {
-          if (usedMask & (1 << i)) continue;
-          const sw = rest[i];
-          const nextMask = usedMask | (1 << i);
-          // Thử hướng Phải -> Trái
-          const dR = dist2D(curPos, sw.rightPt);
-          plan.push({ sweep: sw, goLeftToRight: false });
-          dfs(sw.leftPt, nextMask, accCost + dR, plan);
-          plan.pop();
-          // Thử hướng Trái -> Phải
-          const dL = dist2D(curPos, sw.leftPt);
-          plan.push({ sweep: sw, goLeftToRight: true });
-          dfs(sw.rightPt, nextMask, accCost + dL, plan);
-          plan.pop();
-        }
-      };
-
-      dfs(firstSweep.leftPt, 0, dist2D(startPos, firstSweep.rightPt), []);
-      orderedSweeps.push({ sweep: firstSweep, goLeftToRight: false }, ...(bestPlan ?? []));
-    } else {
-      orderedSweeps.push({ sweep: firstSweep, goLeftToRight: false });
-      let curPos = firstSweep.leftPt;
-      const pool = [...rest];
-      while (pool.length > 0) {
-        let bestIdx = 0;
-        let goL2R = false;
-        let bestD = Number.POSITIVE_INFINITY;
-        for (let i = 0; i < pool.length; i += 1) {
-          const sw = pool[i];
-          const dR = dist2D(curPos, sw.rightPt);
-          const dL = dist2D(curPos, sw.leftPt);
-          if (dR < bestD) {
-            bestD = dR;
-            bestIdx = i;
-            goL2R = false;
-          }
-          if (dL < bestD) {
-            bestD = dL;
-            bestIdx = i;
-            goL2R = true;
-          }
-        }
-        const chosen = pool.splice(bestIdx, 1)[0];
-        orderedSweeps.push({ sweep: chosen, goLeftToRight: goL2R });
-        curPos = goL2R ? chosen.rightPt : chosen.leftPt;
-      }
+  // Chọn hàng dài nhất vươn tới X_max (và gần Y=0 nhất) làm trục chính tiến X: 0 -> X_max
+  let mainIdx = 0;
+  for (let i = 1; i < rows.length; i += 1) {
+    if (
+      rows[i].maxX > rows[mainIdx].maxX + 50 ||
+      (Math.abs(rows[i].maxX - rows[mainIdx].maxX) <= 50 && rows[i].meanCy < rows[mainIdx].meanCy)
+    ) {
+      mainIdx = i;
     }
   }
 
+  const mainRow = rows[mainIdx];
+  const auxRows = rows.filter((_, i) => i !== mainIdx);
+
+  const emittedHolesForPart = new Set();
   const orderedContours = [];
   let pos = startPos;
 
-  for (const { sweep: chosenSweep, goLeftToRight } of orderedSweeps) {
-    const seq = goLeftToRight ? [...chosenSweep.items].reverse() : chosenSweep.items;
+  const emitPartHolesIfNeeded = (partId) => {
+    if (!holesFirst || emittedHolesForPart.has(partId)) return;
+    emittedHolesForPart.add(partId);
+    const childHoles = holesByParent.get(partId) ?? [];
+    if (childHoles.length > 0) {
+      const { emitted, endPos } = emitHolesForPart(childHoles, pos);
+      orderedContours.push(...emitted);
+      pos = endPos;
+    }
+  };
 
-    for (const entry of seq) {
-      const part = entry.part;
+  // Hàm cắt trọn 1 dải phụ bằng 2 nửa (tiến dọc dải + cuối dải quay đầu khép kín), xuất phát & kết thúc tại cùng 1 đầu
+  const cutAuxRowAsTwoHalves = (auxRow, enterFromRight) => {
+    const seq = enterFromRight ? [...auxRow.parts].reverse() : [...auxRow.parts];
+    // Căn đường chia trong vùng giao Y chung của mọi chi tiết trong dải, gần phía dải chính nhất
+    const commonMinY = Math.max(...auxRow.parts.map((p) => p.bounds.minY));
+    const commonMaxY = Math.min(...auxRow.parts.map((p) => p.bounds.maxY));
+    const preferredY =
+      auxRow.meanCy > mainRow.meanCy ? commonMinY + 30 : commonMaxY - 30;
+    const facingY =
+      commonMaxY > commonMinY + 40
+        ? Math.max(commonMinY + 25, Math.min(commonMaxY - 25, preferredY))
+        : auxRow.meanCy;
 
-      if (holesFirst && !emittedHolesForPart.has(part.id)) {
-        emittedHolesForPart.add(part.id);
-        const childHoles = holesByParent.get(part.id) ?? [];
-        if (childHoles.length > 0) {
-          const { emitted, endPos } = emitHolesForPart(childHoles, pos);
-          orderedContours.push(...emitted);
-          pos = endPos;
-        }
-      }
+    const splitEntries = seq.map((part) => ({
+      part,
+      halves: splitContourIntoTwoCleanHalves(part, 'x', facingY),
+    }));
 
-      if (entry.kind === 'chain') {
-        const ch = entry.chain;
-        // Giữ hướng chuỗi đồng bộ với hướng lượt quét (Phải->Trái hay Trái->Phải)
-        const forwardGoesLeft = ch.endPoint.x <= ch.startPoint.x;
-        const wantGoLeft = !goLeftToRight;
-        const useReverse = forwardGoesLeft !== wantGoLeft;
-        const segs = useReverse ? reverseSegments(ch.segments) : ch.segments.map(cloneSegment);
+    const cutCount = new Map();
+    const wantGoIncreasingX = !enterFromRight;
 
-        const nextCount = (cutChainsPerPart.get(part.id) ?? 0) + 1;
-        cutChainsPerPart.set(part.id, nextCount);
-        const isFinalClosingChain = nextCount >= (totalChainsPerPart.get(part.id) ?? 1);
-
+    // Nửa tiến dọc dải phụ
+    for (const { part, halves } of splitEntries) {
+      emitPartHolesIfNeeded(part.id);
+      if (halves) {
+        const ch = halves[0];
+        const fwdIncX = ch.endPoint.x >= ch.startPoint.x;
+        const useRev = fwdIncX !== wantGoIncreasingX;
+        const segs = useRev ? reverseSegments(ch.segments) : ch.segments.map(cloneSegment);
         const contourOut = {
           id: part.id,
           partId: part.id,
@@ -1236,10 +1325,11 @@ function optimizeMode3ShortestFree(validation, startPos, holesFirst) {
           segments: segs,
           isClosed: false,
           isSplitChain: true,
-          applyGapAtEnd: isFinalClosingChain,
+          applyGapAtEnd: false,
         };
         orderedContours.push(contourOut);
         pos = contourOut.endPoint;
+        cutCount.set(part.id, 1);
       } else {
         const anchored = reanchorContourAtCleanG01(part.contour, pos, {
           partId: part.id,
@@ -1248,17 +1338,113 @@ function optimizeMode3ShortestFree(validation, startPos, holesFirst) {
         });
         orderedContours.push(anchored);
         pos = anchored.endPoint;
+        cutCount.set(part.id, 2);
+      }
+    }
+
+    // Cuối dải phụ quay đầu cắt nửa còn lại để khép kín, quay về đúng điểm rẽ
+    for (let i = splitEntries.length - 1; i >= 0; i -= 1) {
+      const { part, halves } = splitEntries[i];
+      if (!halves || (cutCount.get(part.id) ?? 0) >= 2) continue;
+
+      const ch = halves[1];
+      const fwdIncX = ch.endPoint.x >= ch.startPoint.x;
+      const wantReturnIncX = enterFromRight;
+      const useRev = fwdIncX !== wantReturnIncX;
+      const segs = useRev ? reverseSegments(ch.segments) : ch.segments.map(cloneSegment);
+      const contourOut = {
+        id: part.id,
+        partId: part.id,
+        role: 'part',
+        startPoint: clonePoint(segs[0].from),
+        endPoint: clonePoint(segs[segs.length - 1].to),
+        segments: segs,
+        isClosed: false,
+        isSplitChain: true,
+        applyGapAtEnd: true,
+      };
+      orderedContours.push(contourOut);
+      pos = contourOut.endPoint;
+    }
+  };
+
+  // Gắn mỗi dải phụ vào điểm rẽ thuận tiện nhất dọc trục chính (đầu trái X_min hoặc đầu phải X_max của dải phụ)
+  const usedAux = new Set();
+
+  for (let i = 0; i < mainRow.parts.length; i += 1) {
+    const part = mainRow.parts[i];
+
+    // Kiểm tra xem có dải phụ nào có đầu trái nằm ngay sát vị trí hiện tại (trước khi tiến qua part)
+    for (let a = 0; a < auxRows.length; a += 1) {
+      if (usedAux.has(a)) continue;
+      const aux = auxRows[a];
+      const dLeft = Math.abs(pos.x - aux.minX);
+      if (i > 0 && dLeft <= 120) {
+        usedAux.add(a);
+        cutAuxRowAsTwoHalves(aux, false);
+      }
+    }
+
+    emitPartHolesIfNeeded(part.id);
+    const anchored = reanchorContourAtCleanG01(part.contour, pos, {
+      partId: part.id,
+      role: 'part',
+      applyGapAtEnd: true,
+    });
+    orderedContours.push(anchored);
+    pos = anchored.endPoint;
+
+    // Kiểm tra xem có dải phụ nào có đầu phải nằm ngay sát sau part này không
+    for (let a = 0; a < auxRows.length; a += 1) {
+      if (usedAux.has(a)) continue;
+      const aux = auxRows[a];
+      if (Math.abs(part.bounds.maxX - aux.maxX) <= 180) {
+        usedAux.add(a);
+        cutAuxRowAsTwoHalves(aux, true);
       }
     }
   }
 
-  // Nếu người dùng bỏ chọn "Cắt lỗ trước biên ngoài", cắt các lỗ sau cùng theo thứ tự gần nhất
+  // Cắt nốt dải phụ chưa gắn (nếu có) theo đầu gần pos nhất
+  for (let a = 0; a < auxRows.length; a += 1) {
+    if (usedAux.has(a)) continue;
+    const aux = auxRows[a];
+    const enterFromRight = Math.abs(pos.x - aux.maxX) < Math.abs(pos.x - aux.minX);
+    cutAuxRowAsTwoHalves(aux, enterFromRight);
+  }
+
   if (!holesFirst && validation.holes.length > 0) {
     const { emitted } = emitHolesForPart(validation.holes, pos);
     orderedContours.push(...emitted);
   }
 
-  return orderedContours;
+  return refineClosedAnchors(orderedContours, startPos, endTarget);
+}
+
+/**
+ * CHẾ ĐỘ 3: Cắt đường ngắn nhất không ép cắt hết 1 chi tiết, xuất phát từ gốc (0,0) tiến dần X: 0 -> X_max.
+ * Đánh giá các phương án chia 2 nửa theo dải (dải ngang cột X và dải dọc hàng Y) và chọn phương án
+ * có quãng không tải giữa chi tiết ngắn nhất thực tế.
+ */
+function optimizeMode3ShortestFree(validation, startPos, endTarget, holesFirst) {
+  const candidates = [
+    buildMode3ColumnHalfStrips(validation, startPos, endTarget, holesFirst, false),
+    buildMode3ColumnHalfStrips(validation, startPos, endTarget, holesFirst, true),
+    buildMode3RowBackboneWithHalfDetours(validation, startPos, endTarget, holesFirst),
+  ];
+
+  let bestContours = candidates[0];
+  let bestRapid = measureCandidateInterPartRapid(bestContours, validation.ripCut);
+
+  for (let i = 1; i < candidates.length; i += 1) {
+    const r = measureCandidateInterPartRapid(candidates[i], validation.ripCut);
+    if (r < bestRapid - 0.1) {
+      bestRapid = r;
+      bestContours = candidates[i];
+    }
+  }
+
+  return bestContours;
 }
 
 /**
@@ -1289,7 +1475,6 @@ function applyMicroJoints(contours, activeGapPartIds, gapMm) {
 
     const lastIdx = segs.length - 1;
     const lastSeg = segs[lastIdx];
-    // Tuyệt đối không cắt/rút ngắn trên cung tròn G02/G03
     if (lastSeg.type !== 'G01') return contour;
 
     const len = computeSegmentLength(lastSeg);
@@ -1333,14 +1518,12 @@ function applyMicroJoints(contours, activeGapPartIds, gapMm) {
 }
 
 /**
- * Áp dụng "Cắt nối tiếp chi tiết" (giữ mỏ cắt cháy qua đoạn nối ngắn giữa 2 chi tiết liền kề).
- * Tự động bỏ qua bất kỳ chi tiết nào đang bật "Chừa cầu giữ phôi".
+ * Áp dụng "Cắt nối tiếp chi tiết" (mặc định Tắt, tự động bỏ qua chi tiết đang chừa cầu giữ phôi).
  */
 function applyBridgeCuts(contours, validation, activeGapPartIds, maxBridgeDistMm) {
   const bridges = [];
   if (contours.length < 2) return { contours, bridges };
 
-  // Tạo đa giác kiểm tra an toàn để đường cầu nối không cắt xuyên vào lòng chi tiết nào
   const partPolygons = validation.parts.map((p) => ({
     id: p.id,
     bounds: p.bounds,
@@ -1381,7 +1564,11 @@ function applyBridgeCuts(contours, validation, activeGapPartIds, maxBridgeDistMm
 
     if (canBridge) {
       const gapDist = dist2D(prev.endPoint, curr.startPoint);
-      if (gapDist > 0.2 && gapDist <= maxBridgeDistMm && !isMidpointInsideAnyPart(prev.endPoint, curr.startPoint)) {
+      if (
+        gapDist > 0.2 &&
+        gapDist <= maxBridgeDistMm &&
+        !isMidpointInsideAnyPart(prev.endPoint, curr.startPoint)
+      ) {
         const bridgeSeg = {
           type: 'G01',
           from: clonePoint(prev.endPoint),
@@ -1414,18 +1601,8 @@ function applyBridgeCuts(contours, validation, activeGapPartIds, maxBridgeDistMm
 }
 
 /**
- * Chạy tối ưu đường cắt cho 1 chế độ cụ thể.
- * @param {{ contours: Array }} program Chương trình CNC (thường đã qua adjustRipCut).
- * @param {{
- *   mode: 'cluster_zigzag' | 'nearest_part' | 'shortest_free',
- *   holesFirst?: boolean,
- *   microJointEnabled?: boolean,
- *   microJointMm?: number,
- *   smallPartMaxSideMm?: number,
- *   microJointOverrides?: Record<number, boolean>,
- *   bridgeCutEnabled?: boolean,
- *   bridgeMaxDistanceMm?: number,
- * }} options
+ * Chạy tối ưu đường cắt cho 1 chế độ theo đúng hệ trục thực tế máy Bodor:
+ * Xuất phát từ gốc (0,0) -> cắt tiến dần X: 0 -> X_max -> cắt đứt cuối tấm tại X_max -> về gốc (0,0).
  */
 export function optimizeCuttingPath(program, options = {}) {
   if (!program || !Array.isArray(program.contours)) {
@@ -1450,35 +1627,39 @@ export function optimizeCuttingPath(program, options = {}) {
     microJointOverrides: options.microJointOverrides,
   });
 
-  // 1. Đường cắt đứt cuối tấm (nếu có) chạy từ trên xuống dưới để đưa mỏ về đúng góc Dưới-Phải
-  const leadingRipCut = prepareLeadingRipCut(validation.ripCut);
-  const startPos = leadingRipCut
-    ? leadingRipCut.endPoint
-    : { x: round1(sheetBounds.maxX), y: round1(sheetBounds.minY) };
+  // Điểm xuất phát luôn là gốc máy Bodor (X=0, Y=0); điểm hướng tới cuối tấm là đường cắt đứt X_max
+  const startPos = ORIGIN_POINT;
+  const endTarget = validation.ripCut
+    ? { x: validation.ripCut.contour.startPoint.x, y: 0 }
+    : { x: round1(sheetBounds.maxX), y: 0 };
 
-  // 2. Tối ưu thứ tự & điểm bắt đầu cắt sạch theo từng chế độ
   let bodyContours;
   if (mode === OPTIMIZE_MODES.NEAREST_PART) {
-    bodyContours = optimizeMode2NearestPart(validation, startPos, holesFirst);
+    bodyContours = optimizeMode2NearestPart(validation, startPos, endTarget, holesFirst);
   } else if (mode === OPTIMIZE_MODES.SHORTEST_FREE) {
-    bodyContours = optimizeMode3ShortestFree(validation, startPos, holesFirst);
+    bodyContours = optimizeMode3ShortestFree(validation, startPos, endTarget, holesFirst);
   } else {
-    bodyContours = optimizeMode1ClusterZigZag(validation, startPos, holesFirst);
+    bodyContours = optimizeMode1ClusterZigZag(validation, startPos, endTarget, holesFirst);
   }
 
-  // 3. Áp dụng Chừa cầu giữ phôi (dừng sớm trước khép vòng)
+  // Áp dụng Chừa cầu giữ phôi (dừng sớm 0.5–1.0 mm trước khép vòng)
   const { contours: afterGap, microJoints } = applyMicroJoints(
     bodyContours,
     activeMicroJointPartIds,
     microJointMm,
   );
 
-  // 4. Áp dụng Cắt nối tiếp chi tiết (mặc định Tắt, tự bỏ qua chi tiết đang chừa cầu)
+  // Áp dụng Cắt nối tiếp chi tiết (mặc định Tắt, bỏ qua chi tiết đang chừa cầu)
   const { contours: afterBridge, bridges } = bridgeCutEnabled
     ? applyBridgeCuts(afterGap, validation, activeMicroJointPartIds, bridgeMaxDistanceMm)
     : { contours: afterGap, bridges: [] };
 
-  const finalContours = (leadingRipCut ? [leadingRipCut, ...afterBridge] : afterBridge).map(
+  // Đường cắt đứt cuối tấm (X_max) luôn đặt SAU CÙNG khi mỏ cắt đã tiến sát X_max
+  const lastEnd =
+    afterBridge.length > 0 ? afterBridge[afterBridge.length - 1].endPoint : ORIGIN_POINT;
+  const trailingRipCut = prepareTrailingRipCut(validation.ripCut, lastEnd);
+
+  const finalContours = (trailingRipCut ? [...afterBridge, trailingRipCut] : afterBridge).map(
     (c, idx) => ({
       ...c,
       id: idx + 1,
@@ -1501,7 +1682,7 @@ export function optimizeCuttingPath(program, options = {}) {
 }
 
 /**
- * So sánh tệp gốc với đầy đủ cả 3 chế độ tối ưu (quãng chạy không tải, tổng quãng đường, số lần đục mồi, % giảm).
+ * So sánh tệp gốc với cả 3 chế độ (tách rõ Không tải giữa chi tiết và Tổng không tải).
  */
 export function compareCuttingModes(program, options = {}) {
   const originalMetrics = computeProgramMetrics(program);
@@ -1512,6 +1693,7 @@ export function compareCuttingModes(program, options = {}) {
       shortLabel: 'Tệp gốc (chưa tối ưu)',
       label: 'Giữ nguyên thứ tự cắt gốc',
       metrics: originalMetrics,
+      interPartRapidReductionPercent: 0,
       rapidReductionPercent: 0,
       totalReductionPercent: 0,
       microJointCount: 0,
@@ -1526,6 +1708,16 @@ export function compareCuttingModes(program, options = {}) {
     });
     modes[modeDef.id] = result;
 
+    const interPartRapidReductionPercent =
+      originalMetrics.interPartRapidDistance > 0
+        ? Number(
+            (
+              ((originalMetrics.interPartRapidDistance - result.metrics.interPartRapidDistance) /
+                originalMetrics.interPartRapidDistance) *
+              100
+            ).toFixed(1),
+          )
+        : 0;
     const rapidReductionPercent =
       originalMetrics.rapidDistance > 0
         ? Number(
@@ -1552,6 +1744,7 @@ export function compareCuttingModes(program, options = {}) {
       shortLabel: modeDef.shortLabel,
       label: modeDef.label,
       metrics: result.metrics,
+      interPartRapidReductionPercent,
       rapidReductionPercent,
       totalReductionPercent,
       microJointCount: result.microJoints.length,
@@ -1573,8 +1766,7 @@ export function compareCuttingModes(program, options = {}) {
 }
 
 /**
- * Xây chuỗi các bước mô phỏng 2D (chạy không tải, cắt, cắt nối tiếp, quay về gốc)
- * kèm mốc quãng đường tích lũy để tua thanh trượt mượt mà ở mọi tốc độ 1x–50x.
+ * Xây chuỗi các bước mô phỏng 2D (chạy không tải, cắt, cắt nối tiếp, quay về gốc cuối tấm).
  */
 export function buildSimulationTimeline(programOrContours) {
   const contours = Array.isArray(programOrContours)
@@ -1628,7 +1820,7 @@ export function buildSimulationTimeline(programOrContours) {
     cursor = { ...(contour.endPoint ?? lastSeg.to) };
   }
 
-  // Bước chạy không tải cuối cùng đưa mỏ về gốc (0, 0)
+  // Bước cố định cuối cùng đưa mỏ về gốc máy (0,0) sau khi đã cắt đứt cuối tấm
   if (contours.length > 0) {
     const home = { x: 0, y: 0, z: 0 };
     const homeLen = dist2D(cursor, home);
@@ -1655,9 +1847,6 @@ export function buildSimulationTimeline(programOrContours) {
   };
 }
 
-/**
- * Nội suy vị trí mỏ cắt tại mốc quãng đường `distance` trên timeline mô phỏng.
- */
 export function sampleStepPoint(step, localDist) {
   const t = step.length > EPS ? Math.max(0, Math.min(1, localDist / step.length)) : 1;
 
