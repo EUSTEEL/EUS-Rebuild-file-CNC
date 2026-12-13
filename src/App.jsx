@@ -25,10 +25,12 @@ const INITIAL_PARAMS = {
   edgeSeekOffsetY: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.EDGE_SEEK_OFFSET_Y_MM,
   overcutMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.OVERCUT_MM,
   clampYToZero: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.CLAMP_Y_TO_ZERO,
+  safeCutEnabled: CNC_GUARDRAILS.SAFE_CUT_DEFAULT,
   holesFirst: true,
   microJointEnabled: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.ENABLED,
   microJointMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.DEFAULT_MM,
-  smallPartMaxSideMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_SMALL_PART_MAX_SIDE_MM,
+  smallPartMaxXMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_MAX_X_MM,
+  smallPartBothLtMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_LT_MM,
   bridgeCutEnabled: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.ENABLED,
   bridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
 };
@@ -42,6 +44,7 @@ export function App() {
   const [selectedMode, setSelectedMode] = useState(null);
   const [params, setParams] = useState(INITIAL_PARAMS);
   const [microJointOverridesBySheet, setMicroJointOverridesBySheet] = useState({});
+  const [customStartPointsBySheet, setCustomStartPointsBySheet] = useState({});
   const [loadingSample, setLoadingSample] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
   const headerInputRef = useRef(null);
@@ -60,7 +63,6 @@ export function App() {
         name: file.name,
         rawText: file.rawText,
         parsed: parseSeYoungCnc(file.rawText),
-        isUpdate: Boolean(existing),
       };
     });
 
@@ -128,6 +130,12 @@ export function App() {
       delete copy[id];
       return copy;
     });
+    setCustomStartPointsBySheet((prev) => {
+      if (!prev[id]) return prev;
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
   };
 
   const sheetsWithValidation = useMemo(
@@ -153,6 +161,11 @@ export function App() {
     [selectedSheet, microJointOverridesBySheet],
   );
 
+  const currentCustomStarts = useMemo(
+    () => (selectedSheet ? customStartPointsBySheet[selectedSheet.id] ?? {} : {}),
+    [selectedSheet, customStartPointsBySheet],
+  );
+
   const adjustedResult = useMemo(() => {
     if (!selectedSheet) return null;
     return adjustRipCut(selectedSheet.parsed, {
@@ -173,36 +186,44 @@ export function App() {
     if (!selectedSheet) return new Set();
     return resolveActiveMicroJointIds(selectedSheet.validation, {
       microJointEnabled: params.microJointEnabled,
-      smallPartMaxSideMm: params.smallPartMaxSideMm,
+      smallPartMaxXMm: params.smallPartMaxXMm,
+      smallPartBothLtMm: params.smallPartBothLtMm,
       microJointOverrides: currentSheetOverrides,
     });
   }, [
     selectedSheet,
     params.microJointEnabled,
-    params.smallPartMaxSideMm,
+    params.smallPartMaxXMm,
+    params.smallPartBothLtMm,
     currentSheetOverrides,
   ]);
 
   const comparison = useMemo(() => {
     if (!adjustedResult) return null;
     return compareCuttingModes(adjustedResult.program, {
+      safeCutEnabled: params.safeCutEnabled,
       holesFirst: params.holesFirst,
       microJointEnabled: params.microJointEnabled,
       microJointMm: params.microJointMm,
-      smallPartMaxSideMm: params.smallPartMaxSideMm,
+      smallPartMaxXMm: params.smallPartMaxXMm,
+      smallPartBothLtMm: params.smallPartBothLtMm,
       microJointOverrides: currentSheetOverrides,
       bridgeCutEnabled: params.bridgeCutEnabled,
       bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
+      customStartPoints: currentCustomStarts,
     });
   }, [
     adjustedResult,
+    params.safeCutEnabled,
     params.holesFirst,
     params.microJointEnabled,
     params.microJointMm,
-    params.smallPartMaxSideMm,
+    params.smallPartMaxXMm,
+    params.smallPartBothLtMm,
     currentSheetOverrides,
     params.bridgeCutEnabled,
     params.bridgeMaxDistanceMm,
+    currentCustomStarts,
   ]);
 
   const activePlan = useMemo(() => {
@@ -222,11 +243,10 @@ export function App() {
 
   const handleTogglePartMicroJoint = (partId) => {
     if (!selectedSheet) return;
-    // Tự bật tính năng Chừa cầu giữ phôi nếu người dùng bấm trực tiếp lên chi tiết trên bản vẽ
-    if (!params.microJointEnabled) {
+    const currentlyActive = activeMicroJointIds.has(partId);
+    if (!params.microJointEnabled && !currentlyActive) {
       setParams((prev) => ({ ...prev, microJointEnabled: true }));
     }
-    const currentlyActive = activeMicroJointIds.has(partId);
     setMicroJointOverridesBySheet((prev) => ({
       ...prev,
       [selectedSheet.id]: {
@@ -242,6 +262,31 @@ export function App() {
       const copy = { ...prev };
       delete copy[selectedSheet.id];
       return copy;
+    });
+  };
+
+  const handleSetPartStartPoint = (partId, point) => {
+    if (!selectedSheet || !point) return;
+    setCustomStartPointsBySheet((prev) => ({
+      ...prev,
+      [selectedSheet.id]: {
+        ...(prev[selectedSheet.id] ?? {}),
+        [partId]: { x: point.x, y: point.y },
+      },
+    }));
+  };
+
+  const handleClearPartStartPoint = (partId) => {
+    if (!selectedSheet) return;
+    setCustomStartPointsBySheet((prev) => {
+      const sheetStarts = prev[selectedSheet.id];
+      if (!sheetStarts || !sheetStarts[partId]) return prev;
+      const nextSheetStarts = { ...sheetStarts };
+      delete nextSheetStarts[partId];
+      return {
+        ...prev,
+        [selectedSheet.id]: nextSheetStarts,
+      };
     });
   };
 
@@ -308,8 +353,12 @@ export function App() {
           activeProgram={activePlan?.program ?? null}
           activeModeLabel={activeModeLabel}
           microJoints={activePlan?.microJoints ?? []}
+          bridges={activePlan?.bridges ?? []}
           activeMicroJointIds={activeMicroJointIds}
+          customStartPoints={currentCustomStarts}
           onTogglePartMicroJoint={handleTogglePartMicroJoint}
+          onSetPartStartPoint={handleSetPartStartPoint}
+          onClearPartStartPoint={handleClearPartStartPoint}
           params={params}
         />
         <ParametersPanel

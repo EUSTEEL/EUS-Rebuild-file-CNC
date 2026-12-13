@@ -30,13 +30,17 @@ export const CNC_GUARDRAILS = Object.freeze({
   ]),
   /** Độ dài tối thiểu của đoạn thẳng sạch để đặt điểm mở cắt (mm). */
   MIN_CLEAN_STRAIGHT_MM: 15,
-  /** Thông số mặc định cho Chừa cầu giữ phôi (mm). */
+  /** Cắt An Toàn (khóa X_min chi tiết không giảm) mặc định Bật. */
+  SAFE_CUT_DEFAULT: true,
+  /** Thông số mặc định cho Gap giữ phôi (mm). */
   MICRO_JOINT_DEFAULTS: Object.freeze({
-    ENABLED: true,
+    ENABLED: false,
     MIN_MM: 0.5,
     MAX_MM: 1.0,
     DEFAULT_MM: 0.8,
-    AUTO_SMALL_PART_MAX_SIDE_MM: 250,
+    /** Tự lọc theo khung bao vuông: X <= 50mm HOẶC cả X và Y < 200mm. */
+    AUTO_MAX_X_MM: 50,
+    AUTO_BOTH_LT_MM: 200,
   }),
   /** Thông số mặc định cho Cắt nối tiếp chi tiết. */
   BRIDGE_CUT_DEFAULTS: Object.freeze({

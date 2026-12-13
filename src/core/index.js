@@ -18,6 +18,8 @@ export {
   OPTIMIZE_MODES,
   computeSegmentLength,
   findBestCleanStartOnContour,
+  findNearestStartOnHole,
+  findNearestStartPointOnPart,
   reanchorContourAtCleanG01,
   detectSmallPartIds,
   resolveActiveMicroJointIds,

@@ -57,24 +57,18 @@ export function ParametersPanel({
                 <table className="compare-table" aria-label="Bảng so sánh chế độ cắt">
                   <thead>
                     <tr>
-                      <th>Chế độ</th>
-                      <th title="Không tải giữa chi tiết (không tính đoạn cố định về gốc cuối tấm)">
-                        Giữa CT
-                      </th>
-                      <th title="Tổng không tải (gồm cả đoạn cố định về gốc cuối tấm)">
-                        Tổng KT
-                      </th>
-                      <th title="Số lần đục mồi">Mồi</th>
-                      <th title="Tỷ lệ giảm không tải giữa chi tiết so với tệp gốc">
-                        Giảm
-                      </th>
+                      <th className="col-mode">Chế độ</th>
+                      <th className="col-num">Tổng Không Tải</th>
+                      <th className="col-num">Tổng quãng đường</th>
+                      <th className="col-num">Số điểm bắt đầu</th>
+                      <th className="col-cmp">So Sánh</th>
                     </tr>
                   </thead>
                   <tbody>
                     {comparison.comparisonRows.map((row) => {
                       const isSelected = selectedMode === row.id;
                       const isOriginal = row.id === 'original';
-                      const pct = row.interPartRapidReductionPercent;
+                      const pct = row.rapidReductionPercent;
                       const pctText = isOriginal
                         ? 'Gốc'
                         : `${pct > 0 ? '-' : '+'}${Math.abs(pct).toFixed(1)}%`;
@@ -100,12 +94,8 @@ export function ParametersPanel({
                             />
                             <span>{COMPACT_MODE_LABELS[row.id] ?? row.shortLabel}</span>
                           </td>
-                          <td title="Không tải giữa chi tiết">
-                            {formatMetersOrMm(row.metrics.interPartRapidDistance)}
-                          </td>
-                          <td title="Tổng không tải (gồm về gốc cuối tấm)">
-                            {formatMetersOrMm(row.metrics.rapidDistance)}
-                          </td>
+                          <td>{formatMetersOrMm(row.metrics.rapidDistance)}</td>
+                          <td>{formatMetersOrMm(row.metrics.totalDistance)}</td>
                           <td>{row.metrics.pierceCount}</td>
                           <td className={pct > 0 ? 'text-ok' : isOriginal ? 'text-muted' : 'text-warn'}>
                             <strong>{pctText}</strong>
@@ -117,20 +107,9 @@ export function ParametersPanel({
                 </table>
               </div>
 
-              <p className="field-note">
-                Cột <strong>Giữa CT</strong> là không tải giữa chi tiết (không tính đoạn cố định về gốc cuối tấm); <strong>Tổng KT</strong> đã gồm đoạn về gốc.
-              </p>
-
               {activeRow ? (
                 <p className="mode-desc-box">
                   <strong>Đang chọn:</strong> {activeRow.label}
-                  <br />
-                  Không tải giữa chi tiết:{' '}
-                  <strong>{formatMetersOrMm(activeRow.metrics.interPartRapidDistance)}</strong>
-                  {activeRow.id !== 'original' && (
-                    <> ({`-${activeRow.interPartRapidReductionPercent.toFixed(1)}%`})</>
-                  )}
-                  {' · '}Tổng đường: <strong>{formatMetersOrMm(activeRow.metrics.totalDistance)}</strong>
                   {activeRow.bridgeCount > 0 && (
                     <> · Nối tiếp <strong>{activeRow.bridgeCount}</strong> chỗ</>
                   )}
@@ -144,9 +123,21 @@ export function ParametersPanel({
           )}
         </div>
 
-        {/* 2. Tùy chọn cắt lỗ, chừa cầu giữ phôi, cắt nối tiếp */}
+        {/* 2. Tùy chọn đường cắt & giữ phôi */}
         <div className="param-section">
           <p className="section-title">Tùy chọn đường cắt &amp; giữ phôi</p>
+
+          <label className="toggle-field" htmlFor="param-safe-cut">
+            <input
+              id="param-safe-cut"
+              type="checkbox"
+              checked={params.safeCutEnabled}
+              onChange={(e) =>
+                onChangeParams({ ...params, safeCutEnabled: e.target.checked })
+              }
+            />
+            <span>Cắt An Toàn (tiến đều trục X, không quay lùi qua phôi cũ)</span>
+          </label>
 
           <label className="toggle-field" htmlFor="param-holes-first">
             <input
@@ -169,41 +160,54 @@ export function ParametersPanel({
                 onChangeParams({ ...params, microJointEnabled: e.target.checked })
               }
             />
-            <span>Chừa cầu giữ phôi (dừng sớm trước khép vòng)</span>
+            <span>Gap giữ phôi (dừng sớm trước khép vòng)</span>
           </label>
 
           {params.microJointEnabled && (
             <div className="sub-param-box">
+              <div className="param-field">
+                <label htmlFor="param-gap-mm">Độ rộng Gap giữ phôi (0.5–1.0 mm)</label>
+                <input
+                  id="param-gap-mm"
+                  type="number"
+                  step="0.1"
+                  min="0.5"
+                  max="1.0"
+                  value={params.microJointMm}
+                  onChange={handleNumberChange('microJointMm')}
+                />
+              </div>
+
               <div className="param-row-2">
                 <div className="param-field">
-                  <label htmlFor="param-gap-mm">Cầu giữ phôi (0.5–1.0 mm)</label>
+                  <label htmlFor="param-small-x">Tự giữ khi X ≤ (mm)</label>
                   <input
-                    id="param-gap-mm"
+                    id="param-small-x"
                     type="number"
-                    step="0.1"
-                    min="0.5"
-                    max="1.0"
-                    value={params.microJointMm}
-                    onChange={handleNumberChange('microJointMm')}
+                    step="5"
+                    min="0"
+                    max="600"
+                    value={params.smallPartMaxXMm}
+                    onChange={handleNumberChange('smallPartMaxXMm')}
                   />
                 </div>
                 <div className="param-field">
-                  <label htmlFor="param-small-side">Chi tiết nhỏ ≤ (mm)</label>
+                  <label htmlFor="param-small-both">Hoặc X &amp; Y cùng &lt; (mm)</label>
                   <input
-                    id="param-small-side"
+                    id="param-small-both"
                     type="number"
                     step="10"
-                    min="50"
+                    min="0"
                     max="600"
-                    value={params.smallPartMaxSideMm}
-                    onChange={handleNumberChange('smallPartMaxSideMm')}
+                    value={params.smallPartBothLtMm}
+                    onChange={handleNumberChange('smallPartBothLtMm')}
                   />
                 </div>
               </div>
 
               <div className="micro-joint-status">
                 <span>
-                  Đang chừa cầu: <strong>{activeMicroJointCount} chi tiết</strong>
+                  Đang đặt Gap: <strong>{activeMicroJointCount} chi tiết</strong>
                 </span>
                 {hasMicroJointOverrides && (
                   <button
@@ -216,7 +220,7 @@ export function ParametersPanel({
                 )}
               </div>
               <p className="field-note">
-                Mẹo: bấm trực tiếp vào từng chi tiết trên bản vẽ 2D để bật/tắt chừa cầu giữ phôi.
+                Mẹo: bấm chuột phải vào chi tiết trên bản vẽ 2D để bật/tắt Gap giữ phôi hoặc đặt điểm bắt đầu.
               </p>
             </div>
           )}
@@ -230,7 +234,7 @@ export function ParametersPanel({
                 onChangeParams({ ...params, bridgeCutEnabled: e.target.checked })
               }
             />
-            <span>Cắt nối tiếp chi tiết (tự bỏ qua chi tiết đang chừa cầu)</span>
+            <span>Cắt nối tiếp chi tiết (tự bỏ qua chi tiết đang đặt Gap)</span>
           </label>
         </div>
 
@@ -309,9 +313,9 @@ export function ParametersPanel({
           </label>
         </div>
 
-        {/* 4. Kết quả kiểm định tấm */}
+        {/* 4. Trạng thái Tấm */}
         <div className="param-section summary-card">
-          <p className="section-title">Kết quả kiểm định tấm</p>
+          <p className="section-title">Trạng thái Tấm</p>
           {!sheet || !validation ? (
             <p className="empty-hint">Chưa chọn tấm để kiểm tra.</p>
           ) : (
@@ -391,15 +395,6 @@ export function ParametersPanel({
             ? 'Tải tệp .CNC đã tối ưu'
             : 'Chọn chế độ cắt trước khi tải tệp'}
         </button>
-
-        <div className="guardrail-note">
-          <p className="note-title">Quy chuẩn an toàn khi xuất tệp</p>
-          <ul>
-            <li>Điểm mở cắt chỉ đặt trên đoạn thẳng sạch (≥ 15 mm), tránh rãnh khía nhỏ và cung tròn</li>
-            <li>Tọa độ làm tròn đúng 1 chữ số thập phân, tự đưa mỏ về gốc an toàn cuối chương trình</li>
-            <li>Chốt phụ chiều dài trục X ≤ 6100 mm</li>
-          </ul>
-        </div>
       </div>
     </aside>
   );

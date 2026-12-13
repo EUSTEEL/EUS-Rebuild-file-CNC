@@ -51,8 +51,8 @@ describe('cncParser & cncGenerator (Chuẩn SeYoung)', () => {
     expect(lines[4]).toBe('N04 G03 X100.0 Y30.2 R10.0');
     expect(lines[5]).toBe('N05 T20');
     expect(lines[6]).toBe('N06 T02');
-    expect(lines[7]).toBe('N07 G00 X0.0 Y0.0 Z0.0');
-    expect(lines[8]).toBe('N08 M03');
+    expect(lines[7]).toBe('N07 M03');
+    expect(output.includes('G00 X0.0 Y0.0 Z0.0')).toBe(false);
   });
 
   it('Golden round-trip (parse -> generate -> parse) bảo toàn hình học 197.CNC', () => {
@@ -65,10 +65,11 @@ describe('cncParser & cncGenerator (Chuẩn SeYoung)', () => {
     const regenerated = generateSeYoungCnc(first);
     expect(regenerated.includes('\r\n')).toBe(true);
     expect(regenerated.includes('-0.0')).toBe(false);
+    expect(regenerated.includes('G00 X0.0 Y0.0 Z0.0')).toBe(false);
 
     const regLines = regenerated.trimEnd().split('\r\n');
     expect(regLines[0].startsWith('N00 ')).toBe(true);
-    expect(regLines[regLines.length - 2]).toMatch(/^N\d+\s+G00 X0\.0 Y0\.0 Z0\.0$/);
+    expect(regLines[regLines.length - 2]).toMatch(/^N\d+\s+T02$/);
     expect(regLines[regLines.length - 1]).toMatch(/^N\d+\s+M03$/);
 
     const second = parseSeYoungCnc(regenerated);

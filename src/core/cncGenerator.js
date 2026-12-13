@@ -5,7 +5,7 @@ import { formatSeYoungCoord } from './cncConstants.js';
  * - Tọa độ tuyệt đối đúng 1 chữ số thập phân (không phát sinh "-0.0").
  * - Bật mỏ T01/T10, tắt mỏ T20/T02.
  * - G00/G01 có X.. Y.. Z0.0; G02/G03 có X.. Y.. R..
- * - Kết thúc bằng G00 X0.0 Y0.0 Z0.0 và M03.
+ * - Kết thúc trực tiếp bằng M03 (không phát lệnh về gốc G00 X0.0 Y0.0 Z0.0).
  * - Đánh lại số thứ tự dòng N00, N01, ... và xuống dòng chuẩn CRLF.
  */
 
@@ -60,7 +60,6 @@ export function generateSeYoungCnc(programOrContours) {
     commands.push('T02');
   }
 
-  commands.push('G00 X0.0 Y0.0 Z0.0');
   commands.push('M03');
 
   const numberedLines = commands.map((cmd, index) => `${formatN(index)} ${cmd}`);
