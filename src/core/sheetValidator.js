@@ -234,7 +234,7 @@ function computePolygonAreaAbs(points) {
   return Math.abs(sum) / 2;
 }
 
-function isPointInPolygon(point, polygon) {
+export function isPointInPolygon(point, polygon) {
   let inside = false;
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i, i += 1) {
     const xi = polygon[i].x;
@@ -432,4 +432,27 @@ export function validateSheet(programOrContours, options = {}) {
     exceedsMaxX: warnings.some((w) => w.code === 'EXCEEDS_MAX_X'),
     isValid: warnings.length === 0,
   };
+}
+
+/**
+ * Tìm chi tiết (biên ngoài) chứa tọa độ (x, y) trên bản vẽ 2D.
+ * Ưu tiên chi tiết có diện tích nhỏ nhất nếu trùng bao.
+ */
+export function findPartAtPoint(validation, x, y) {
+  if (!validation || !Array.isArray(validation.parts)) return null;
+  const pt = { x, y };
+  let best = null;
+
+  for (const part of validation.parts) {
+    const b = part.bounds;
+    if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) continue;
+    const polygon = sampleContourPoints(part.contour, 10);
+    if (isPointInPolygon(pt, polygon)) {
+      if (!best || part.area < best.area) {
+        best = part;
+      }
+    }
+  }
+
+  return best;
 }

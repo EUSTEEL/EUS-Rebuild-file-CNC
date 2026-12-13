@@ -2,8 +2,10 @@ import { useMemo, useRef, useState } from 'react';
 import {
   CNC_GUARDRAILS,
   adjustRipCut,
+  compareCuttingModes,
   generateSeYoungCnc,
   parseSeYoungCnc,
+  resolveActiveMicroJointIds,
   validateSheet,
 } from './core/index.js';
 import {
@@ -23,6 +25,12 @@ const INITIAL_PARAMS = {
   edgeSeekOffsetY: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.EDGE_SEEK_OFFSET_Y_MM,
   overcutMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.OVERCUT_MM,
   clampYToZero: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.CLAMP_Y_TO_ZERO,
+  holesFirst: true,
+  microJointEnabled: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.ENABLED,
+  microJointMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.DEFAULT_MM,
+  smallPartMaxSideMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_SMALL_PART_MAX_SIDE_MM,
+  bridgeCutEnabled: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.ENABLED,
+  bridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
 };
 
 let sheetSeq = 1;
@@ -30,7 +38,10 @@ let sheetSeq = 1;
 export function App() {
   const [rawSheets, setRawSheets] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
+  // Người dùng phải chọn tường minh chế độ cắt trong bảng so sánh
+  const [selectedMode, setSelectedMode] = useState(null);
   const [params, setParams] = useState(INITIAL_PARAMS);
+  const [microJointOverridesBySheet, setMicroJointOverridesBySheet] = useState({});
   const [loadingSample, setLoadingSample] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
   const headerInputRef = useRef(null);
@@ -52,12 +63,12 @@ export function App() {
     try {
       const loaded = await readCncFiles(fileList);
       if (loaded.length === 0) {
-        setErrorMsg('Vui lòng chọn file có đuôi .CNC.');
+        setErrorMsg('Vui lòng chọn tệp có đuôi .CNC.');
         return;
       }
       addParsedSheets(loaded);
     } catch (err) {
-      setErrorMsg(err?.message || 'Lỗi đọc file .CNC.');
+      setErrorMsg(err?.message || 'Lỗi đọc tệp .CNC.');
     }
   };
 
@@ -68,7 +79,7 @@ export function App() {
       const loaded = await loadSampleCncFile(filename);
       addParsedSheets([loaded]);
     } catch (err) {
-      setErrorMsg(err?.message || `Không nạp được file mẫu ${filename}.`);
+      setErrorMsg(err?.message || `Không nạp được tệp mẫu ${filename}.`);
     } finally {
       setLoadingSample(null);
     }
@@ -81,6 +92,12 @@ export function App() {
         setSelectedId(next[0]?.id ?? null);
       }
       return next;
+    });
+    setMicroJointOverridesBySheet((prev) => {
+      if (!prev[id]) return prev;
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
     });
   };
 
@@ -102,6 +119,11 @@ export function App() {
     [sheetsWithValidation, selectedId],
   );
 
+  const currentSheetOverrides = useMemo(
+    () => (selectedSheet ? microJointOverridesBySheet[selectedSheet.id] ?? {} : {}),
+    [selectedSheet, microJointOverridesBySheet],
+  );
+
   const adjustedResult = useMemo(() => {
     if (!selectedSheet) return null;
     return adjustRipCut(selectedSheet.parsed, {
@@ -118,9 +140,85 @@ export function App() {
     params.clampYToZero,
   ]);
 
+  const activeMicroJointIds = useMemo(() => {
+    if (!selectedSheet) return new Set();
+    return resolveActiveMicroJointIds(selectedSheet.validation, {
+      microJointEnabled: params.microJointEnabled,
+      smallPartMaxSideMm: params.smallPartMaxSideMm,
+      microJointOverrides: currentSheetOverrides,
+    });
+  }, [
+    selectedSheet,
+    params.microJointEnabled,
+    params.smallPartMaxSideMm,
+    currentSheetOverrides,
+  ]);
+
+  const comparison = useMemo(() => {
+    if (!adjustedResult) return null;
+    return compareCuttingModes(adjustedResult.program, {
+      holesFirst: params.holesFirst,
+      microJointEnabled: params.microJointEnabled,
+      microJointMm: params.microJointMm,
+      smallPartMaxSideMm: params.smallPartMaxSideMm,
+      microJointOverrides: currentSheetOverrides,
+      bridgeCutEnabled: params.bridgeCutEnabled,
+      bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
+    });
+  }, [
+    adjustedResult,
+    params.holesFirst,
+    params.microJointEnabled,
+    params.microJointMm,
+    params.smallPartMaxSideMm,
+    currentSheetOverrides,
+    params.bridgeCutEnabled,
+    params.bridgeMaxDistanceMm,
+  ]);
+
+  const activePlan = useMemo(() => {
+    if (!comparison) return null;
+    if (!selectedMode || selectedMode === 'original') {
+      return comparison.original;
+    }
+    return comparison.modes[selectedMode] ?? comparison.original;
+  }, [comparison, selectedMode]);
+
+  const activeModeLabel = useMemo(() => {
+    if (!comparison) return null;
+    if (!selectedMode) return 'Đang xem: Tệp gốc (chưa chọn chế độ)';
+    const row = comparison.comparisonRows.find((r) => r.id === selectedMode);
+    return row ? row.shortLabel : null;
+  }, [comparison, selectedMode]);
+
+  const handleTogglePartMicroJoint = (partId) => {
+    if (!selectedSheet) return;
+    // Tự bật tính năng Chừa cầu giữ phôi nếu người dùng bấm trực tiếp lên chi tiết trên bản vẽ
+    if (!params.microJointEnabled) {
+      setParams((prev) => ({ ...prev, microJointEnabled: true }));
+    }
+    const currentlyActive = activeMicroJointIds.has(partId);
+    setMicroJointOverridesBySheet((prev) => ({
+      ...prev,
+      [selectedSheet.id]: {
+        ...(prev[selectedSheet.id] ?? {}),
+        [partId]: !currentlyActive,
+      },
+    }));
+  };
+
+  const handleResetMicroJointOverrides = () => {
+    if (!selectedSheet) return;
+    setMicroJointOverridesBySheet((prev) => {
+      const copy = { ...prev };
+      delete copy[selectedSheet.id];
+      return copy;
+    });
+  };
+
   const handleDownloadCnc = () => {
-    if (!selectedSheet || !adjustedResult) return;
-    const outputText = generateSeYoungCnc(adjustedResult.program);
+    if (!selectedSheet || !activePlan || !selectedMode) return;
+    const outputText = generateSeYoungCnc(activePlan.program);
     exportCncFile(outputText, buildRebuiltFilename(selectedSheet.name));
   };
 
@@ -128,8 +226,8 @@ export function App() {
     <div className="app-shell">
       <header className="app-header">
         <div className="app-brand">
-          <h1>EUS-Rebuild-file-CNC</h1>
-          <span className="phase-tag">Đợt 1 — Lõi SeYoung &amp; CAD 2D</span>
+          <h1>Tối ưu đường cắt CNC</h1>
+          <span className="phase-tag">Tối ưu 3 chế độ &amp; Mô phỏng 2D</span>
           {errorMsg && <span className="header-error">{errorMsg}</span>}
         </div>
         <div className="header-actions">
@@ -151,15 +249,15 @@ export function App() {
             className="btn-secondary"
             onClick={() => headerInputRef.current?.click()}
           >
-            Nạp file .CNC
+            Nạp tệp .CNC
           </button>
           <button
             type="button"
             className="btn-primary"
-            disabled={!selectedSheet}
+            disabled={!selectedSheet || !selectedMode}
             onClick={handleDownloadCnc}
           >
-            Tải .CNC đã sửa
+            Tải tệp .CNC đã tối ưu
           </button>
         </div>
       </header>
@@ -178,12 +276,23 @@ export function App() {
           sheet={selectedSheet}
           validation={selectedSheet?.validation ?? null}
           ripCutInfo={adjustedResult?.ripCutInfo ?? null}
+          activeProgram={activePlan?.program ?? null}
+          activeModeLabel={activeModeLabel}
+          microJoints={activePlan?.microJoints ?? []}
+          activeMicroJointIds={activeMicroJointIds}
+          onTogglePartMicroJoint={handleTogglePartMicroJoint}
           params={params}
         />
         <ParametersPanel
           sheet={selectedSheet}
           validation={selectedSheet?.validation ?? null}
           ripCutInfo={adjustedResult?.ripCutInfo ?? null}
+          comparison={comparison}
+          selectedMode={selectedMode}
+          onSelectMode={setSelectedMode}
+          activeMicroJointCount={activeMicroJointIds.size}
+          hasMicroJointOverrides={Object.keys(currentSheetOverrides).length > 0}
+          onResetMicroJointOverrides={handleResetMicroJointOverrides}
           params={params}
           onChangeParams={setParams}
           onDownloadCnc={handleDownloadCnc}

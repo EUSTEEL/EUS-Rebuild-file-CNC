@@ -7,8 +7,24 @@ export {
   computeContourBounds,
   computeSheetBounds,
   sampleContourPoints,
+  isPointInPolygon,
+  findPartAtPoint,
   identifyRipCut,
   classifyContours,
   validateSheet,
 } from './sheetValidator.js';
 export { computeRipCutYRange, adjustRipCut } from './ripCutAdjuster.js';
+export {
+  OPTIMIZE_MODES,
+  computeSegmentLength,
+  findBestCleanStartOnContour,
+  reanchorContourAtCleanG01,
+  detectSmallPartIds,
+  resolveActiveMicroJointIds,
+  computeProgramMetrics,
+  optimizeCuttingPath,
+  compareCuttingModes,
+  buildSimulationTimeline,
+  sampleStepPoint,
+  sampleTimelineAtDistance,
+} from './pathOptimizer.js';

@@ -73,12 +73,12 @@ export function SheetListPanel({
             hidden
             onChange={handleFileChange}
           />
-          <p className="dropzone-title">Kéo thả hoặc chọn file .CNC</p>
-          <p className="dropzone-hint">Hỗ trợ nạp nhiều tấm SeYoung cùng lúc</p>
+          <p className="dropzone-title">Kéo thả hoặc chọn tệp .CNC</p>
+          <p className="dropzone-hint">Hỗ trợ nạp nhiều tấm cắt tôn cùng lúc</p>
         </div>
 
         <div className="sample-bar">
-          <span className="sample-label">Nạp nhanh file mẫu:</span>
+          <span className="sample-label">Nạp nhanh tệp mẫu xưởng:</span>
           <div className="sample-buttons">
             {SAMPLE_FILES.map((name) => (
               <button
@@ -98,7 +98,7 @@ export function SheetListPanel({
           <div className="empty-box">
             <p className="empty-title">Chưa có tấm nào</p>
             <p className="empty-hint">
-              Kéo thả file <code>.CNC</code> vào khung trên hoặc bấm nút nạp nhanh{' '}
+              Kéo thả tệp <code>.CNC</code> vào khung trên hoặc bấm nút nạp nhanh{' '}
               <code>197.CNC</code> / <code>16617.CNC</code>.
             </p>
           </div>
@@ -109,9 +109,9 @@ export function SheetListPanel({
               const isOverY = item.validation.exceedsMaxY;
               const statusClass = isOverY ? 'status-danger' : 'status-ok';
               const statusText = isOverY ? 'Vượt khổ Y' : 'Đạt';
-              const ripX = item.validation.ripCut
-                ? `Rip X${item.validation.ripCut.contour.startPoint.x.toFixed(1)}`
-                : 'Không có Rip';
+              const ripLabel = item.validation.ripCut
+                ? `Cắt đứt X${item.validation.ripCut.contour.startPoint.x.toFixed(1)}`
+                : 'Không có cắt đứt';
 
               return (
                 <li
@@ -144,15 +144,15 @@ export function SheetListPanel({
                     <span>·</span>
                     <span>{item.validation.holes.length} lỗ</span>
                     <span>·</span>
-                    <span>{ripX}</span>
+                    <span>{ripLabel}</span>
                   </div>
                   <div className="sheet-meta">
                     <span>
-                      Max Y: {item.validation.partsBounds.maxY.toFixed(1)} mm
+                      Rộng Y: {item.validation.partsBounds.maxY.toFixed(1)} mm
                     </span>
                     <span>·</span>
                     <span>
-                      Max X: {item.validation.bounds.maxX.toFixed(1)} mm
+                      Dài X: {item.validation.bounds.maxX.toFixed(1)} mm
                     </span>
                   </div>
                 </li>
