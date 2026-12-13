@@ -68,10 +68,10 @@ export function ParametersPanel({
                     {comparison.comparisonRows.map((row) => {
                       const isSelected = selectedMode === row.id;
                       const isOriginal = row.id === 'original';
-                      const pct = row.rapidReductionPercent;
+                      const diffPct = row.totalDiffPercent ?? -row.totalReductionPercent;
                       const pctText = isOriginal
                         ? 'Gốc'
-                        : `${pct > 0 ? '-' : '+'}${Math.abs(pct).toFixed(1)}%`;
+                        : `${diffPct > 0 ? '+' : ''}${diffPct.toFixed(1)}%`;
 
                       return (
                         <tr
@@ -97,7 +97,17 @@ export function ParametersPanel({
                           <td>{formatMetersOrMm(row.metrics.rapidDistance)}</td>
                           <td>{formatMetersOrMm(row.metrics.totalDistance)}</td>
                           <td>{row.metrics.pierceCount}</td>
-                          <td className={pct > 0 ? 'text-ok' : isOriginal ? 'text-muted' : 'text-warn'}>
+                          <td
+                            className={
+                              isOriginal
+                                ? 'text-muted'
+                                : diffPct < 0
+                                  ? 'text-ok'
+                                  : diffPct > 0
+                                    ? 'text-warn'
+                                    : 'text-muted'
+                            }
+                          >
                             <strong>{pctText}</strong>
                           </td>
                         </tr>

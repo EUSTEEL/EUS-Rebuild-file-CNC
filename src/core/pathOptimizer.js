@@ -2230,6 +2230,7 @@ export function compareCuttingModes(program, options = {}) {
       metrics: originalMetrics,
       rapidReductionPercent: 0,
       totalReductionPercent: 0,
+      totalDiffPercent: 0,
       microJointCount: 0,
       bridgeCount: 0,
     },
@@ -2262,6 +2263,17 @@ export function compareCuttingModes(program, options = {}) {
             ).toFixed(1),
           )
         : 0;
+    const rawTotalDiff =
+      originalMetrics.totalDistance > 0
+        ? Number(
+            (
+              ((result.metrics.totalDistance - originalMetrics.totalDistance) /
+                originalMetrics.totalDistance) *
+              100
+            ).toFixed(1),
+          )
+        : 0;
+    const totalDiffPercent = Object.is(rawTotalDiff, -0) ? 0 : rawTotalDiff;
 
     comparisonRows.push({
       id: modeDef.id,
@@ -2270,6 +2282,7 @@ export function compareCuttingModes(program, options = {}) {
       metrics: result.metrics,
       rapidReductionPercent,
       totalReductionPercent,
+      totalDiffPercent,
       microJointCount: result.microJoints.length,
       bridgeCount: result.bridges.length,
     });
