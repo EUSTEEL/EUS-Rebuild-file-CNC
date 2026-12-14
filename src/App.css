@@ -1035,6 +1035,233 @@ body,
   color: var(--text-muted);
 }
 
+/* --- Đợt 3: Tôn thừa & Băm xương, Hộp thoại Đúp chuột & Xuất hàng loạt --- */
+
+.remnant-mode-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.btn-remnant-mode {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.btn-remnant-mode:hover {
+  border-color: #475b78;
+  color: var(--text-primary);
+}
+
+.btn-remnant-mode-active {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: #10b981;
+  color: #a7f3d0;
+  font-weight: 600;
+}
+
+.pill-auto-chop {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(232, 121, 249, 0.18);
+  border: 1px solid rgba(232, 121, 249, 0.5);
+  color: #f5d0fe;
+  white-space: nowrap;
+}
+
+.remnant-summary-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 9px;
+  border-radius: 6px;
+  background: rgba(10, 15, 22, 0.65);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  font-size: 11px;
+}
+
+.remnant-rect-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.remnant-rect-chip {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #a7f3d0;
+  font-variant-numeric: tabular-nums;
+}
+
+.text-remnant-ok {
+  color: #6ee7b7 !important;
+}
+
+.text-chop {
+  color: #f0abfc !important;
+}
+
+.download-action-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.btn-batch-list {
+  margin-top: 4px;
+  width: 100%;
+  font-size: 12px;
+  padding: 7px 10px;
+}
+
+.sheet-meta-remnant {
+  color: #6ee7b7;
+}
+
+.cad-canvas-ew-resize {
+  cursor: ew-resize;
+}
+
+.cad-canvas-ns-resize {
+  cursor: ns-resize;
+}
+
+.dot-remnant-keep {
+  background: #10b981;
+  border: 1px solid #6ee7b7;
+}
+
+.dot-chop {
+  background: #e879f9;
+}
+
+.part-quick-dialog {
+  position: absolute;
+  right: 14px;
+  top: 34px;
+  z-index: 26;
+  width: 300px;
+  max-width: calc(100% - 64px);
+  border-radius: 9px;
+  background: rgba(20, 28, 39, 0.96);
+  border: 1px solid #3b82f6;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+
+.quick-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 11px;
+  background: rgba(59, 130, 246, 0.18);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: #dbeafe;
+}
+
+.quick-dialog-body {
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.quick-info-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.quick-info-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(10, 15, 22, 0.65);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.quick-info-label {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.quick-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(42, 54, 71, 0.7);
+}
+
+.quick-section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.btn-sm {
+  padding: 4px 9px;
+  font-size: 11px;
+}
+
+.quick-full-btn {
+  width: 100%;
+  text-align: center;
+}
+
+.quick-corners-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.btn-corner-pick {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 5px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.btn-corner-pick:hover {
+  border-color: var(--accent);
+  background: rgba(59, 130, 246, 0.16);
+}
+
+.btn-corner-pick small {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 @media (max-width: 1080px) {
   .workspace-grid {
     grid-template-columns: 1fr;

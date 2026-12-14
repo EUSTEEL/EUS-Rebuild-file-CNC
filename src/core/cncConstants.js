@@ -60,6 +60,43 @@ export const CNC_GUARDRAILS = Object.freeze({
     OVERCUT_MM: 1,
     CLAMP_Y_TO_ZERO: true,
   }),
+  /** Các chế độ xử lý tôn thừa & băm xương phế liệu. */
+  REMNANT_MODES: Object.freeze([
+    {
+      id: 'off',
+      shortLabel: 'Tắt',
+      label: 'Chỉ cắt phôi, không cắt tôn thừa hay băm xương',
+    },
+    {
+      id: 'rectangle',
+      shortLabel: 'Chế độ 1: Khoanh chữ nhật lớn nhất',
+      label: 'Tìm hình chữ nhật trống lớn nhất để giữ tôn thừa, tự chia đoạn tối đa 3000 mm',
+    },
+    {
+      id: 'contour_follow',
+      shortLabel: 'Chế độ 2: Cắt bám biên gấp khúc',
+      label: 'Cắt bám sát đường bao chi tiết cách >= 4 mm để thu hồi tối đa tôn thừa, phần khung rác nhỏ nhất',
+    },
+    {
+      id: 'skeleton_chop',
+      shortLabel: 'Chế độ 3: Băm dải xương phế liệu',
+      label: 'Chia nhỏ dải xương rác theo bước 500 mm ra mép biên, tự kích hoạt khi vùng dư < 100 mm',
+    },
+  ]),
+  /** Thông số mặc định cho xử lý Tôn thừa & Băm xương. */
+  REMNANT_DEFAULTS: Object.freeze({
+    MODE: 'rectangle',
+    CLEARANCE_MM: 4,
+    MIN_RECT_WIDTH_MM: 150,
+    MIN_RECT_HEIGHT_MM: 150,
+    MAX_SEGMENT_LENGTH_MM: 3000,
+    CHOP_STEP_MM: 500,
+    AUTO_CHOP_THRESHOLD_MM: 100,
+    AUTO_CHOP_WHEN_SMALL: true,
+    ROUND_CORNERS: false,
+    ROUND_RADIUS_MM: 12,
+    TRIM_RIP_CUT: true,
+  }),
 });
 
 /**

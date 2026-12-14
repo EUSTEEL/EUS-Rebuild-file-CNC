@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  REMNANT_MODES,
   buildSimulationTimeline,
+  clampRemnantRectEdge,
   computeArcGeometry,
   findNearestStartPointOnPart,
   findPartAtPoint,
@@ -14,6 +16,7 @@ const MIN_SCALE = 0.04;
 const MAX_SCALE = 15;
 const BASE_SIM_SPEED_MM_PER_SEC = 500;
 const SPEED_PRESETS = [1, 2, 3, 5, 10, 25, 50];
+const EDGE_HIT_PX = 9;
 
 function chooseGridStep(scale) {
   const targetPx = 85;
@@ -165,10 +168,249 @@ function drawOriginMarker(ctx, p00) {
 }
 
 /**
+ * Vẽ lớp phủ Tôn thừa & Băm xương (dùng chung cho Bản vẽ 2D và chế độ "Tôn thừa sau lấy phôi").
+ */
+function drawRemnantOverlayLayer(
+  ctx,
+  remnantPlan,
+  worldToScreen,
+  isRemnantView,
+  hoveredEdge,
+  activeDragEdge,
+) {
+  if (!remnantPlan || remnantPlan.effectiveMode === REMNANT_MODES.OFF) return;
+
+  ctx.save();
+
+  // 1. Tô mảng tôn thừa giữ lại (Chế độ 1: Hình chữ nhật; Chế độ 2: Đa giác bám biên gấp khúc)
+  if (remnantPlan.effectiveMode === REMNANT_MODES.RECTANGLE && remnantPlan.rects?.length > 0) {
+    remnantPlan.rects.forEach((rect, idx) => {
+      const pBL = worldToScreen(rect.x1, rect.y1);
+      const pTR = worldToScreen(rect.x2, rect.y2);
+      const x = Math.min(pBL.sx, pTR.sx);
+      const y = Math.min(pBL.sy, pTR.sy);
+      const w = Math.abs(pTR.sx - pBL.sx);
+      const h = Math.abs(pBL.sy - pTR.sy);
+
+      ctx.fillStyle = isRemnantView
+        ? 'rgba(16, 185, 129, 0.34)'
+        : 'rgba(16, 185, 129, 0.16)';
+      ctx.fillRect(x, y, w, h);
+
+      // Vân sọc xanh ngọc nhẹ trên chế độ Tôn thừa sau lấy phôi để phân biệt rõ với phần xương rác xám
+      if (isRemnantView && w > 12 && h > 12) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x, y, w, h);
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(110, 231, 183, 0.22)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let d = -h; d < w + h; d += 14) {
+          ctx.moveTo(x + d, y);
+          ctx.lineTo(x + d + h, y + h);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Viền khung chữ nhật tôn thừa
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = isRemnantView ? 2.4 : 1.9;
+      ctx.strokeRect(x, y, w, h);
+
+      // Highlight cạnh đang hover hoặc đang kéo thả chỉnh kích thước
+      const highlightKey =
+        activeDragEdge?.rectId === rect.id
+          ? activeDragEdge.edgeKey
+          : hoveredEdge?.rectId === rect.id
+            ? hoveredEdge.edgeKey
+            : null;
+      if (highlightKey) {
+        ctx.save();
+        ctx.strokeStyle = '#fef08a';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        if (highlightKey === 'x1') {
+          ctx.moveTo(x, y);
+          ctx.lineTo(x, y + h);
+        } else if (highlightKey === 'x2') {
+          ctx.moveTo(x + w, y);
+          ctx.lineTo(x + w, y + h);
+        } else if (highlightKey === 'y1') {
+          ctx.moveTo(x, y + h);
+          ctx.lineTo(x + w, y + h);
+        } else if (highlightKey === 'y2') {
+          ctx.moveTo(x, y);
+          ctx.lineTo(x + w, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Vẽ 4 tay nắm kéo chỉnh 4 cạnh (màu xanh ngọc sáng viền trắng)
+      if (w > 22 && h > 22) {
+        const handles = [
+          { key: 'x1', hx: x, hy: y + h / 2, hw: 6, hh: 18 },
+          { key: 'x2', hx: x + w, hy: y + h / 2, hw: 6, hh: 18 },
+          { key: 'y1', hx: x + w / 2, hy: y + h, hw: 18, hh: 6 },
+          { key: 'y2', hx: x + w / 2, hy: y, hw: 18, hh: 6 },
+        ];
+        for (const hd of handles) {
+          const isHot = highlightKey === hd.key;
+          ctx.fillStyle = isHot ? '#fde047' : '#34d399';
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(hd.hx - hd.hw / 2, hd.hy - hd.hh / 2, hd.hw, hd.hh, 3);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      // Nhãn kích thước mảng tôn thừa ở giữa hình chữ nhật
+      if (w > 56 && h > 26) {
+        const label = `Tôn thừa #${idx + 1}: ${rect.width.toFixed(0)} × ${rect.height.toFixed(0)} mm`;
+        const sub = `${rect.areaM2.toFixed(2)} m² · khe ${rect.minClearanceMm.toFixed(1)} mm`;
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        const tw1 = ctx.measureText(label).width;
+        ctx.font = '10px system-ui, sans-serif';
+        const tw2 = ctx.measureText(sub).width;
+        const boxW = Math.min(w - 10, Math.max(tw1, tw2) + 14);
+        const boxH = h > 44 ? 34 : 20;
+        const bx = x + (w - boxW) / 2;
+        const by = y + (h - boxH) / 2;
+
+        ctx.fillStyle = 'rgba(6, 28, 24, 0.86)';
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.75)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, boxW, boxH, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#a7f3d0';
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        if (boxH >= 32) {
+          ctx.fillText(label, x + w / 2, by + 11, boxW - 8);
+          ctx.fillStyle = '#6ee7b7';
+          ctx.font = '10px system-ui, sans-serif';
+          ctx.fillText(sub, x + w / 2, by + 24, boxW - 8);
+        } else {
+          ctx.fillText(`${rect.width.toFixed(0)}×${rect.height.toFixed(0)}`, x + w / 2, by + 10, boxW - 6);
+        }
+      }
+    });
+  } else if (
+    remnantPlan.effectiveMode === REMNANT_MODES.CONTOUR_FOLLOW &&
+    remnantPlan.polygons?.length > 0
+  ) {
+    remnantPlan.polygons.forEach((poly, idx) => {
+      if (!poly.points?.length) return;
+      ctx.beginPath();
+      const p0 = worldToScreen(poly.points[0].x, poly.points[0].y);
+      ctx.moveTo(p0.sx, p0.sy);
+      for (let i = 1; i < poly.points.length; i += 1) {
+        const pi = worldToScreen(poly.points[i].x, poly.points[i].y);
+        ctx.lineTo(pi.sx, pi.sy);
+      }
+      ctx.closePath();
+      ctx.fillStyle = isRemnantView
+        ? 'rgba(16, 185, 129, 0.34)'
+        : 'rgba(16, 185, 129, 0.16)';
+      ctx.fill();
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      if (poly.bounds) {
+        const pBL = worldToScreen(poly.bounds.x1, poly.bounds.y1);
+        const pTR = worldToScreen(poly.bounds.x2, poly.bounds.y2);
+        const cx = (pBL.sx + pTR.sx) / 2;
+        const cy = (pBL.sy + pTR.sy) / 2;
+        const label = `Tôn thừa bám biên #${idx + 1} · ${poly.areaM2.toFixed(2)} m²`;
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        const tw = ctx.measureText(label).width;
+        ctx.fillStyle = 'rgba(6, 28, 24, 0.86)';
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.75)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(cx - tw / 2 - 8, cy - 11, tw + 16, 22, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#a7f3d0';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, cx, cy);
+      }
+    });
+  }
+
+  // 2. Đường cắt chia đoạn (<= 3000 mm cho dễ bê vác)
+  if (remnantPlan.splitLines?.length > 0) {
+    ctx.save();
+    ctx.strokeStyle = '#a7f3d0';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    for (const seg of remnantPlan.splitLines) {
+      const a = worldToScreen(seg.from.x, seg.from.y);
+      const b = worldToScreen(seg.to.x, seg.to.y);
+      ctx.moveTo(a.sx, a.sy);
+      ctx.lineTo(b.sx, b.sy);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 3. Đường cắt tách tôn thừa (Chế độ 1 & 2) hoặc Nhát băm xương 500 mm (Chế độ 3)
+  if (isRemnantView && remnantPlan.cutContours?.length > 0) {
+    const isChop = remnantPlan.effectiveMode === REMNANT_MODES.SKELETON_CHOP;
+    ctx.strokeStyle = isChop ? '#e879f9' : '#34d399';
+    ctx.lineWidth = isChop ? 2.6 : 2.5;
+    for (const c of remnantPlan.cutContours) {
+      ctx.beginPath();
+      traceContourPath(ctx, c, worldToScreen);
+      ctx.stroke();
+    }
+  } else if (!isRemnantView && remnantPlan.effectiveMode === REMNANT_MODES.SKELETON_CHOP) {
+    ctx.strokeStyle = 'rgba(232, 121, 249, 0.82)';
+    ctx.lineWidth = 2.0;
+    for (const c of remnantPlan.cutContours) {
+      ctx.beginPath();
+      traceContourPath(ctx, c, worldToScreen);
+      ctx.stroke();
+    }
+  }
+
+  // 4. Đoạn đường cắt đứt cuối tấm đã cắt bỏ vì trùng mảng tôn thừa giữ lại
+  if (remnantPlan.ripCutTrim?.wasTrimmed && remnantPlan.ripCutTrim.removedIntervals?.length > 0) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(249, 115, 22, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 5]);
+    ctx.beginPath();
+    for (const iv of remnantPlan.ripCutTrim.removedIntervals) {
+      const a = worldToScreen(iv.x, iv.y1);
+      const b = worldToScreen(iv.x, iv.y2);
+      ctx.moveTo(a.sx, a.sy);
+      ctx.lineTo(b.sx, b.sy);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+/**
  * Vẽ chế độ "Tôn thừa sau lấy phôi":
- * - Tô phần tấm tôn kim loại còn lại sau khi đục rỗng toàn bộ các chi tiết đã lấy phôi (destination-out).
- * - Thể hiện sắc nét viền khung xương tôn thừa, các mạch cắt chẻ khung xương (cắt nối tiếp chi tiết),
- *   đường cắt đứt cuối tấm và chấm đỏ Gap giữ phôi.
+ * - Tô phần tấm tôn kim loại còn lại sau khi đục rỗng toàn bộ các chi tiết đã lấy phôi.
+ * - Đồng bộ hiển thị 3 chế độ Tôn thừa & Băm xương (khung chữ nhật giữ tôn thừa + 4 tay nắm,
+ *   đường bám biên gấp khúc, các nhát băm xương 500 mm đục chẻ xương rác),
+ *   mạch cắt nối tiếp, đường cắt đứt cuối tấm (đã cắt ngắn nếu trùng tôn thừa) và chấm đỏ Gap giữ phôi.
  */
 function drawRemnantSkeletonLayer(
   ctx,
@@ -179,8 +421,11 @@ function drawRemnantSkeletonLayer(
   ripCutInfo,
   bridges,
   microJoints,
+  remnantPlan,
   params,
   worldToScreen,
+  hoveredEdge,
+  activeDragEdge,
 ) {
   const offscreen = document.createElement('canvas');
   offscreen.width = Math.floor(width * dpr);
@@ -199,11 +444,10 @@ function drawRemnantSkeletonLayer(
   const rectW = pMax.sx - p00.sx;
   const rectH = p00.sy - pMax.sy;
 
-  // 1. Phủ nền tấm tôn nguyên bản màu thép sáng + vân gạch chéo để nổi bật rõ phần tôn thừa còn lại
+  // 1. Phủ nền tấm tôn nguyên bản màu thép sáng + vân gạch chéo
   rCtx.fillStyle = 'rgba(100, 116, 139, 0.68)';
   rCtx.fillRect(left, top, rectW, rectH);
 
-  // Vân gạch chéo nhẹ tạo cảm giác mặt tôn kim loại
   rCtx.save();
   rCtx.beginPath();
   rCtx.rect(left, top, rectW, rectH);
@@ -243,6 +487,20 @@ function drawRemnantSkeletonLayer(
     rCtx.stroke();
   }
 
+  // Đục khe mảnh dọc theo các đường băm xương 500 mm (Chế độ 3)
+  if (
+    remnantPlan?.effectiveMode === REMNANT_MODES.SKELETON_CHOP &&
+    remnantPlan.cutContours?.length > 0
+  ) {
+    rCtx.strokeStyle = '#000000';
+    rCtx.lineWidth = 3.0;
+    for (const c of remnantPlan.cutContours) {
+      rCtx.beginPath();
+      traceContourPath(rCtx, c, worldToScreen);
+      rCtx.stroke();
+    }
+  }
+
   rCtx.restore();
 
   // Ghép lớp tôn thừa lên bản vẽ chính
@@ -263,7 +521,17 @@ function drawRemnantSkeletonLayer(
     ctx.stroke();
   }
 
-  // 4. Tô nổi bật các mạch cắt chẻ khung xương do "Cắt nối tiếp chi tiết" gây ra
+  // 4. Vẽ lớp Tôn thừa & Băm xương (3 chế độ) đồng bộ trên lớp tôn thừa sau lấy phôi
+  drawRemnantOverlayLayer(
+    ctx,
+    remnantPlan,
+    worldToScreen,
+    true,
+    hoveredEdge,
+    activeDragEdge,
+  );
+
+  // 5. Tô nổi bật các mạch cắt chẻ khung xương do "Cắt nối tiếp chi tiết"
   if (Array.isArray(bridges) && bridges.length > 0) {
     ctx.strokeStyle = '#f43f5e';
     ctx.lineWidth = 3.2;
@@ -276,7 +544,6 @@ function drawRemnantSkeletonLayer(
     }
     ctx.stroke();
 
-    // Đánh dấu 2 đầu mạch cắt chẻ xương
     ctx.fillStyle = '#fda4af';
     for (const br of bridges) {
       const a = worldToScreen(br.from.x, br.from.y);
@@ -288,8 +555,16 @@ function drawRemnantSkeletonLayer(
     }
   }
 
-  // 5. Đường cắt đứt cuối tấm (cam sáng)
-  if (ripCutInfo) {
+  // 6. Đường cắt đứt cuối tấm (chỉ vẽ phần còn lại nếu đã cắt ngắn vì trùng tôn thừa)
+  if (remnantPlan?.ripCutTrim?.wasTrimmed) {
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 2.8;
+    for (const c of remnantPlan.ripCutTrim.remainingContours) {
+      ctx.beginPath();
+      traceContourPath(ctx, c, worldToScreen);
+      ctx.stroke();
+    }
+  } else if (ripCutInfo) {
     const rA = worldToScreen(ripCutInfo.x, ripCutInfo.adjustedStartY);
     const rB = worldToScreen(ripCutInfo.x, ripCutInfo.adjustedEndY);
     ctx.strokeStyle = '#f97316';
@@ -300,7 +575,7 @@ function drawRemnantSkeletonLayer(
     ctx.stroke();
   }
 
-  // 6. Chấm đỏ Gap giữ phôi còn dính với khung xương
+  // 7. Chấm đỏ Gap giữ phôi còn dính với khung xương
   if (Array.isArray(microJoints) && microJoints.length > 0) {
     for (const mj of microJoints) {
       const pt = worldToScreen(mj.x, mj.y);
@@ -325,6 +600,33 @@ function getSimStatusLabel(currentKind, isPlaying, progress) {
   return 'Sẵn sàng';
 }
 
+/**
+ * Lấy tối đa 4 đỉnh góc nổi bật trên chi tiết để người vận hành chọn nhanh điểm bắt đầu trong hộp thoại Đúp chuột.
+ */
+function extractCornerStartCandidates(part) {
+  if (!part?.contour?.segments?.length) return [];
+  const b = part.bounds;
+  const targets = [
+    { label: 'Góc dưới-trái', x: b.minX, y: b.minY },
+    { label: 'Góc dưới-phải', x: b.maxX, y: b.minY },
+    { label: 'Góc trên-phải', x: b.maxX, y: b.maxY },
+    { label: 'Góc trên-trái', x: b.minX, y: b.maxY },
+  ];
+
+  const picked = [];
+  for (const t of targets) {
+    const snapped = findNearestStartPointOnPart(part, t);
+    if (!snapped) continue;
+    const dup = picked.some(
+      (p) => Math.hypot(p.point.x - snapped.x, p.point.y - snapped.y) < 1.0,
+    );
+    if (!dup) {
+      picked.push({ label: t.label, point: snapped });
+    }
+  }
+  return picked;
+}
+
 export function CadCanvasPanel({
   sheet,
   validation,
@@ -333,11 +635,13 @@ export function CadCanvasPanel({
   activeModeLabel,
   microJoints,
   bridges,
+  remnantPlan,
   activeMicroJointIds,
   customStartPoints,
   onTogglePartMicroJoint,
   onSetPartStartPoint,
   onClearPartStartPoint,
+  onUpdateCustomRemnantRects,
   params,
 }) {
   const containerRef = useRef(null);
@@ -351,11 +655,19 @@ export function CadCanvasPanel({
     lastY: 0,
     moved: false,
   });
+  const rectDragRef = useRef({
+    active: false,
+    rectId: null,
+    edgeKey: null,
+    workingRects: null,
+  });
 
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [cursorWorld, setCursorWorld] = useState(null);
   const [hoveredPartId, setHoveredPartId] = useState(null);
-  const [focusedPartInfo, setFocusedPartInfo] = useState(null);
+  const [hoveredEdge, setHoveredEdge] = useState(null);
+  const [activeDragEdge, setActiveDragEdge] = useState(null);
+  const [quickEditPartInfo, setQuickEditPartInfo] = useState(null);
   const [contextMenu, setContextMenu] = useState(null);
   const [showRemnantView, setShowRemnantView] = useState(false);
   const [zoomPercent, setZoomPercent] = useState(100);
@@ -372,24 +684,32 @@ export function CadCanvasPanel({
     [activeProgram],
   );
 
-  // Khi đổi tấm hoặc đổi chế độ cắt, mặc định hiển thị 100% đường cắt và đóng menu chuột phải
+  // Khi đổi tấm hoặc đổi chế độ cắt, mặc định hiển thị 100% đường cắt và đóng menu
   useEffect(() => {
     setIsPlaying(false);
     setSimDistance(timeline ? timeline.totalLength : 0);
     setContextMenu(null);
   }, [sheet?.id, timeline]);
 
-  // Đóng menu chuột phải khi bấm phím Esc
+  // Đóng hộp thoại đúp chuột khi đổi tấm
   useEffect(() => {
-    if (!contextMenu) return undefined;
+    setQuickEditPartInfo(null);
+  }, [sheet?.id]);
+
+  // Đóng menu chuột phải / hộp thoại đúp chuột khi bấm phím Esc
+  useEffect(() => {
+    if (!contextMenu && !quickEditPartInfo) return undefined;
     const onKey = (e) => {
-      if (e.key === 'Escape') setContextMenu(null);
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+        setQuickEditPartInfo(null);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [contextMenu]);
+  }, [contextMenu, quickEditPartInfo]);
 
-  // Vòng lặp animation mô phỏng ở tốc độ 1x–50x (dừng tại cuối đường cắt đứt cuối tấm, không quay về gốc)
+  // Vòng lặp animation mô phỏng ở tốc độ 1x–50x (dừng tại cuối tấm, không quay về gốc)
   useEffect(() => {
     if (!isPlaying || !timeline || timeline.totalLength <= 0) return undefined;
 
@@ -503,6 +823,70 @@ export function CadCanvasPanel({
   }, [sheet?.id, size.width > 0 && size.height > 0]);
 
   /**
+   * Kiểm tra chuột có đang trỏ vào 1 trong 4 cạnh của khung chữ nhật tôn thừa (Chế độ 1) không.
+   */
+  const hitTestRemnantRectEdge = useCallback(
+    (sx, sy) => {
+      if (
+        !remnantPlan ||
+        remnantPlan.effectiveMode !== REMNANT_MODES.RECTANGLE ||
+        !remnantPlan.rects?.length ||
+        sx <= RULER_LEFT ||
+        sy <= RULER_TOP
+      ) {
+        return null;
+      }
+
+      const { scale, offsetX, offsetY } = viewRef.current;
+      let best = null;
+
+      for (const rect of remnantPlan.rects) {
+        const sx1 = offsetX + rect.x1 * scale;
+        const sx2 = offsetX + rect.x2 * scale;
+        const sy1 = offsetY - rect.y1 * scale; // đáy (sy lớn hơn)
+        const sy2 = offsetY - rect.y2 * scale; // đỉnh (sy nhỏ hơn)
+
+        const top = Math.min(sy1, sy2);
+        const bottom = Math.max(sy1, sy2);
+        const left = Math.min(sx1, sx2);
+        const right = Math.max(sx1, sx2);
+
+        const checks = [
+          {
+            edgeKey: 'x1',
+            dist: sy >= top - EDGE_HIT_PX && sy <= bottom + EDGE_HIT_PX ? Math.abs(sx - left) : Infinity,
+          },
+          {
+            edgeKey: 'x2',
+            dist: sy >= top - EDGE_HIT_PX && sy <= bottom + EDGE_HIT_PX ? Math.abs(sx - right) : Infinity,
+          },
+          {
+            edgeKey: 'y2',
+            dist: sx >= left - EDGE_HIT_PX && sx <= right + EDGE_HIT_PX ? Math.abs(sy - top) : Infinity,
+          },
+          {
+            edgeKey: 'y1',
+            dist: sx >= left - EDGE_HIT_PX && sx <= right + EDGE_HIT_PX ? Math.abs(sy - bottom) : Infinity,
+          },
+        ];
+
+        for (const c of checks) {
+          if (c.dist <= EDGE_HIT_PX && (!best || c.dist < best.dist)) {
+            best = {
+              rectId: rect.id,
+              edgeKey: c.edgeKey,
+              dist: c.dist,
+            };
+          }
+        }
+      }
+
+      return best;
+    },
+    [remnantPlan],
+  );
+
+  /**
    * Kiến trúc bắt trúng chi tiết & đỉnh bắt đầu dùng chung cho Chuột phải và Đúp chuột.
    */
   const hitTestAtScreen = useCallback(
@@ -603,7 +987,7 @@ export function CadCanvasPanel({
     ctx.stroke();
 
     if (showRemnantView) {
-      // CHẾ ĐỘ XEM "TÔN THỪA SAU LẤY PHÔI"
+      // CHẾ ĐỘ XEM "TÔN THỪA SAU LẤY PHÔI" (đồng bộ trực tiếp cả 3 chế độ Tôn thừa & Băm xương)
       drawRemnantSkeletonLayer(
         ctx,
         W,
@@ -613,8 +997,11 @@ export function CadCanvasPanel({
         ripCutInfo,
         bridges,
         microJoints,
+        remnantPlan,
         params,
         worldToScreen,
+        hoveredEdge,
+        activeDragEdge,
       );
       drawOriginMarker(ctx, p00);
     } else {
@@ -646,6 +1033,16 @@ export function CadCanvasPanel({
         Math.max(RULER_TOP + 14, pMax.sy - 6),
       );
 
+      // Lớp nền Tôn thừa & Băm xương (3 chế độ + tay nắm kéo chỉnh 4 cạnh ở Chế độ 1)
+      drawRemnantOverlayLayer(
+        ctx,
+        remnantPlan,
+        worldToScreen,
+        false,
+        hoveredEdge,
+        activeDragEdge,
+      );
+
       // Lớp nền phôi & chi tiết
       const isMidSim = timeline && simDistance < timeline.totalLength - 1e-3;
       for (const item of validation.classifiedContours) {
@@ -654,7 +1051,7 @@ export function CadCanvasPanel({
         const isOverY = item.bounds.maxY > params.maxY + 1e-4;
         const hasGap = activeMicroJointIds?.has(item.id);
         const isHovered = hoveredPartId === item.id;
-        const isFocused = focusedPartInfo?.part?.id === item.id;
+        const isFocused = quickEditPartInfo?.part?.id === item.id;
 
         ctx.beginPath();
         traceContourPath(ctx, item.contour, worldToScreen);
@@ -700,8 +1097,8 @@ export function CadCanvasPanel({
         const origA = worldToScreen(orig.startPoint.x, orig.startPoint.y);
         const origB = worldToScreen(orig.endPoint.x, orig.endPoint.y);
         ctx.save();
-        ctx.strokeStyle = 'rgba(167, 139, 250, 0.65)';
-        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = 'rgba(167, 139, 250, 0.55)';
+        ctx.lineWidth = 1.5;
         ctx.setLineDash([5, 4]);
         ctx.beginPath();
         ctx.moveTo(origA.sx, origA.sy);
@@ -713,9 +1110,12 @@ export function CadCanvasPanel({
           const labelPt = worldToScreen(ripCutInfo.x, ripCutInfo.yHigh);
           ctx.fillStyle = '#fdba74';
           ctx.font = '11px system-ui, sans-serif';
+          const trimNote = remnantPlan?.ripCutTrim?.wasTrimmed
+            ? ` (rút ngắn còn ${remnantPlan.ripCutTrim.remainingSpan.toFixed(0)} mm)`
+            : '';
           ctx.fillText(
-            `Cắt đứt X${ripCutInfo.x.toFixed(1)} (${ripCutInfo.yLow.toFixed(1)} → ${ripCutInfo.yHigh.toFixed(1)})`,
-            labelPt.sx - 195,
+            `Cắt đứt X${ripCutInfo.x.toFixed(1)}${trimNote}`,
+            labelPt.sx - 210,
             Math.max(RULER_TOP + 16, labelPt.sy - 8),
           );
         }
@@ -775,6 +1175,12 @@ export function CadCanvasPanel({
             if (step.role === 'rip_cut') {
               ctx.strokeStyle = '#f97316';
               ctx.lineWidth = 2.6;
+            } else if (step.role === 'remnant') {
+              ctx.strokeStyle = '#10b981';
+              ctx.lineWidth = 2.5;
+            } else if (step.role === 'skeleton_chop') {
+              ctx.strokeStyle = '#e879f9';
+              ctx.lineWidth = 2.3;
             } else if (step.role === 'hole') {
               ctx.strokeStyle = '#fbbf24';
               ctx.lineWidth = 2.2;
@@ -805,7 +1211,7 @@ export function CadCanvasPanel({
           }
         }
 
-        // Đánh dấu điểm bắt đầu tùy chỉnh do người dùng ghim bằng chuột phải
+        // Đánh dấu điểm bắt đầu tùy chỉnh do người dùng ghim
         if (customStartPoints) {
           for (const ptW of Object.values(customStartPoints)) {
             if (!ptW) continue;
@@ -914,10 +1320,13 @@ export function CadCanvasPanel({
     showRemnantView,
     microJoints,
     bridges,
+    remnantPlan,
     activeMicroJointIds,
     customStartPoints,
     hoveredPartId,
-    focusedPartInfo,
+    hoveredEdge,
+    activeDragEdge,
+    quickEditPartInfo,
     params,
     size,
     renderTick,
@@ -946,12 +1355,31 @@ export function CadCanvasPanel({
     setRenderTick((t) => t + 1);
   };
 
-  // Tách Pan sang kéo Chuột trái (0) / Chuột giữa (1) để không xung đột Chuột phải (2)
+  // Kéo thả 4 cạnh khung chữ nhật tôn thừa (ưu tiên) hoặc Pan bản vẽ bằng Chuột trái / Chuột giữa
   const handlePointerDown = (e) => {
-    if (!sheet) return;
-    if (e.button === 2) return; // Chuột phải dành riêng cho menu chỉnh nhanh
+    if (!sheet || !canvasRef.current) return;
+    if (e.button === 2) return;
     if (contextMenu) setContextMenu(null);
     if (e.button !== 0 && e.button !== 1) return;
+
+    const rect = canvasRef.current.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+
+    if (e.button === 0 && remnantPlan?.effectiveMode === REMNANT_MODES.RECTANGLE) {
+      const edgeHit = hitTestRemnantRectEdge(sx, sy);
+      if (edgeHit) {
+        rectDragRef.current = {
+          active: true,
+          rectId: edgeHit.rectId,
+          edgeKey: edgeHit.edgeKey,
+          workingRects: remnantPlan.rects.map((r) => ({ ...r })),
+        };
+        setActiveDragEdge({ rectId: edgeHit.rectId, edgeKey: edgeHit.edgeKey });
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+    }
 
     dragRef.current = {
       active: true,
@@ -970,6 +1398,29 @@ export function CadCanvasPanel({
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
+    const { scale, offsetX, offsetY } = viewRef.current;
+    const wx = (sx - offsetX) / scale;
+    const wy = (offsetY - sy) / scale;
+    setCursorWorld({ x: wx, y: wy });
+
+    // Đang kéo chỉnh 1 cạnh khung chữ nhật tôn thừa (khóa cứng >= 4 mm và không vượt khổ)
+    if (rectDragRef.current.active && validation) {
+      const { rectId, edgeKey, workingRects } = rectDragRef.current;
+      const targetRect = workingRects.find((r) => r.id === rectId);
+      if (targetRect) {
+        const targetCoord = edgeKey === 'x1' || edgeKey === 'x2' ? wx : wy;
+        const clamped = clampRemnantRectEdge(targetRect, edgeKey, targetCoord, validation, {
+          maxY: params.maxY,
+          clearanceMm: params.remnantClearanceMm,
+          otherRects: workingRects,
+        });
+        const nextRects = workingRects.map((r) => (r.id === rectId ? clamped : r));
+        rectDragRef.current.workingRects = nextRects;
+        onUpdateCustomRemnantRects?.(nextRects);
+      }
+      return;
+    }
+
     if (dragRef.current.active) {
       const dx = e.clientX - dragRef.current.lastX;
       const dy = e.clientY - dragRef.current.lastY;
@@ -987,30 +1438,43 @@ export function CadCanvasPanel({
         offsetY: viewRef.current.offsetY + dy,
       };
       setRenderTick((t) => t + 1);
+      return;
     }
 
-    const { scale, offsetX, offsetY } = viewRef.current;
-    const wx = (sx - offsetX) / scale;
-    const wy = (offsetY - sy) / scale;
-    setCursorWorld({ x: wx, y: wy });
+    // Không kéo -> kiểm tra hover cạnh khung chữ nhật tôn thừa trước, rồi đến hover chi tiết
+    const edgeHit = hitTestRemnantRectEdge(sx, sy);
+    setHoveredEdge(edgeHit ? { rectId: edgeHit.rectId, edgeKey: edgeHit.edgeKey } : null);
 
-    if (!dragRef.current.active && validation && sx > RULER_LEFT && sy > RULER_TOP) {
+    if (!edgeHit && validation && sx > RULER_LEFT && sy > RULER_TOP) {
       const hit = findPartAtPoint(validation, wx, wy);
       setHoveredPartId(hit ? hit.id : null);
+    } else {
+      setHoveredPartId(null);
     }
   };
 
   const handlePointerUp = (e) => {
+    if (rectDragRef.current.active) {
+      rectDragRef.current.active = false;
+      setActiveDragEdge(null);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Bỏ qua nếu chưa capture
+      }
+      return;
+    }
+
     if (!dragRef.current.active) return;
     dragRef.current.active = false;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
-      // Bỏ qua nếu pointer chưa capture
+      // Bỏ qua nếu chưa capture
     }
   };
 
-  // Chuột phải: bắt trúng chi tiết/đỉnh và mở menu chỉnh nhanh (Bật/tắt Gap, Đặt điểm bắt đầu)
+  // Chuột phải: bắt trúng chi tiết/đỉnh và mở menu chỉnh nhanh
   const handleContextMenu = (e) => {
     e.preventDefault();
     if (!sheet || !canvasRef.current) return;
@@ -1037,7 +1501,7 @@ export function CadCanvasPanel({
     });
   };
 
-  // Đúp chuột: bắt trúng chi tiết & đỉnh (kiến trúc sẵn sàng mở rộng chỉnh sửa nhanh ở Đợt 3)
+  // Đúp chuột: mở hộp thoại chỉnh nhanh chi tiết (Gap giữ phôi, điểm bắt đầu, kích thước khung bao)
   const handleDoubleClick = (e) => {
     if (!sheet || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
@@ -1045,7 +1509,14 @@ export function CadCanvasPanel({
     const sy = e.clientY - rect.top;
     const hit = hitTestAtScreen(sx, sy);
     setContextMenu(null);
-    setFocusedPartInfo(hit);
+    if (!hit) {
+      setQuickEditPartInfo(null);
+      return;
+    }
+    setQuickEditPartInfo({
+      ...hit,
+      cornerCandidates: extractCornerStartCandidates(hit.part),
+    });
   };
 
   const zoomStep = (multiplier) => {
@@ -1081,6 +1552,36 @@ export function CadCanvasPanel({
     ? Boolean(customStartPoints?.[contextMenu.part.id])
     : false;
 
+  const quickPart = quickEditPartInfo?.part ?? null;
+  const quickPartHasGap = quickPart ? activeMicroJointIds?.has(quickPart.id) : false;
+  const quickPartCustomStart = quickPart ? customStartPoints?.[quickPart.id] ?? null : null;
+
+  const activeEdgeForCursor = activeDragEdge || hoveredEdge;
+  const canvasCursorClass = !sheet
+    ? ''
+    : activeEdgeForCursor
+      ? activeEdgeForCursor.edgeKey === 'x1' || activeEdgeForCursor.edgeKey === 'x2'
+        ? 'cad-canvas-ew-resize'
+        : 'cad-canvas-ns-resize'
+      : hoveredPartId
+        ? 'cad-canvas-pointer'
+        : 'cad-canvas-interactive';
+
+  const remnantBannerDetail = useMemo(() => {
+    if (!remnantPlan || remnantPlan.effectiveMode === REMNANT_MODES.OFF) {
+      return bridges?.length > 0
+        ? ` · Có ${bridges.length} mạch cắt nối tiếp chẻ khung xương`
+        : ' · Khung xương tôn thừa liền mảnh (đang tắt xử lý tôn thừa)';
+    }
+    if (remnantPlan.effectiveMode === REMNANT_MODES.RECTANGLE) {
+      return ` · Khoanh chữ nhật: giữ ${remnantPlan.rects.length} mảng (${remnantPlan.totalRemnantAreaM2.toFixed(2)} m²) — kéo 4 cạnh xanh để chỉnh`;
+    }
+    if (remnantPlan.effectiveMode === REMNANT_MODES.CONTOUR_FOLLOW) {
+      return ` · Cắt bám biên gấp khúc: giữ ${remnantPlan.polygons.length} mảng (${remnantPlan.totalRemnantAreaM2.toFixed(2)} m²), khe ≥ ${remnantPlan.minActualClearanceMm.toFixed(1)} mm`;
+    }
+    return ` · Băm xương phế liệu: ${remnantPlan.chopCount} nhát bước ${remnantPlan.chopStepMm} mm${remnantPlan.autoActivatedChop ? ' (tự kích hoạt do vùng dư < 100 mm)' : ''}`;
+  }, [remnantPlan, bridges]);
+
   return (
     <section className="panel panel-center" aria-label="Bản vẽ 2D">
       <div className="panel-header canvas-header-wrap">
@@ -1101,7 +1602,7 @@ export function CadCanvasPanel({
               setContextMenu(null);
               setShowRemnantView((v) => !v);
             }}
-            title="Xem phần tôn thừa khung xương còn lại sau khi lấy hết phôi chi tiết"
+            title="Xem phần tôn thừa khung xương còn lại và các khung giữ tôn thừa / nhát băm xương"
           >
             Tôn thừa sau lấy phôi
           </button>
@@ -1213,13 +1714,7 @@ export function CadCanvasPanel({
       <div ref={containerRef} className="canvas-stage">
         <canvas
           ref={canvasRef}
-          className={`cad-canvas ${
-            !sheet
-              ? ''
-              : hoveredPartId
-                ? 'cad-canvas-pointer'
-                : 'cad-canvas-interactive'
-          }`}
+          className={`cad-canvas ${canvasCursorClass}`}
           onWheel={handleWheel}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
@@ -1229,6 +1724,7 @@ export function CadCanvasPanel({
           onPointerLeave={() => {
             setCursorWorld(null);
             setHoveredPartId(null);
+            if (!rectDragRef.current.active) setHoveredEdge(null);
           }}
         />
 
@@ -1237,7 +1733,7 @@ export function CadCanvasPanel({
             <p className="empty-title">Chưa chọn tấm cắt</p>
             <p className="empty-hint">
               Nạp tệp <code>.CNC</code> hoặc chọn nhanh <code>197.CNC</code> /{' '}
-              <code>16617.CNC</code> ở cột trái để xem bản vẽ 2D, so sánh 3 chế độ và mô phỏng đường cắt.
+              <code>16617.CNC</code> ở cột trái để xem bản vẽ 2D, so sánh 3 chế độ, giữ tôn thừa và mô phỏng đường cắt.
             </p>
           </div>
         )}
@@ -1300,15 +1796,130 @@ export function CadCanvasPanel({
           </div>
         )}
 
+        {/* Hộp thoại chỉnh nhanh chi tiết khi Đúp chuột */}
+        {quickPart && (
+          <div
+            className="part-quick-dialog"
+            role="dialog"
+            aria-label={`Chỉnh nhanh chi tiết ${quickPart.id}`}
+          >
+            <div className="quick-dialog-header">
+              <strong>Chỉnh nhanh chi tiết #{quickPart.id}</strong>
+              <button
+                type="button"
+                className="btn-icon-remove"
+                aria-label="Đóng hộp thoại chỉnh nhanh"
+                onClick={() => setQuickEditPartInfo(null)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="quick-dialog-body">
+              <div className="quick-info-grid">
+                <div className="quick-info-cell">
+                  <span className="quick-info-label">Kích thước khung bao</span>
+                  <strong>
+                    {quickPart.bounds.width.toFixed(1)} × {quickPart.bounds.height.toFixed(1)} mm
+                  </strong>
+                </div>
+                <div className="quick-info-cell">
+                  <span className="quick-info-label">Lỗ bên trong</span>
+                  <strong>{quickPart.childIds?.length ?? 0} lỗ</strong>
+                </div>
+                <div className="quick-info-cell">
+                  <span className="quick-info-label">Phạm vi X</span>
+                  <span>
+                    {quickPart.bounds.minX.toFixed(1)} → {quickPart.bounds.maxX.toFixed(1)} mm
+                  </span>
+                </div>
+                <div className="quick-info-cell">
+                  <span className="quick-info-label">Phạm vi Y</span>
+                  <span>
+                    {quickPart.bounds.minY.toFixed(1)} → {quickPart.bounds.maxY.toFixed(1)} mm
+                  </span>
+                </div>
+              </div>
+
+              <div className="quick-section">
+                <div className="quick-section-row">
+                  <span>
+                    Gap giữ phôi:{' '}
+                    <strong className={quickPartHasGap ? 'text-danger' : 'text-muted'}>
+                      {quickPartHasGap ? `Đang bật (${params.microJointMm} mm)` : 'Đang tắt'}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    className={quickPartHasGap ? 'btn-secondary btn-sm' : 'btn-primary btn-sm'}
+                    onClick={() => onTogglePartMicroJoint?.(quickPart.id)}
+                  >
+                    {quickPartHasGap ? 'Tắt Gap' : 'Bật Gap giữ phôi'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="quick-section">
+                <div className="quick-section-row">
+                  <span>
+                    Điểm bắt đầu:{' '}
+                    <strong>
+                      {quickPartCustomStart
+                        ? `X${quickPartCustomStart.x.toFixed(1)} · Y${quickPartCustomStart.y.toFixed(1)}`
+                        : 'Tự động tối ưu'}
+                    </strong>
+                  </span>
+                  {quickPartCustomStart && (
+                    <button
+                      type="button"
+                      className="btn-link-inline"
+                      onClick={() => onClearPartStartPoint?.(quickPart.id)}
+                    >
+                      Khôi phục tự động
+                    </button>
+                  )}
+                </div>
+
+                {quickEditPartInfo.snappedStartPoint && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm quick-full-btn"
+                    onClick={() =>
+                      onSetPartStartPoint?.(quickPart.id, quickEditPartInfo.snappedStartPoint)
+                    }
+                  >
+                    Đặt tại vị trí đúp chuột (X{quickEditPartInfo.snappedStartPoint.x.toFixed(1)} · Y
+                    {quickEditPartInfo.snappedStartPoint.y.toFixed(1)})
+                  </button>
+                )}
+
+                {quickEditPartInfo.cornerCandidates?.length > 0 && (
+                  <div className="quick-corners-grid">
+                    {quickEditPartInfo.cornerCandidates.map((cand) => (
+                      <button
+                        key={cand.label}
+                        type="button"
+                        className="btn-corner-pick"
+                        onClick={() => onSetPartStartPoint?.(quickPart.id, cand.point)}
+                      >
+                        <span>{cand.label}</span>
+                        <small>
+                          X{cand.point.x.toFixed(1)} · Y{cand.point.y.toFixed(1)}
+                        </small>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Biểu ngữ chú thích khi bật chế độ Tôn thừa sau lấy phôi */}
         {sheet && showRemnantView && (
           <div className="remnant-banner">
             <strong>Chế độ xem: Tôn thừa sau lấy phôi</strong>
-            <span>
-              {bridges?.length > 0
-                ? ` · Có ${bridges.length} mạch cắt nối tiếp chẻ khung xương (màu đỏ hồng)`
-                : ' · Khung xương tôn thừa liền mảnh (chưa bật cắt nối tiếp)'}
-            </span>
+            <span>{remnantBannerDetail}</span>
           </div>
         )}
 
@@ -1317,13 +1928,16 @@ export function CadCanvasPanel({
             {showRemnantView ? (
               <>
                 <span>
-                  <i className="dot dot-remnant" /> Tôn thừa còn lại
+                  <i className="dot dot-remnant-keep" /> Tôn thừa giữ lại
+                </span>
+                <span>
+                  <i className="dot dot-remnant" /> Xương phế liệu
+                </span>
+                <span>
+                  <i className="dot dot-chop" /> Băm xương 500 mm
                 </span>
                 <span>
                   <i className="dot dot-cavity" /> Khoang đã lấy phôi
-                </span>
-                <span>
-                  <i className="dot dot-bridge" /> Mạch cắt chẻ xương (nối tiếp)
                 </span>
                 <span>
                   <i className="dot dot-gap" /> Gap giữ phôi
@@ -1347,13 +1961,16 @@ export function CadCanvasPanel({
                   <i className="dot dot-rapid" /> Đường chạy không tải
                 </span>
                 <span>
+                  <i className="dot dot-remnant-keep" /> Tôn thừa giữ lại
+                </span>
+                <span>
+                  <i className="dot dot-chop" /> Băm xương 500 mm
+                </span>
+                <span>
                   <i className="dot dot-gap" /> Gap giữ phôi
                 </span>
                 <span>
                   <i className="dot dot-rip-adj" /> Cắt đứt cuối tấm
-                </span>
-                <span>
-                  <i className="dot dot-over" /> Vượt khổ Y
                 </span>
               </>
             )}
@@ -1374,10 +1991,10 @@ export function CadCanvasPanel({
             : 'Chưa có dữ liệu'}
         </span>
         <span>
-          {focusedPartInfo
-            ? `Đang chọn chi tiết #${focusedPartInfo.part.id} (${focusedPartInfo.part.bounds.width.toFixed(0)}×${focusedPartInfo.part.bounds.height.toFixed(0)} mm) — Chuột phải để chỉnh nhanh`
+          {activeEdgeForCursor
+            ? 'Đang kéo chỉnh cạnh khung tôn thừa (khóa an toàn ≥ 4 mm & không vượt khổ)'
             : hoveredPartId
-              ? `Chi tiết #${hoveredPartId} — Chuột phải để bật Gap / đặt điểm bắt đầu`
+              ? `Chi tiết #${hoveredPartId} — Đúp chuột mở chỉnh nhanh · Chuột phải mở menu`
               : ripCutInfo
                 ? `Cắt đứt cuối tấm X${ripCutInfo.x.toFixed(1)}: Y${ripCutInfo.adjustedStartY.toFixed(1)} → Y${ripCutInfo.adjustedEndY.toFixed(1)}`
                 : 'Đường cắt đứt cuối tấm: —'}

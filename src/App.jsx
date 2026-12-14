@@ -1,15 +1,20 @@
 import { useMemo, useRef, useState } from 'react';
 import {
   CNC_GUARDRAILS,
+  REMNANT_MODES,
   adjustRipCut,
   compareCuttingModes,
+  computeRemnantPlan,
   generateSeYoungCnc,
+  optimizeCuttingPath,
   parseSeYoungCnc,
   resolveActiveMicroJointIds,
   validateSheet,
 } from './core/index.js';
 import {
+  buildBatchZipFilename,
   buildRebuiltFilename,
+  exportBatchCncZip,
   exportCncFile,
   loadSampleCncFile,
   readCncFiles,
@@ -33,6 +38,16 @@ const INITIAL_PARAMS = {
   smallPartBothLtMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_LT_MM,
   bridgeCutEnabled: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.ENABLED,
   bridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
+  // Thông số Đợt 3: Tôn thừa & Băm xương
+  remnantMode: CNC_GUARDRAILS.REMNANT_DEFAULTS.MODE,
+  remnantClearanceMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.CLEARANCE_MM,
+  remnantMinWidthMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RECT_WIDTH_MM,
+  remnantMinHeightMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RECT_HEIGHT_MM,
+  remnantMaxSegmentLengthMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MAX_SEGMENT_LENGTH_MM,
+  skeletonChopStepMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.CHOP_STEP_MM,
+  autoChopWhenSmall: CNC_GUARDRAILS.REMNANT_DEFAULTS.AUTO_CHOP_WHEN_SMALL,
+  remnantRoundCorners: CNC_GUARDRAILS.REMNANT_DEFAULTS.ROUND_CORNERS,
+  trimRipCut: CNC_GUARDRAILS.REMNANT_DEFAULTS.TRIM_RIP_CUT,
 };
 
 let sheetSeq = 1;
@@ -45,7 +60,10 @@ export function App() {
   const [params, setParams] = useState(INITIAL_PARAMS);
   const [microJointOverridesBySheet, setMicroJointOverridesBySheet] = useState({});
   const [customStartPointsBySheet, setCustomStartPointsBySheet] = useState({});
+  const [remnantModeBySheet, setRemnantModeBySheet] = useState({});
+  const [customRemnantRectsBySheet, setCustomRemnantRectsBySheet] = useState({});
   const [loadingSample, setLoadingSample] = useState(null);
+  const [isExportingBatch, setIsExportingBatch] = useState(false);
   const [errorMsg, setErrorMsg] = useState(null);
   const headerInputRef = useRef(null);
 
@@ -124,18 +142,18 @@ export function App() {
       }
       return next;
     });
-    setMicroJointOverridesBySheet((prev) => {
-      if (!prev[id]) return prev;
-      const copy = { ...prev };
-      delete copy[id];
-      return copy;
-    });
-    setCustomStartPointsBySheet((prev) => {
-      if (!prev[id]) return prev;
-      const copy = { ...prev };
-      delete copy[id];
-      return copy;
-    });
+    const cleanupSheetMap = (setter) => {
+      setter((prev) => {
+        if (!prev[id]) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
+    };
+    cleanupSheetMap(setMicroJointOverridesBySheet);
+    cleanupSheetMap(setCustomStartPointsBySheet);
+    cleanupSheetMap(setRemnantModeBySheet);
+    cleanupSheetMap(setCustomRemnantRectsBySheet);
   };
 
   const sheetsWithValidation = useMemo(
@@ -164,6 +182,15 @@ export function App() {
   const currentCustomStarts = useMemo(
     () => (selectedSheet ? customStartPointsBySheet[selectedSheet.id] ?? {} : {}),
     [selectedSheet, customStartPointsBySheet],
+  );
+
+  const currentRemnantMode = selectedSheet
+    ? remnantModeBySheet[selectedSheet.id] ?? params.remnantMode
+    : params.remnantMode;
+
+  const currentCustomRemnantRects = useMemo(
+    () => (selectedSheet ? customRemnantRectsBySheet[selectedSheet.id] ?? null : null),
+    [selectedSheet, customRemnantRectsBySheet],
   );
 
   const adjustedResult = useMemo(() => {
@@ -198,6 +225,36 @@ export function App() {
     currentSheetOverrides,
   ]);
 
+  const remnantPlan = useMemo(() => {
+    if (!adjustedResult) return null;
+    return computeRemnantPlan(adjustedResult.program, {
+      remnantMode: currentRemnantMode,
+      maxY: params.maxY,
+      clearanceMm: params.remnantClearanceMm,
+      minRectWidthMm: params.remnantMinWidthMm,
+      minRectHeightMm: params.remnantMinHeightMm,
+      maxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
+      chopStepMm: params.skeletonChopStepMm,
+      autoChopWhenSmall: params.autoChopWhenSmall,
+      roundCorners: params.remnantRoundCorners,
+      trimRipCut: params.trimRipCut,
+      customRects: currentCustomRemnantRects,
+    });
+  }, [
+    adjustedResult,
+    currentRemnantMode,
+    params.maxY,
+    params.remnantClearanceMm,
+    params.remnantMinWidthMm,
+    params.remnantMinHeightMm,
+    params.remnantMaxSegmentLengthMm,
+    params.skeletonChopStepMm,
+    params.autoChopWhenSmall,
+    params.remnantRoundCorners,
+    params.trimRipCut,
+    currentCustomRemnantRects,
+  ]);
+
   const comparison = useMemo(() => {
     if (!adjustedResult) return null;
     return compareCuttingModes(adjustedResult.program, {
@@ -211,6 +268,7 @@ export function App() {
       bridgeCutEnabled: params.bridgeCutEnabled,
       bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
       customStartPoints: currentCustomStarts,
+      remnantPlan,
     });
   }, [
     adjustedResult,
@@ -224,6 +282,7 @@ export function App() {
     params.bridgeCutEnabled,
     params.bridgeMaxDistanceMm,
     currentCustomStarts,
+    remnantPlan,
   ]);
 
   const activePlan = useMemo(() => {
@@ -290,10 +349,108 @@ export function App() {
     });
   };
 
+  const handleSelectRemnantMode = (modeId) => {
+    if (selectedSheet) {
+      setRemnantModeBySheet((prev) => ({
+        ...prev,
+        [selectedSheet.id]: modeId,
+      }));
+      // Khi đổi chế độ tôn thừa, xóa chỉnh tay khung chữ nhật cũ để tính lại gọn sạch
+      setCustomRemnantRectsBySheet((prev) => {
+        if (!prev[selectedSheet.id]) return prev;
+        const copy = { ...prev };
+        delete copy[selectedSheet.id];
+        return copy;
+      });
+    } else {
+      setParams((prev) => ({ ...prev, remnantMode: modeId }));
+    }
+  };
+
+  const handleUpdateCustomRemnantRects = (nextRects) => {
+    if (!selectedSheet) return;
+    setCustomRemnantRectsBySheet((prev) => ({
+      ...prev,
+      [selectedSheet.id]: nextRects,
+    }));
+  };
+
+  const handleResetCustomRemnantRects = () => {
+    if (!selectedSheet) return;
+    setCustomRemnantRectsBySheet((prev) => {
+      if (!prev[selectedSheet.id]) return prev;
+      const copy = { ...prev };
+      delete copy[selectedSheet.id];
+      return copy;
+    });
+  };
+
   const handleDownloadCnc = () => {
     if (!selectedSheet || !activePlan || !selectedMode) return;
     const outputText = generateSeYoungCnc(activePlan.program);
     exportCncFile(outputText, buildRebuiltFilename(selectedSheet.name));
+  };
+
+  const handleDownloadBatchZip = async () => {
+    if (!sheetsWithValidation.length || !selectedMode || isExportingBatch) return;
+    setIsExportingBatch(true);
+    setErrorMsg(null);
+    try {
+      const entries = sheetsWithValidation.map((sheetItem) => {
+        const adj = adjustRipCut(sheetItem.parsed, {
+          actualSheetWidthMm: params.actualSheetWidthMm,
+          edgeSeekOffsetY: params.edgeSeekOffsetY,
+          overcutMm: params.overcutMm,
+          clampYToZero: params.clampYToZero,
+        });
+
+        let finalProgram = adj.program;
+        if (selectedMode !== 'original') {
+          const sheetRemnantMode =
+            remnantModeBySheet[sheetItem.id] ?? params.remnantMode;
+          const sheetRemnantPlan = computeRemnantPlan(adj.program, {
+            remnantMode: sheetRemnantMode,
+            maxY: params.maxY,
+            clearanceMm: params.remnantClearanceMm,
+            minRectWidthMm: params.remnantMinWidthMm,
+            minRectHeightMm: params.remnantMinHeightMm,
+            maxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
+            chopStepMm: params.skeletonChopStepMm,
+            autoChopWhenSmall: params.autoChopWhenSmall,
+            roundCorners: params.remnantRoundCorners,
+            trimRipCut: params.trimRipCut,
+            customRects: customRemnantRectsBySheet[sheetItem.id] ?? null,
+          });
+
+          const opt = optimizeCuttingPath(adj.program, {
+            mode: selectedMode,
+            safeCutEnabled: params.safeCutEnabled,
+            holesFirst: params.holesFirst,
+            microJointEnabled: params.microJointEnabled,
+            microJointMm: params.microJointMm,
+            smallPartMaxXMm: params.smallPartMaxXMm,
+            smallPartBothLtMm: params.smallPartBothLtMm,
+            microJointOverrides: microJointOverridesBySheet[sheetItem.id] ?? {},
+            bridgeCutEnabled: params.bridgeCutEnabled,
+            bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
+            customStartPoints: customStartPointsBySheet[sheetItem.id] ?? {},
+            remnantPlan: sheetRemnantPlan,
+          });
+          finalProgram = opt.program;
+        }
+
+        return {
+          filename: buildRebuiltFilename(sheetItem.name),
+          content: generateSeYoungCnc(finalProgram),
+        };
+      });
+
+      await exportBatchCncZip(entries, buildBatchZipFilename(entries.length));
+    } catch (err) {
+      setErrorMsg(err?.message || 'Lỗi khi đóng gói tệp .ZIP hàng loạt.');
+    } finally {
+      setIsExportingBatch(false);
+    }
   };
 
   return (
@@ -301,7 +458,7 @@ export function App() {
       <header className="app-header">
         <div className="app-brand">
           <h1>Tối ưu đường cắt CNC</h1>
-          <span className="phase-tag">Tối ưu 3 chế độ &amp; Mô phỏng 2D</span>
+          <span className="phase-tag">Tối ưu 3 chế độ · Tôn thừa &amp; Băm xương</span>
           {errorMsg && <span className="header-error">{errorMsg}</span>}
         </div>
         <div className="header-actions">
@@ -327,6 +484,17 @@ export function App() {
           </button>
           <button
             type="button"
+            className="btn-secondary"
+            disabled={!sheetsWithValidation.length || !selectedMode || isExportingBatch}
+            onClick={handleDownloadBatchZip}
+            title="Xuất tất cả các tấm đã nạp thành 1 gói nén .ZIP"
+          >
+            {isExportingBatch
+              ? 'Đang nén .ZIP...'
+              : `Tải hàng loạt (${sheetsWithValidation.length} tấm .ZIP)`}
+          </button>
+          <button
+            type="button"
             className="btn-primary"
             disabled={!selectedSheet || !selectedMode}
             onClick={handleDownloadCnc}
@@ -340,10 +508,15 @@ export function App() {
         <SheetListPanel
           sheets={sheetsWithValidation}
           selectedId={selectedId}
+          remnantModeBySheet={remnantModeBySheet}
+          defaultRemnantMode={params.remnantMode}
+          selectedMode={selectedMode}
+          isExportingBatch={isExportingBatch}
           onSelectSheet={setSelectedId}
           onRemoveSheet={handleRemoveSheet}
           onUploadFiles={handleUploadFiles}
           onLoadSample={handleLoadSample}
+          onDownloadBatchZip={handleDownloadBatchZip}
           loadingSample={loadingSample}
         />
         <CadCanvasPanel
@@ -354,11 +527,13 @@ export function App() {
           activeModeLabel={activeModeLabel}
           microJoints={activePlan?.microJoints ?? []}
           bridges={activePlan?.bridges ?? []}
+          remnantPlan={remnantPlan}
           activeMicroJointIds={activeMicroJointIds}
           customStartPoints={currentCustomStarts}
           onTogglePartMicroJoint={handleTogglePartMicroJoint}
           onSetPartStartPoint={handleSetPartStartPoint}
           onClearPartStartPoint={handleClearPartStartPoint}
+          onUpdateCustomRemnantRects={handleUpdateCustomRemnantRects}
           params={params}
         />
         <ParametersPanel
@@ -366,6 +541,11 @@ export function App() {
           validation={selectedSheet?.validation ?? null}
           ripCutInfo={adjustedResult?.ripCutInfo ?? null}
           comparison={comparison}
+          remnantPlan={remnantPlan}
+          currentRemnantMode={currentRemnantMode}
+          hasCustomRemnantRects={Boolean(currentCustomRemnantRects?.length)}
+          onSelectRemnantMode={handleSelectRemnantMode}
+          onResetCustomRemnantRects={handleResetCustomRemnantRects}
           selectedMode={selectedMode}
           onSelectMode={setSelectedMode}
           activeMicroJointCount={activeMicroJointIds.size}
@@ -373,7 +553,10 @@ export function App() {
           onResetMicroJointOverrides={handleResetMicroJointOverrides}
           params={params}
           onChangeParams={setParams}
+          sheetCount={sheetsWithValidation.length}
+          isExportingBatch={isExportingBatch}
           onDownloadCnc={handleDownloadCnc}
+          onDownloadBatchZip={handleDownloadBatchZip}
         />
       </main>
     </div>

@@ -1,5 +1,10 @@
 import { CNC_GUARDRAILS } from './cncConstants.js';
 import {
+  REMNANT_MODES,
+  attachRemnantPlanToContours,
+  computeRemnantPlan,
+} from './remnantOptimizer.js';
+import {
   computeArcGeometry,
   computeSheetBounds,
   isPointInPolygon,
@@ -2189,17 +2194,46 @@ export function optimizeCuttingPath(program, options = {}) {
     ? applyBridgeCuts(afterGap, validation, activeMicroJointPartIds, bridgeMaxDistanceMm)
     : { contours: afterGap, bridges: [] };
 
-  // Đường cắt đứt cuối tấm (X_max) luôn đặt SAU CÙNG
-  const lastEnd =
-    afterBridge.length > 0 ? afterBridge[afterBridge.length - 1].endPoint : ORIGIN_POINT;
-  const trailingRipCut = prepareTrailingRipCut(validation.ripCut, lastEnd);
+  // Tính hoặc dùng lại phương án Tôn thừa & Băm xương (nếu người dùng bật)
+  const remnantMode = options.remnantMode ?? REMNANT_MODES.OFF;
+  let remnantPlan = options.remnantPlan ?? null;
+  if (!remnantPlan && remnantMode && remnantMode !== REMNANT_MODES.OFF) {
+    remnantPlan = computeRemnantPlan(validation, {
+      remnantMode,
+      maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      clearanceMm: options.remnantClearanceMm,
+      minRectWidthMm: options.remnantMinWidthMm,
+      minRectHeightMm: options.remnantMinHeightMm,
+      maxSegmentLengthMm: options.remnantMaxSegmentLengthMm,
+      chopStepMm: options.skeletonChopStepMm,
+      autoChopThresholdMm: options.autoChopThresholdMm,
+      autoChopWhenSmall: options.autoChopWhenSmall,
+      roundCorners: options.remnantRoundCorners,
+      roundRadiusMm: options.remnantRoundRadiusMm,
+      trimRipCut: options.trimRipCut,
+      customRects: options.customRemnantRects,
+    });
+  }
 
-  const finalContours = (trailingRipCut ? [...afterBridge, trailingRipCut] : afterBridge).map(
-    (c, idx) => ({
-      ...c,
-      id: idx + 1,
-    }),
-  );
+  let assembledContours;
+  if (remnantPlan && remnantPlan.effectiveMode !== REMNANT_MODES.OFF) {
+    assembledContours = attachRemnantPlanToContours(
+      afterBridge,
+      validation.ripCut,
+      remnantPlan,
+    );
+  } else {
+    // Đường cắt đứt cuối tấm (X_max) luôn đặt SAU CÙNG
+    const lastEnd =
+      afterBridge.length > 0 ? afterBridge[afterBridge.length - 1].endPoint : ORIGIN_POINT;
+    const trailingRipCut = prepareTrailingRipCut(validation.ripCut, lastEnd);
+    assembledContours = trailingRipCut ? [...afterBridge, trailingRipCut] : afterBridge;
+  }
+
+  const finalContours = assembledContours.map((c, idx) => ({
+    ...c,
+    id: idx + 1,
+  }));
 
   const optimizedProgram = {
     ...program,
@@ -2212,6 +2246,7 @@ export function optimizeCuttingPath(program, options = {}) {
     metrics: computeProgramMetrics(optimizedProgram),
     microJoints,
     bridges,
+    remnantPlan,
     activeMicroJointPartIds: Array.from(activeMicroJointPartIds),
   };
 }
@@ -2221,6 +2256,30 @@ export function optimizeCuttingPath(program, options = {}) {
  */
 export function compareCuttingModes(program, options = {}) {
   const originalMetrics = computeProgramMetrics(program);
+  const remnantMode = options.remnantMode ?? REMNANT_MODES.OFF;
+  let sharedRemnantPlan = options.remnantPlan ?? null;
+  if (!sharedRemnantPlan && remnantMode && remnantMode !== REMNANT_MODES.OFF) {
+    const validation = validateSheet(program, {
+      maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      excludeRipCutFromYCheck: true,
+    });
+    sharedRemnantPlan = computeRemnantPlan(validation, {
+      remnantMode,
+      maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      clearanceMm: options.remnantClearanceMm,
+      minRectWidthMm: options.remnantMinWidthMm,
+      minRectHeightMm: options.remnantMinHeightMm,
+      maxSegmentLengthMm: options.remnantMaxSegmentLengthMm,
+      chopStepMm: options.skeletonChopStepMm,
+      autoChopThresholdMm: options.autoChopThresholdMm,
+      autoChopWhenSmall: options.autoChopWhenSmall,
+      roundCorners: options.remnantRoundCorners,
+      roundRadiusMm: options.remnantRoundRadiusMm,
+      trimRipCut: options.trimRipCut,
+      customRects: options.customRemnantRects,
+    });
+  }
+
   const modes = {};
   const comparisonRows = [
     {
@@ -2239,6 +2298,7 @@ export function compareCuttingModes(program, options = {}) {
   for (const modeDef of CNC_GUARDRAILS.CUT_MODES) {
     const result = optimizeCuttingPath(program, {
       ...options,
+      remnantPlan: sharedRemnantPlan,
       mode: modeDef.id,
     });
     modes[modeDef.id] = result;
@@ -2294,10 +2354,12 @@ export function compareCuttingModes(program, options = {}) {
       metrics: originalMetrics,
       microJoints: [],
       bridges: [],
+      remnantPlan: sharedRemnantPlan,
       activeMicroJointPartIds: [],
     },
     modes,
     comparisonRows,
+    remnantPlan: sharedRemnantPlan,
   };
 }
 

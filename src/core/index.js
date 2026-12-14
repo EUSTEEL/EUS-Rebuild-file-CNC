@@ -30,3 +30,12 @@ export {
   sampleStepPoint,
   sampleTimelineAtDistance,
 } from './pathOptimizer.js';
+export {
+  REMNANT_MODES,
+  resolveScanBounds,
+  measureMinClearanceToParts,
+  clampRemnantRectEdge,
+  trimRipCutByRemnantIntervals,
+  computeRemnantPlan,
+  attachRemnantPlanToContours,
+} from './remnantOptimizer.js';

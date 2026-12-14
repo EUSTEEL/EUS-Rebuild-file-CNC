@@ -1,14 +1,27 @@
 import { useRef, useState } from 'react';
+import { REMNANT_MODES } from '../core/index.js';
 
 const SAMPLE_FILES = ['197.CNC', '16617.CNC'];
+
+const REMNANT_BADGE_MAP = {
+  [REMNANT_MODES.OFF]: 'Không cắt tôn thừa',
+  [REMNANT_MODES.RECTANGLE]: 'Khoanh chữ nhật',
+  [REMNANT_MODES.CONTOUR_FOLLOW]: 'Bám biên gấp khúc',
+  [REMNANT_MODES.SKELETON_CHOP]: 'Băm xương 500mm',
+};
 
 export function SheetListPanel({
   sheets,
   selectedId,
+  remnantModeBySheet,
+  defaultRemnantMode,
+  selectedMode,
+  isExportingBatch,
   onSelectSheet,
   onRemoveSheet,
   onUploadFiles,
   onLoadSample,
+  onDownloadBatchZip,
   loadingSample,
 }) {
   const [isDragging, setIsDragging] = useState(false);
@@ -103,62 +116,85 @@ export function SheetListPanel({
             </p>
           </div>
         ) : (
-          <ul className="sheet-items">
-            {sheets.map((item) => {
-              const isSelected = item.id === selectedId;
-              const isOverY = item.validation.exceedsMaxY;
-              const statusClass = isOverY ? 'status-danger' : 'status-ok';
-              const statusText = isOverY ? 'Vượt khổ Y' : 'Đạt';
-              const ripLabel = item.validation.ripCut
-                ? `Cắt đứt X${item.validation.ripCut.contour.startPoint.x.toFixed(1)}`
-                : 'Không có cắt đứt';
+          <>
+            <ul className="sheet-items">
+              {sheets.map((item) => {
+                const isSelected = item.id === selectedId;
+                const isOverY = item.validation.exceedsMaxY;
+                const statusClass = isOverY ? 'status-danger' : 'status-ok';
+                const statusText = isOverY ? 'Vượt khổ Y' : 'Đạt';
+                const ripLabel = item.validation.ripCut
+                  ? `Cắt đứt X${item.validation.ripCut.contour.startPoint.x.toFixed(1)}`
+                  : 'Không có cắt đứt';
+                const sheetRemnantMode =
+                  remnantModeBySheet?.[item.id] ?? defaultRemnantMode;
+                const remnantLabel = REMNANT_BADGE_MAP[sheetRemnantMode] || '';
 
-              return (
-                <li
-                  key={item.id}
-                  className={`sheet-card ${isSelected ? 'sheet-card-active' : ''}`}
-                  onClick={() => onSelectSheet(item.id)}
-                >
-                  <div className="sheet-card-top">
-                    <span className="sheet-name" title={item.name}>
-                      {item.name}
-                    </span>
-                    <div className="sheet-card-actions">
-                      <span className={`status-pill ${statusClass}`}>{statusText}</span>
-                      <button
-                        type="button"
-                        className="btn-icon-remove"
-                        title="Xóa tấm này"
-                        aria-label={`Xóa ${item.name}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onRemoveSheet(item.id);
-                        }}
-                      >
-                        ×
-                      </button>
+                return (
+                  <li
+                    key={item.id}
+                    className={`sheet-card ${isSelected ? 'sheet-card-active' : ''}`}
+                    onClick={() => onSelectSheet(item.id)}
+                  >
+                    <div className="sheet-card-top">
+                      <span className="sheet-name" title={item.name}>
+                        {item.name}
+                      </span>
+                      <div className="sheet-card-actions">
+                        <span className={`status-pill ${statusClass}`}>{statusText}</span>
+                        <button
+                          type="button"
+                          className="btn-icon-remove"
+                          title="Xóa tấm này"
+                          aria-label={`Xóa ${item.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRemoveSheet(item.id);
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                  <div className="sheet-meta">
-                    <span>{item.validation.parts.length} chi tiết</span>
-                    <span>·</span>
-                    <span>{item.validation.holes.length} lỗ</span>
-                    <span>·</span>
-                    <span>{ripLabel}</span>
-                  </div>
-                  <div className="sheet-meta">
-                    <span>
-                      Rộng Y: {item.validation.partsBounds.maxY.toFixed(1)} mm
-                    </span>
-                    <span>·</span>
-                    <span>
-                      Dài X: {item.validation.bounds.maxX.toFixed(1)} mm
-                    </span>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
+                    <div className="sheet-meta">
+                      <span>{item.validation.parts.length} chi tiết</span>
+                      <span>·</span>
+                      <span>{item.validation.holes.length} lỗ</span>
+                      <span>·</span>
+                      <span>{ripLabel}</span>
+                    </div>
+                    <div className="sheet-meta">
+                      <span>
+                        Rộng Y: {item.validation.partsBounds.maxY.toFixed(1)} mm
+                      </span>
+                      <span>·</span>
+                      <span>
+                        Dài X: {item.validation.bounds.maxX.toFixed(1)} mm
+                      </span>
+                    </div>
+                    {remnantLabel && (
+                      <div className="sheet-meta sheet-meta-remnant">
+                        <span>Tôn thừa: {remnantLabel}</span>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+
+            <button
+              type="button"
+              className="btn-secondary btn-batch-list"
+              disabled={!selectedMode || isExportingBatch}
+              onClick={onDownloadBatchZip}
+            >
+              {isExportingBatch
+                ? 'Đang đóng gói .ZIP...'
+                : selectedMode
+                  ? `Tải tất cả ${sheets.length} tấm (.ZIP)`
+                  : 'Chọn chế độ cắt để tải .ZIP'}
+            </button>
+          </>
         )}
       </div>
     </aside>
