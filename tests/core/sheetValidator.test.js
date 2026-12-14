@@ -87,11 +87,85 @@ describe('sheetValidator (Bounding Box cung tròn, Khổ tôn, Bao chứa & Rip 
     const report = validateSheet(parsed);
 
     expect(report.isValid).toBe(true);
+    expect(report.hasCamductErrors).toBe(false);
+    expect(report.camductErrors).toHaveLength(0);
     expect(report.parts).toHaveLength(49);
     expect(report.holes).toHaveLength(0);
     expect(report.ripCut).not.toBeNull();
     expect(report.ripCut.contour.startPoint.x).toBeCloseTo(5996.7, 1);
     expect(report.bounds.maxX).toBeCloseTo(5996.7, 1);
     expect(report.bounds.maxY).toBeCloseTo(1200.0, 1);
+  });
+
+  it('Bộ soi lỗi CAMduct: phát hiện đủ cả 4 loại lỗi (chi tiết hở, chi tiết đè/giao nhau, đường cắt lạ trong lòng, lỗ hở biên)', () => {
+    const faultyCnc = [
+      // Contour 1: Chi tiết kín #1 (100..500 x 100..400)
+      'N00 G00 X100.0 Y100.0 Z0.0',
+      'N01 T01',
+      'N02 T10',
+      'N03 G01 X500.0 Y100.0 Z0.0',
+      'N04 G01 X500.0 Y400.0 Z0.0',
+      'N05 G01 X100.0 Y400.0 Z0.0',
+      'N06 G01 X100.0 Y100.0 Z0.0',
+      'N07 T20',
+      'N08 T02',
+      // Contour 2: Cổ trổ / lỗ tyren bị hở biên (nằm trong chi tiết #1, 3 cạnh + cung bị hở 10 mm)
+      'N09 G00 X150.0 Y150.0 Z0.0',
+      'N10 T01',
+      'N11 T10',
+      'N12 G01 X220.0 Y150.0 Z0.0',
+      'N13 G01 X220.0 Y220.0 Z0.0',
+      'N14 G01 X150.0 Y220.0 Z0.0',
+      'N15 G01 X150.0 Y160.0 Z0.0',
+      'N16 T20',
+      'N17 T02',
+      // Contour 3: Đường cắt lạ (1 đoạn thẳng G01) nằm trong lòng chi tiết #1
+      'N18 G00 X300.0 Y180.0 Z0.0',
+      'N19 T01',
+      'N20 T10',
+      'N21 G01 X420.0 Y320.0 Z0.0',
+      'N22 T20',
+      'N23 T02',
+      // Contour 4: Chi tiết kín #4 đè / giao cắt với chi tiết #1 (400..700 x 250..550)
+      'N24 G00 X400.0 Y250.0 Z0.0',
+      'N25 T01',
+      'N26 T10',
+      'N27 G01 X700.0 Y250.0 Z0.0',
+      'N28 G01 X700.0 Y550.0 Z0.0',
+      'N29 G01 X400.0 Y550.0 Z0.0',
+      'N30 G01 X400.0 Y250.0 Z0.0',
+      'N31 T20',
+      'N32 T02',
+      // Contour 5: Chi tiết không khép kín (hở 25 mm ở cạnh cuối)
+      'N33 G00 X800.0 Y100.0 Z0.0',
+      'N34 T01',
+      'N35 T10',
+      'N36 G01 X1050.0 Y100.0 Z0.0',
+      'N37 G01 X1050.0 Y350.0 Z0.0',
+      'N38 G01 X800.0 Y350.0 Z0.0',
+      'N39 G01 X800.0 Y125.0 Z0.0',
+      'N40 T20',
+      'N41 T02',
+      // Contour 6: Đường cắt đứt cuối tấm hợp lệ
+      'N42 G00 X1200.0 Y0.0 Z0.0',
+      'N43 T01',
+      'N44 T10',
+      'N45 G01 X1200.0 Y1200.0 Z0.0',
+      'N46 T20',
+      'N47 T02',
+      'N48 M03',
+    ].join('\r\n');
+
+    const parsed = parseSeYoungCnc(faultyCnc);
+    const report = validateSheet(parsed);
+
+    expect(report.isValid).toBe(false);
+    expect(report.hasCamductErrors).toBe(true);
+    const codes = new Set(report.camductErrors.map((e) => e.code));
+    expect(codes.has('OPEN_PART_CONTOUR')).toBe(true);
+    expect(codes.has('OVERLAPPING_PARTS')).toBe(true);
+    expect(codes.has('STRAY_CUT_INSIDE_PART')).toBe(true);
+    expect(codes.has('OPEN_HOLE_CONTOUR')).toBe(true);
+    expect(report.errorContourIds.length).toBeGreaterThanOrEqual(4);
   });
 });

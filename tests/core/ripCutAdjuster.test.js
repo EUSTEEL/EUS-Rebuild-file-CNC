@@ -110,6 +110,7 @@ describe('ripCutAdjuster (Bù khổ tôn thực, Edge Seek Y & cắt lố)', () 
 
     const res = adjustRipCut(topDown, { clampYToZero: false });
     expect(res.adjusted).toBe(true);
+    expect(res.ripCutInfo.alwaysFullCut).toBe(true);
     expect(res.ripCutInfo.adjustedStartY).toBe(1204);
     expect(res.ripCutInfo.adjustedEndY).toBe(-3);
   });

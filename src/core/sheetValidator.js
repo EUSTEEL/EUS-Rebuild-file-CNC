@@ -369,11 +369,313 @@ export function classifyContours(contours) {
   }));
 }
 
+export const CAMDUCT_ERROR_CODES = Object.freeze({
+  OPEN_PART_CONTOUR: 'OPEN_PART_CONTOUR',
+  OVERLAPPING_PARTS: 'OVERLAPPING_PARTS',
+  STRAY_CUT_INSIDE_PART: 'STRAY_CUT_INSIDE_PART',
+  OPEN_HOLE_CONTOUR: 'OPEN_HOLE_CONTOUR',
+});
+
+function dist2D(a, b) {
+  return Math.hypot(b.x - a.x, b.y - a.y);
+}
+
+function pointToSegmentDistance(pt, a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-12) return dist2D(pt, a);
+  let t = ((pt.x - a.x) * dx + (pt.y - a.y) * dy) / lenSq;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  return Math.hypot(pt.x - (a.x + t * dx), pt.y - (a.y + t * dy));
+}
+
+function distancePointToPolygonEdges(pt, polygon) {
+  let minD = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < polygon.length; i += 1) {
+    const a = polygon[i];
+    const b = polygon[(i + 1) % polygon.length];
+    const d = pointToSegmentDistance(pt, a, b);
+    if (d < minD) minD = d;
+  }
+  return minD;
+}
+
+/**
+ * Kiểm tra 2 đoạn thẳng (a1-a2) và (b1-b2) có giao cắt nhau thực sự hay không.
+ * Trả về điểm giao nếu cắt nhau thực sự, ngược lại trả về null.
+ */
+function findProperSegmentIntersection(a1, a2, b1, b2) {
+  const rX = a2.x - a1.x;
+  const rY = a2.y - a1.y;
+  const sX = b2.x - b1.x;
+  const sY = b2.y - b1.y;
+  const denom = rX * sY - rY * sX;
+  if (Math.abs(denom) <= 1e-8) return null;
+
+  const qpx = b1.x - a1.x;
+  const qpy = b1.y - a1.y;
+  const t = (qpx * sY - qpy * sX) / denom;
+  const u = (qpx * rY - qpy * rX) / denom;
+
+  if (t > 0.005 && t < 0.995 && u > 0.005 && u < 0.995) {
+    return {
+      x: Number((a1.x + t * rX).toFixed(1)),
+      y: Number((a1.y + t * rY).toFixed(1)),
+    };
+  }
+  return null;
+}
+
+function computeContourPerimeter(contour) {
+  let total = 0;
+  for (const seg of contour?.segments || []) {
+    if (seg.type === 'G02' || seg.type === 'G03') {
+      const arc = computeArcGeometry(seg.from, seg.to, seg.radius, seg.type);
+      total += arc ? Math.abs(arc.sweep) * arc.radius : dist2D(seg.from, seg.to);
+    } else {
+      total += dist2D(seg.from, seg.to);
+    }
+  }
+  return total;
+}
+
+function isContourClosedStrict(contour, toleranceMm = 0.5) {
+  if (!contour?.segments?.length) return true;
+  const start = contour.startPoint ?? contour.segments[0].from;
+  const end = contour.endPoint ?? contour.segments[contour.segments.length - 1].to;
+  return dist2D(start, end) <= toleranceMm;
+}
+
+function isLikelyOpenHoleGeometry(item, gapMm) {
+  const segs = item.contour?.segments || [];
+  const hasArc = segs.some((s) => s.type === 'G02' || s.type === 'G03');
+  if (hasArc) return true;
+  const perimeter = computeContourPerimeter(item.contour);
+  return (
+    segs.length >= 3 &&
+    item.area > 15 &&
+    item.bounds.width >= 4 &&
+    item.bounds.height >= 4 &&
+    perimeter > gapMm * 2.2
+  );
+}
+
+/**
+ * Bộ soi lỗi tệp CAMduct bắt buộc:
+ * 1. Chi tiết không khép kín (OPEN_PART_CONTOUR)
+ * 2. Chi tiết đè / giao cắt nhau (OVERLAPPING_PARTS)
+ * 3. Đường cắt lạ nằm trong lòng chi tiết (STRAY_CUT_INSIDE_PART)
+ * 4. Cổ trổ / lỗ tyren bị hở biên (OPEN_HOLE_CONTOUR)
+ */
+export function detectCamductErrors(classifiedContours) {
+  if (!Array.isArray(classifiedContours) || classifiedContours.length === 0) {
+    return [];
+  }
+
+  const errors = [];
+  const nonRip = classifiedContours
+    .filter((c) => c.role !== 'rip_cut')
+    .map((item) => {
+      const polygon = sampleContourPoints(item.contour, 6);
+      const start = item.contour.startPoint ?? item.contour.segments[0]?.from ?? { x: 0, y: 0 };
+      const end =
+        item.contour.endPoint ??
+        item.contour.segments[item.contour.segments.length - 1]?.to ??
+        start;
+      const gapMm = dist2D(start, end);
+      const isClosed = isContourClosedStrict(item.contour, 0.5);
+      return {
+        ...item,
+        polygon,
+        start,
+        end,
+        gapMm,
+        isClosed,
+      };
+    });
+
+  const closedParts = nonRip.filter((item) => item.role === 'part' && item.isClosed);
+  const strayIds = new Set();
+
+  // 1 & 2. Kiểm tra lỗ bị hở biên và đường cắt lạ nằm trong lòng chi tiết
+  for (const item of nonRip) {
+    if (item.isClosed) continue;
+
+    if (item.role === 'hole') {
+      if (isLikelyOpenHoleGeometry(item, item.gapMm)) {
+        errors.push({
+          code: CAMDUCT_ERROR_CODES.OPEN_HOLE_CONTOUR,
+          severity: 'error',
+          contourIds: [item.id],
+          parentPartId: item.parentId,
+          gapMm: Number(item.gapMm.toFixed(1)),
+          points: [
+            { x: Number(item.start.x.toFixed(1)), y: Number(item.start.y.toFixed(1)) },
+            { x: Number(item.end.x.toFixed(1)), y: Number(item.end.y.toFixed(1)) },
+          ],
+          message: `Cổ trổ / lỗ tyren #${item.id} (trong chi tiết #${item.parentId}) bị hở biên ${item.gapMm.toFixed(1)} mm.`,
+        });
+      } else {
+        strayIds.add(item.id);
+        errors.push({
+          code: CAMDUCT_ERROR_CODES.STRAY_CUT_INSIDE_PART,
+          severity: 'error',
+          contourIds: [item.id],
+          parentPartId: item.parentId,
+          points: [
+            { x: Number(item.start.x.toFixed(1)), y: Number(item.start.y.toFixed(1)) },
+            { x: Number(item.end.x.toFixed(1)), y: Number(item.end.y.toFixed(1)) },
+          ],
+          message: `Đường cắt lạ #${item.id} nằm trong lòng chi tiết #${item.parentId}.`,
+        });
+      }
+      continue;
+    }
+
+    // Kiểm tra contour hở chưa được xếp thành hole nhưng có điểm/đoạn cắt vào lòng 1 chi tiết kín
+    let intrudedPart = null;
+    let intrusionPoint = null;
+    for (const part of closedParts) {
+      if (part.id === item.id) continue;
+      if (
+        item.bounds.maxX < part.bounds.minX - 0.1 ||
+        item.bounds.minX > part.bounds.maxX + 0.1 ||
+        item.bounds.maxY < part.bounds.minY - 0.1 ||
+        item.bounds.minY > part.bounds.maxY + 0.1
+      ) {
+        continue;
+      }
+
+      // Lấy các điểm giữa từng đoạn của contour hở để kiểm tra nằm sâu trong lòng chi tiết
+      for (const seg of item.contour.segments) {
+        const mid = {
+          x: (seg.from.x + seg.to.x) / 2,
+          y: (seg.from.y + seg.to.y) / 2,
+        };
+        if (
+          isPointInPolygon(mid, part.polygon) &&
+          distancePointToPolygonEdges(mid, part.polygon) > 0.35
+        ) {
+          intrudedPart = part;
+          intrusionPoint = {
+            x: Number(mid.x.toFixed(1)),
+            y: Number(mid.y.toFixed(1)),
+          };
+          break;
+        }
+      }
+      if (intrudedPart) break;
+    }
+
+    if (intrudedPart && !isLikelyOpenHoleGeometry(item, item.gapMm)) {
+      strayIds.add(item.id);
+      errors.push({
+        code: CAMDUCT_ERROR_CODES.STRAY_CUT_INSIDE_PART,
+        severity: 'error',
+        contourIds: [item.id],
+        parentPartId: intrudedPart.id,
+        points: intrusionPoint ? [intrusionPoint] : [{ x: item.start.x, y: item.start.y }],
+        message: `Đường cắt lạ #${item.id} nằm trong lòng chi tiết #${intrudedPart.id}.`,
+      });
+    } else {
+      // 3. Chi tiết không khép kín
+      errors.push({
+        code: CAMDUCT_ERROR_CODES.OPEN_PART_CONTOUR,
+        severity: 'error',
+        contourIds: [item.id],
+        gapMm: Number(item.gapMm.toFixed(1)),
+        points: [
+          { x: Number(item.start.x.toFixed(1)), y: Number(item.start.y.toFixed(1)) },
+          { x: Number(item.end.x.toFixed(1)), y: Number(item.end.y.toFixed(1)) },
+        ],
+        message: `Chi tiết #${item.id} không khép kín (hở ${item.gapMm.toFixed(1)} mm).`,
+      });
+    }
+  }
+
+  // 4. Kiểm tra chi tiết đè / giao cắt nhau
+  const partCandidates = nonRip.filter(
+    (item) => item.role === 'part' && !strayIds.has(item.id) && item.polygon.length >= 3,
+  );
+
+  for (let i = 0; i < partCandidates.length; i += 1) {
+    const a = partCandidates[i];
+    for (let j = i + 1; j < partCandidates.length; j += 1) {
+      const b = partCandidates[j];
+      if (
+        a.bounds.maxX < b.bounds.minX - 0.1 ||
+        a.bounds.minX > b.bounds.maxX + 0.1 ||
+        a.bounds.maxY < b.bounds.minY - 0.1 ||
+        a.bounds.minY > b.bounds.maxY + 0.1
+      ) {
+        continue;
+      }
+
+      let overlapPoint = null;
+
+      // Kiểm tra giao cắt thực sự giữa các cạnh
+      for (let ei = 0; ei < a.polygon.length - 1 && !overlapPoint; ei += 1) {
+        const a1 = a.polygon[ei];
+        const a2 = a.polygon[ei + 1];
+        for (let ej = 0; ej < b.polygon.length - 1; ej += 1) {
+          const b1 = b.polygon[ej];
+          const b2 = b.polygon[ej + 1];
+          const hit = findProperSegmentIntersection(a1, a2, b1, b2);
+          if (hit) {
+            overlapPoint = hit;
+            break;
+          }
+        }
+      }
+
+      // Kiểm tra trường hợp 1 chi tiết chồng lấp sâu vào lòng chi tiết kia (trùng biên hoặc bao đè)
+      if (!overlapPoint) {
+        const checkDeepInside = (src, dst) => {
+          for (let k = 0; k < src.polygon.length - 1; k += 1) {
+            const p = src.polygon[k];
+            if (isPointInPolygon(p, dst.polygon) && distancePointToPolygonEdges(p, dst.polygon) > 0.5) {
+              return { x: Number(p.x.toFixed(1)), y: Number(p.y.toFixed(1)) };
+            }
+          }
+          const center = {
+            x: (src.bounds.minX + src.bounds.maxX) / 2,
+            y: (src.bounds.minY + src.bounds.maxY) / 2,
+          };
+          if (
+            isPointInPolygon(center, src.polygon) &&
+            isPointInPolygon(center, dst.polygon) &&
+            distancePointToPolygonEdges(center, dst.polygon) > 0.5
+          ) {
+            return { x: Number(center.x.toFixed(1)), y: Number(center.y.toFixed(1)) };
+          }
+          return null;
+        };
+        overlapPoint = checkDeepInside(a, b) || checkDeepInside(b, a);
+      }
+
+      if (overlapPoint) {
+        errors.push({
+          code: CAMDUCT_ERROR_CODES.OVERLAPPING_PARTS,
+          severity: 'error',
+          contourIds: [a.id, b.id],
+          points: [overlapPoint],
+          message: `Chi tiết #${a.id} và chi tiết #${b.id} bị đè hoặc giao cắt nhau tại X${overlapPoint.x} · Y${overlapPoint.y}.`,
+        });
+      }
+    }
+  }
+
+  return errors;
+}
+
 /**
  * Kiểm định toàn bộ tấm CNC:
  * - Bounding box (cả cung G02/G03)
  * - Cảnh báo vượt khổ Y (mặc định 1200 mm) và chốt phụ X <= 6100 mm
- * - Phân loại chi tiết, lỗ trong và Rip Cut
+ * - Phân loại chi tiết, lỗ trong và đường cắt đứt cuối tấm
+ * - Bộ soi lỗi tệp CAMduct (4 loại lỗi hình học bắt buộc)
  */
 export function validateSheet(programOrContours, options = {}) {
   const contours = Array.isArray(programOrContours)
@@ -419,6 +721,14 @@ export function validateSheet(programOrContours, options = {}) {
     });
   }
 
+  const camductErrors = detectCamductErrors(classifiedContours);
+  for (const err of camductErrors) {
+    warnings.push(err);
+  }
+  const errorContourIds = Array.from(
+    new Set(camductErrors.flatMap((e) => e.contourIds || [])),
+  );
+
   return {
     bounds,
     partsBounds,
@@ -428,6 +738,9 @@ export function validateSheet(programOrContours, options = {}) {
     holes,
     ripCut: ripCutEntry,
     warnings,
+    camductErrors,
+    errorContourIds,
+    hasCamductErrors: camductErrors.length > 0,
     exceedsMaxY: warnings.some((w) => w.code === 'EXCEEDS_MAX_Y'),
     exceedsMaxX: warnings.some((w) => w.code === 'EXCEEDS_MAX_X'),
     isValid: warnings.length === 0,

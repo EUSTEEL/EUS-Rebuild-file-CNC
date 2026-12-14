@@ -1,9 +1,6 @@
 import { CNC_GUARDRAILS } from './cncConstants.js';
-import {
-  REMNANT_MODES,
-  attachRemnantPlanToContours,
-  computeRemnantPlan,
-} from './remnantOptimizer.js';
+import { REMNANT_MODES, computeRemnantPlan } from './remnantOptimizer.js';
+import { buildFullRipCutContour } from './ripCutAdjuster.js';
 import {
   computeArcGeometry,
   computeSheetBounds,
@@ -2189,12 +2186,26 @@ export function optimizeCuttingPath(program, options = {}) {
     microJointMm,
   );
 
-  // Áp dụng Cắt nối tiếp chi tiết (mặc định Tắt, bỏ qua chi tiết đang bật Gap)
+  // Áp dụng Cắt nối cầu (mặc định Tắt, bỏ qua chi tiết đang bật Gap)
   const { contours: afterBridge, bridges } = bridgeCutEnabled
     ? applyBridgeCuts(afterGap, validation, activeMicroJointPartIds, bridgeMaxDistanceMm)
     : { contours: afterGap, bridges: [] };
 
-  // Tính hoặc dùng lại phương án Tôn thừa & Băm xương (nếu người dùng bật)
+  // Chu trình nền (chỉ phôi + lỗ + nối cầu + đường cắt đứt cuối tấm trọn vẹn) -> dùng cho bảng % So Sánh
+  const baseLastEnd =
+    afterBridge.length > 0 ? afterBridge[afterBridge.length - 1].endPoint : ORIGIN_POINT;
+  const baseRipCut = buildFullRipCutContour(validation.ripCut, baseLastEnd);
+  const baseContours = (baseRipCut ? [...afterBridge, baseRipCut] : afterBridge).map((c, idx) => ({
+    ...c,
+    id: idx + 1,
+  }));
+  const baseProgram = {
+    ...program,
+    contours: baseContours,
+  };
+  const baseMetrics = computeProgramMetrics(baseProgram);
+
+  // Tính hoặc dùng lại phương án Tôn thừa & Băm xương 2 tầng (nếu người dùng bật)
   const remnantMode = options.remnantMode ?? REMNANT_MODES.OFF;
   let remnantPlan = options.remnantPlan ?? null;
   if (!remnantPlan && remnantMode && remnantMode !== REMNANT_MODES.OFF) {
@@ -2202,48 +2213,70 @@ export function optimizeCuttingPath(program, options = {}) {
       remnantMode,
       maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
       clearanceMm: options.remnantClearanceMm,
-      minRectWidthMm: options.remnantMinWidthMm,
-      minRectHeightMm: options.remnantMinHeightMm,
+      minRectXMm: options.remnantMinXMm ?? options.remnantMinWidthMm,
+      minRectYMm: options.remnantMinYMm ?? options.remnantMinHeightMm,
       maxSegmentLengthMm: options.remnantMaxSegmentLengthMm,
       chopStepMm: options.skeletonChopStepMm,
-      autoChopThresholdMm: options.autoChopThresholdMm,
-      autoChopWhenSmall: options.autoChopWhenSmall,
       roundCorners: options.remnantRoundCorners,
       roundRadiusMm: options.remnantRoundRadiusMm,
-      trimRipCut: options.trimRipCut,
       customRects: options.customRemnantRects,
     });
   }
 
-  let assembledContours;
-  if (remnantPlan && remnantPlan.effectiveMode !== REMNANT_MODES.OFF) {
-    assembledContours = attachRemnantPlanToContours(
+  let optimizedProgram = baseProgram;
+  let fullMetrics = baseMetrics;
+  let remnantTravelMetrics = null;
+
+  if (
+    remnantPlan &&
+    remnantPlan.effectiveMode !== REMNANT_MODES.OFF &&
+    remnantPlan.cutContours?.length > 0
+  ) {
+    const scheduled = scheduleSynchronizedCycle(
       afterBridge,
       validation.ripCut,
       remnantPlan,
     );
-  } else {
-    // Đường cắt đứt cuối tấm (X_max) luôn đặt SAU CÙNG
-    const lastEnd =
-      afterBridge.length > 0 ? afterBridge[afterBridge.length - 1].endPoint : ORIGIN_POINT;
-    const trailingRipCut = prepareTrailingRipCut(validation.ripCut, lastEnd);
-    assembledContours = trailingRipCut ? [...afterBridge, trailingRipCut] : afterBridge;
+    const finalContours = scheduled.map((c, idx) => ({
+      ...c,
+      id: idx + 1,
+    }));
+    optimizedProgram = {
+      ...program,
+      contours: finalContours,
+    };
+    fullMetrics = computeProgramMetrics(optimizedProgram);
+
+    const addedRapidDistance = Math.max(
+      0,
+      round1(fullMetrics.rapidDistance - baseMetrics.rapidDistance),
+    );
+    const cutDistance = round1(remnantPlan.totalExtraCutLengthMm || 0);
+    const totalAddedDistance = Math.max(
+      cutDistance,
+      round1(fullMetrics.totalDistance - baseMetrics.totalDistance),
+    );
+    remnantTravelMetrics = {
+      cutDistance,
+      remnantCutDistance: round1(remnantPlan.remnantCutLengthMm || 0),
+      chopCutDistance: round1(remnantPlan.chopCutLengthMm || 0),
+      addedRapidDistance,
+      totalAddedDistance,
+      pierceCount: remnantPlan.cutContours.length,
+      fullRapidDistance: fullMetrics.rapidDistance,
+      fullTotalDistance: fullMetrics.totalDistance,
+    };
   }
-
-  const finalContours = assembledContours.map((c, idx) => ({
-    ...c,
-    id: idx + 1,
-  }));
-
-  const optimizedProgram = {
-    ...program,
-    contours: finalContours,
-  };
 
   return {
     mode,
     program: optimizedProgram,
-    metrics: computeProgramMetrics(optimizedProgram),
+    baseProgram,
+    /** metrics giữ nguyên là chu trình cắt chi tiết để bảng % So Sánh không bị thay đổi khi bật/tắt tôn thừa. */
+    metrics: baseMetrics,
+    baseMetrics,
+    fullMetrics,
+    remnantTravelMetrics,
     microJoints,
     bridges,
     remnantPlan,
@@ -2251,8 +2284,267 @@ export function optimizeCuttingPath(program, options = {}) {
   };
 }
 
+function cloneRemnantTask(contour) {
+  return {
+    ...contour,
+    startPoint: clonePoint(contour.startPoint),
+    endPoint: clonePoint(contour.endPoint),
+    segments: contour.segments.map(cloneSegment),
+  };
+}
+
+function reverseRemnantTask(contour) {
+  const reversedSegs = reverseSegments(contour.segments);
+  return {
+    ...contour,
+    startPoint: clonePoint(reversedSegs[0].from),
+    endPoint: clonePoint(reversedSegs[reversedSegs.length - 1].to),
+    segments: reversedSegs,
+  };
+}
+
+/**
+ * Sắp xếp nhóm đường băm xương / tôn thừa vừa sẵn sàng tại bước hiện tại,
+ * chọn thứ tự & chiều đi tối ưu giữa vị trí đầu cắt hiện tại (cursor) và điểm mục tiêu kế tiếp (nextTarget).
+ */
+function orderReadyExtraTasks(tasks, cursor, nextTarget) {
+  if (!tasks.length) return { ordered: [], endPos: cursor };
+  if (tasks.length === 1) {
+    const t = cloneRemnantTask(tasks[0]);
+    const rev = reverseRemnantTask(tasks[0]);
+    const costFwd =
+      dist2D(cursor, t.startPoint) + (nextTarget ? dist2D(t.endPoint, nextTarget) : 0);
+    const costRev =
+      dist2D(cursor, rev.startPoint) + (nextTarget ? dist2D(rev.endPoint, nextTarget) : 0);
+    const chosen = costRev < costFwd ? rev : t;
+    return { ordered: [chosen], endPos: chosen.endPoint };
+  }
+
+  const remaining = tasks.map(cloneRemnantTask);
+  const ordered = [];
+  let pos = cursor;
+
+  while (remaining.length > 0) {
+    let bestIdx = 0;
+    let bestRev = false;
+    let bestScore = Number.POSITIVE_INFINITY;
+    const isLast = remaining.length === 1;
+
+    for (let i = 0; i < remaining.length; i += 1) {
+      const c = remaining[i];
+      const lookaheadFwd = isLast && nextTarget ? dist2D(c.endPoint, nextTarget) : 0;
+      const lookaheadRev = isLast && nextTarget ? dist2D(c.startPoint, nextTarget) : 0;
+
+      const scoreFwd = dist2D(pos, c.startPoint) + lookaheadFwd;
+      const scoreRev = dist2D(pos, c.endPoint) + lookaheadRev;
+      if (scoreFwd < bestScore) {
+        bestScore = scoreFwd;
+        bestIdx = i;
+        bestRev = false;
+      }
+      if (scoreRev < bestScore) {
+        bestScore = scoreRev;
+        bestIdx = i;
+        bestRev = true;
+      }
+    }
+
+    const picked = remaining.splice(bestIdx, 1)[0];
+    const finalTask = bestRev ? reverseRemnantTask(picked) : picked;
+    ordered.push(finalTask);
+    pos = finalTask.endPoint;
+  }
+
+  return { ordered, endPos: pos };
+}
+
+/**
+ * BỘ LẬP LỊCH ĐỒNG BỘ CHU TRÌNH CẮT (CUỐN CHIẾU THEO TIẾN ĐỘ TRỤC X):
+ * - Tuyệt đối KHÔNG cắt sạch hết chi tiết rồi mới quay ngược đầu cắt về băm xương / khoanh tôn thừa.
+ * - Chèn cắt đường băm xương & khoanh tôn thừa cuốn chiếu ngay sau khi cắt xong các chi tiết / khoang X liên quan.
+ * - Bảo toàn 100% thứ tự tương đối của mọi chi tiết (khóa Cắt An Toàn X_min không giảm).
+ * - Đường cắt đứt cuối tấm luôn cắt trọn vẹn ở sau cùng (không cắt ngắn hay xóa).
+ */
+export function scheduleSynchronizedCycle(bodyContours, ripCutEntry, remnantPlan) {
+  const base = Array.isArray(bodyContours) ? bodyContours : [];
+  const extras = remnantPlan?.cutContours || [];
+
+  if (!extras.length) {
+    const lastEnd = base.length > 0 ? base[base.length - 1].endPoint : ORIGIN_POINT;
+    const fullRip = buildFullRipCutContour(ripCutEntry, lastEnd);
+    return fullRip ? [...base, fullRip] : [...base];
+  }
+
+  // Ghi nhận chỉ số xuất hiện cuối cùng của từng partId trong bodyContours (gồm cả nối cầu & chia 2 nửa)
+  const lastIndexByPartId = new Map();
+  const contourMaxXByIdx = base.map((c) => {
+    let maxX = c.partMinX ?? c.startPoint.x;
+    for (const seg of c.segments || []) {
+      if (seg.from.x > maxX) maxX = seg.from.x;
+      if (seg.to.x > maxX) maxX = seg.to.x;
+    }
+    return maxX;
+  });
+
+  for (let i = 0; i < base.length; i += 1) {
+    const c = base[i];
+    if (c.partId !== undefined && c.partId !== null) {
+      lastIndexByPartId.set(c.partId, i);
+    }
+    if (Array.isArray(c.bridgedPartIds)) {
+      for (const pid of c.bridgedPartIds) {
+        lastIndexByPartId.set(pid, i);
+      }
+    }
+  }
+
+  // Gán thời điểm giải phóng (releaseAfterIdx) cho từng đường băm xương / khoanh tôn thừa
+  const buckets = new Map();
+  const tailTasks = [];
+
+  for (const task of extras) {
+    const adjIds = Array.isArray(task.adjacentPartIds) ? task.adjacentPartIds : [];
+    let releaseIdx = -1;
+
+    for (const pid of adjIds) {
+      const idx = lastIndexByPartId.get(pid);
+      if (idx !== undefined && idx > releaseIdx) {
+        releaseIdx = idx;
+      }
+    }
+
+    if (releaseIdx === -1 && base.length > 0) {
+      const targetX = task.triggerX ?? task.chopX ?? task.maxX ?? task.startPoint.x;
+      // Tìm contour cuối cùng có vùng X nằm trước hoặc ngang targetX
+      for (let i = 0; i < base.length; i += 1) {
+        if ((base[i].partMinX ?? base[i].startPoint.x) <= targetX + 10) {
+          releaseIdx = i;
+        }
+      }
+      if (releaseIdx === -1) releaseIdx = 0;
+    }
+
+    // Bảo vệ bổ sung: nếu 1 nhát băm xương vẫn còn chi tiết phía sau có minX < chopX chưa cắt, lùi nhẹ tới bước đó
+    if (task.role === 'skeleton_chop' && releaseIdx >= 0 && base.length > 0) {
+      const cx = task.chopX ?? task.startPoint.x;
+      for (let i = releaseIdx + 1; i < base.length; i += 1) {
+        const cMinX = base[i].partMinX ?? base[i].startPoint.x;
+        if (cMinX <= cx && contourMaxXByIdx[i] >= cx) {
+          releaseIdx = i;
+        }
+      }
+    }
+
+    if (releaseIdx >= 0 && releaseIdx < base.length) {
+      if (!buckets.has(releaseIdx)) buckets.set(releaseIdx, []);
+      buckets.get(releaseIdx).push(task);
+    } else {
+      tailTasks.push(task);
+    }
+  }
+
+  const MAX_ROLLING_LAG_X = 950;
+  const MAX_OPPORTUNISTIC_DETOUR_MM = 450;
+
+  const scheduled = [];
+  const pendingReady = [];
+  let cursor = ORIGIN_POINT;
+
+  for (let i = 0; i < base.length; i += 1) {
+    const contour = base[i];
+    scheduled.push(contour);
+    cursor = contour.endPoint;
+
+    const newlyReady = buckets.get(i);
+    if (newlyReady && newlyReady.length > 0) {
+      pendingReady.push(...newlyReady);
+    }
+
+    if (pendingReady.length === 0) continue;
+
+    const nextTarget =
+      i + 1 < base.length
+        ? base[i + 1].startPoint
+        : ripCutEntry
+          ? ripCutEntry.contour.startPoint
+          : null;
+    const nextX = nextTarget ? nextTarget.x : Number.POSITIVE_INFINITY;
+    const isLastBody = i === base.length - 1;
+
+    // Lặp chọn những nhát băm / tôn thừa nằm thuận chiều ngay vùng đầu cắt đang đi qua
+    // HOẶC đã đến hạn cuốn chiếu (nextX - triggerX >= MAX_ROLLING_LAG_X)
+    let pickedAny = true;
+    while (pickedAny && pendingReady.length > 0) {
+      pickedAny = false;
+      let bestIdx = -1;
+      let bestRev = false;
+      let bestDetour = Number.POSITIVE_INFINITY;
+      let bestForced = false;
+
+      const directDist = nextTarget ? dist2D(cursor, nextTarget) : 0;
+
+      for (let k = 0; k < pendingReady.length; k += 1) {
+        const task = pendingReady[k];
+        const taskX = task.chopX ?? task.triggerX ?? task.maxX ?? task.startPoint.x;
+        const isForced = isLastBody || nextX - taskX >= MAX_ROLLING_LAG_X;
+
+        const costFwd =
+          dist2D(cursor, task.startPoint) +
+          (nextTarget ? dist2D(task.endPoint, nextTarget) : 0) -
+          directDist;
+        const costRev =
+          dist2D(cursor, task.endPoint) +
+          (nextTarget ? dist2D(task.startPoint, nextTarget) : 0) -
+          directDist;
+        const minDetour = Math.min(costFwd, costRev);
+        const rev = costRev < costFwd;
+
+        if (!isForced && minDetour > MAX_OPPORTUNISTIC_DETOUR_MM) continue;
+
+        // Ưu tiên chọn nhát có detour nhỏ nhất; nếu buộc phải xả theo lag X thì xả hết
+        if (
+          bestIdx === -1 ||
+          (isForced && !bestForced && bestDetour > MAX_OPPORTUNISTIC_DETOUR_MM) ||
+          minDetour < bestDetour
+        ) {
+          bestIdx = k;
+          bestRev = rev;
+          bestDetour = minDetour;
+          bestForced = isForced;
+        }
+      }
+
+      if (bestIdx !== -1) {
+        const picked = pendingReady.splice(bestIdx, 1)[0];
+        const finalTask = bestRev ? reverseRemnantTask(picked) : cloneRemnantTask(picked);
+        scheduled.push(finalTask);
+        cursor = finalTask.endPoint;
+        pickedAny = true;
+      }
+    }
+  }
+
+  const remainingAll = [...pendingReady, ...tailTasks];
+  if (remainingAll.length > 0) {
+    const ripTarget = ripCutEntry ? ripCutEntry.contour.startPoint : null;
+    const { ordered, endPos } = orderReadyExtraTasks(remainingAll, cursor, ripTarget);
+    scheduled.push(...ordered);
+    cursor = endPos;
+  }
+
+  // Đường cắt đứt cuối tấm BẮT BUỘC luôn cắt trọn vẹn ở sau cùng
+  const fullRipCut = buildFullRipCutContour(ripCutEntry, cursor);
+  if (fullRipCut) {
+    scheduled.push(fullRipCut);
+  }
+
+  return scheduled;
+}
+
 /**
  * So sánh tệp gốc với cả 3 chế độ (Tổng Không Tải, Tổng quãng đường, Số điểm bắt đầu, % So Sánh).
+ * Lưu ý Đợt 3B: Bảng % So Sánh CHỈ tính trên chu trình cắt chi tiết (baseMetrics),
+ * KHÔNG cộng đường tôn thừa / băm xương vào cột So Sánh; hành trình tôn thừa tách riêng thành remnantTravelMetrics.
  */
 export function compareCuttingModes(program, options = {}) {
   const originalMetrics = computeProgramMetrics(program);
@@ -2267,15 +2559,12 @@ export function compareCuttingModes(program, options = {}) {
       remnantMode,
       maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
       clearanceMm: options.remnantClearanceMm,
-      minRectWidthMm: options.remnantMinWidthMm,
-      minRectHeightMm: options.remnantMinHeightMm,
+      minRectXMm: options.remnantMinXMm ?? options.remnantMinWidthMm,
+      minRectYMm: options.remnantMinYMm ?? options.remnantMinHeightMm,
       maxSegmentLengthMm: options.remnantMaxSegmentLengthMm,
       chopStepMm: options.skeletonChopStepMm,
-      autoChopThresholdMm: options.autoChopThresholdMm,
-      autoChopWhenSmall: options.autoChopWhenSmall,
       roundCorners: options.remnantRoundCorners,
       roundRadiusMm: options.remnantRoundRadiusMm,
-      trimRipCut: options.trimRipCut,
       customRects: options.customRemnantRects,
     });
   }
@@ -2303,11 +2592,13 @@ export function compareCuttingModes(program, options = {}) {
     });
     modes[modeDef.id] = result;
 
+    // Luôn so sánh trên chu trình cắt chi tiết (baseMetrics) để cột So Sánh không đổi khi bật/tắt tôn thừa
+    const m = result.baseMetrics;
     const rapidReductionPercent =
       originalMetrics.rapidDistance > 0
         ? Number(
             (
-              ((originalMetrics.rapidDistance - result.metrics.rapidDistance) /
+              ((originalMetrics.rapidDistance - m.rapidDistance) /
                 originalMetrics.rapidDistance) *
               100
             ).toFixed(1),
@@ -2317,7 +2608,7 @@ export function compareCuttingModes(program, options = {}) {
       originalMetrics.totalDistance > 0
         ? Number(
             (
-              ((originalMetrics.totalDistance - result.metrics.totalDistance) /
+              ((originalMetrics.totalDistance - m.totalDistance) /
                 originalMetrics.totalDistance) *
               100
             ).toFixed(1),
@@ -2327,7 +2618,7 @@ export function compareCuttingModes(program, options = {}) {
       originalMetrics.totalDistance > 0
         ? Number(
             (
-              ((result.metrics.totalDistance - originalMetrics.totalDistance) /
+              ((m.totalDistance - originalMetrics.totalDistance) /
                 originalMetrics.totalDistance) *
               100
             ).toFixed(1),
@@ -2339,7 +2630,7 @@ export function compareCuttingModes(program, options = {}) {
       id: modeDef.id,
       shortLabel: modeDef.shortLabel,
       label: modeDef.label,
-      metrics: result.metrics,
+      metrics: m,
       rapidReductionPercent,
       totalReductionPercent,
       totalDiffPercent,
@@ -2351,7 +2642,11 @@ export function compareCuttingModes(program, options = {}) {
   return {
     original: {
       program,
+      baseProgram: program,
       metrics: originalMetrics,
+      baseMetrics: originalMetrics,
+      fullMetrics: originalMetrics,
+      remnantTravelMetrics: null,
       microJoints: [],
       bridges: [],
       remnantPlan: sharedRemnantPlan,

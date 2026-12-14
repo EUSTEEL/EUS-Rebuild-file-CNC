@@ -1,62 +1,59 @@
 # SYNC_FOR_GEMINI — EUS-Rebuild-file-CNC
 
 ## 1. Tổng quan & Kiến trúc 3 lớp
-- **Mục đích:** WebApp xử lý hậu kỳ tệp `.CNC` (máy cắt SeYoung / Bodor — tối ưu 3 chế độ, giữ tôn thừa / băm xương, xuất hàng loạt `.ZIP`) và tách trang `.PDF` CAMduct theo loại tôn.
+- **Mục đích:** WebApp xử lý hậu kỳ tệp `.CNC` (máy cắt SeYoung / Bodor — soi 4 lỗi CAMduct, lập lịch đồng bộ cuốn chiếu 3 chế độ, tôn thừa & băm xương 2 tầng, xuất hàng loạt `.ZIP`, lưu `Cài đặt xưởng`) và tách trang `.PDF` CAMduct theo loại tôn.
 - **Công nghệ & Deploy:** Vite 6 + React 18 (JS) + Vitest 3 + JSZip (`base: './'`), tự động test/build/deploy lên GitHub Pages qua `.github/workflows/deploy.yml` khi push nhánh `main`.
 - **Preview Online (GitHub Pages):** `https://eusteel.github.io/EUS-Rebuild-file-CNC/`
 - **Kiến trúc 3 lớp:**
   - `src/core/`: Lõi xử lý thuần JS, không phụ thuộc DOM/React để chạy unit test độc lập.
-  - `src/services/`: Dịch vụ đọc/xuất tệp `.CNC`, đóng gói `.ZIP` hàng loạt nhiều tấm (và tách `.PDF` ở đợt sau).
-  - `src/components/` + `src/App.jsx`: Giao diện 3 cột nền tối **100% thuần Việt** (`Danh sách tấm | Bản vẽ 2D + Mô phỏng | Bảng thông số`).
+  - `src/services/`: Dịch vụ đọc/xuất `.CNC`, đóng gói `.ZIP` hàng loạt (`fileService.js`), lưu/đọc `Cài đặt xưởng` vào `localStorage` (`settingsService.js`), và tách `.PDF` ở đợt sau.
+  - `src/components/` + `src/App.jsx`: Giao diện 3 cột nền tối **100% thuần Việt** (`Danh sách tấm | Bản vẽ 2D + Mô phỏng | Bảng thông số`) + hộp thoại `Cài đặt xưởng`.
 
 ## 2. Bản đồ file lõi
-- `AGENTS.md` — Quy chuẩn chung EUS Web App và đặc thù dự án (rào chắn thuần Việt + `Gap giữ phôi`; hệ trục máy Bodor & bỏ `G00 X0.0 Y0.0 Z0.0`).
+- `AGENTS.md` — Quy chuẩn chung EUS Web App và đặc thù dự án (đã cập nhật Phần B khóa đủ 9 rào chắn Đợt 3B).
 - `package.json`, `vite.config.js`, `.github/workflows/deploy.yml` — Cấu hình Vite (`base: './'`), Vitest, JSZip và CI/CD GitHub Pages.
-- `src/core/cncConstants.js`, `src/core/index.js` — Hằng số rào chắn kỹ thuật (`CNC_GUARDRAILS`: `CUT_MODES`, `SAFE_CUT_DEFAULT = true`, `MICRO_JOINT_DEFAULTS`, `BRIDGE_CUT_DEFAULTS`, `DEFAULT_MAX_Y_MM = 1200`, `DEFAULT_MAX_X_MM = 6100`, `RIP_CUT_DEFAULTS`, `REMNANT_MODES`, `REMNANT_DEFAULTS`) và `formatSeYoungCoord`.
-- `src/core/cncParser.js`, `src/core/cncGenerator.js` — Parser & Generator chuẩn SeYoung (`G00/G01/G02/G03 R`, `T01/T10`, `T20/T02`, lọc dòng chú thích lạ, đánh lại `N00..`, kết thúc trực tiếp bằng `M03` — bỏ hẳn lệnh về gốc `G00 X0.0 Y0.0 Z0.0`, `CRLF`).
-- `src/core/sheetValidator.js` — Tính bounding box chính xác gồm cả cung `G02/G03`, cảnh báo vượt khổ Y (`1200 mm`, tùy chỉnh) & chốt phụ X (`<= 6100 mm`), nhận diện bao chứa (lỗ trong / biên ngoài), đường cắt đứt cuối tấm và `findPartAtPoint`.
-- `src/core/ripCutAdjuster.js` — Kéo dài 2 đầu đường cắt đứt cuối tấm bù theo khổ tôn thực (`1203–1206 mm`, mặc định `1205 mm`), lùi mép căn tấm Y (`2 mm`), cắt lố (`1 mm`) và khóa `Y >= 0`.
-- `src/core/pathOptimizer.js` — Bộ tối ưu 3 chế độ chuẩn hệ trục Bodor xuất phát `(0,0)` tiến `X: 0 -> X_max`, kết thúc tại đường cắt đứt cuối tấm; hỗ trợ **Cắt An Toàn** (mặc định Bật, `X_min` không giảm), mở cắt góc cung `G02/G03`, cổ trổ/lỗ gần nhất, **Gap giữ phôi**, ghim điểm bắt đầu tùy chỉnh, và ghép trực tiếp kết quả `remnantPlan` vào chương trình tối ưu & bảng so sánh (tính `remnantPlan` 1 lần dùng chung cho cả 3 chế độ).
-- `src/core/remnantOptimizer.js` — Lõi **Tôn thừa & Băm xương 3 chế độ** chỉ quét trong `[0 .. X đường cắt đứt cuối tấm] × [0 .. khổ chuẩn Y]`, khóa khe an toàn tới mọi chi tiết `>= 4 mm` (tùy chỉnh `>= 4 mm`), không vượt khổ, khử đoạn cắt trùng đồng trục, tự cắt ngắn/bỏ đoạn đường cắt đứt cuối tấm khi trùng tôn thừa giữ lại (`trimRipCutByRemnantIntervals`), hỗ trợ kéo thả khóa cạnh (`clampRemnantRectEdge`) và kiểm định khoảng cách thực (`measureMinClearanceToParts`):
-  - Chế độ 1 (`rectangle`): Khoanh chữ nhật trống lớn nhất, giới hạn kích thước tối thiểu & tự chia đoạn `<= 3000 mm`.
-  - Chế độ 2 (`contour_follow`): Cắt bám biên gấp khúc cách chi tiết `>= 4 mm`, tùy chọn bo góc nhẹ (`G02/G03`) & tự chia đoạn `<= 3000 mm`.
-  - Chế độ 3 (`skeleton_chop`): Băm dải xương phế liệu bước mặc định `500 mm` ra mép biên, tự kích hoạt khi vùng dư `< 100 mm` hoặc bật tay theo tấm.
-- `src/services/fileService.js` — Đọc nhiều tệp `.CNC`, nạp nhanh tệp mẫu (`?raw`), xuất 1 tệp `.CNC` và đóng gói xuất hàng loạt nhiều tấm `.CNC` thành `.ZIP` (`buildBatchZipBlob`, `exportBatchCncZip` dùng `jszip`).
-- `src/App.jsx`, `src/App.css`, `src/components/SheetListPanel.jsx`, `src/components/CadCanvasPanel.jsx`, `src/components/ParametersPanel.jsx` — Giao diện 3 cột thuần Việt: bảng so sánh 5 cột (`So Sánh` theo % Tổng quãng đường), bảng điều khiển 3 chế độ Tôn thừa & Băm xương, hiển thị đồng bộ trên Bản vẽ 2D & **`Tôn thừa sau lấy phôi`**, kéo thả chỉnh 4 cạnh khung chữ nhật khóa an toàn `>= 4 mm`, **Đúp chuột** mở hộp thoại chỉnh nhanh chi tiết (khung bao, Gap giữ phôi, điểm bắt đầu), **Chuột phải** mở menu nhanh, và nút **Tải hàng loạt (.ZIP)**.
+- `src/core/cncConstants.js`, `src/core/index.js` — Hằng số rào chắn kỹ thuật (`CNC_GUARDRAILS`: `CUT_MODES`, `SAFE_CUT_DEFAULT = true`, `MICRO_JOINT_DEFAULTS`, `BRIDGE_CUT_DEFAULTS` (Cắt nối cầu), `DEFAULT_MAX_Y_MM = 1200`, `DEFAULT_MAX_X_MM = 6100`, `RIP_CUT_DEFAULTS` (`ALWAYS_FULL_CUT = true`), `REMNANT_MODES`, `REMNANT_DEFAULTS`: `MIN_RECT_X_MM = 500`, `MIN_RECT_Y_MM = 100`, `CLEARANCE_MM = 4`, `CHOP_STEP_MM = 500`, `MAX_SEGMENT_LENGTH_MM = 3000`) và `formatSeYoungCoord`.
+- `src/core/cncParser.js`, `src/core/cncGenerator.js` — Parser & Generator chuẩn SeYoung (`G00/G01/G02/G03 R`, `T01/T10`, `T20/T02`, đánh lại `N00..`, kết thúc trực tiếp bằng `M03` — bỏ hẳn `G00 X0.0 Y0.0 Z0.0`, `CRLF`).
+- `src/core/sheetValidator.js` — Bounding box gồm cung `G02/G03`, cảnh báo khổ Y/X, phân loại chi tiết/lỗ/cắt đứt, `findPartAtPoint`, và **Bộ soi lỗi tệp CAMduct (`detectCamductErrors`, `CAMDUCT_ERROR_CODES`)** phát hiện đủ 4 lỗi: `OPEN_PART_CONTOUR`, `OVERLAPPING_PARTS`, `STRAY_CUT_INSIDE_PART`, `OPEN_HOLE_CONTOUR`.
+- `src/core/ripCutAdjuster.js` — Bù đường cắt đứt cuối tấm theo khổ tôn thực (`1203–1206 mm`, mặc định `1205 mm`), lùi mép căn tấm Y (`2 mm`), cắt lố (`1 mm`), khóa `Y >= 0`; **khóa cứng `buildFullRipCutContour` luôn cắt trọn vẹn**, bỏ hoàn toàn cắt ngắn/xóa.
+- `src/core/remnantOptimizer.js` — Lõi **Tôn thừa & Băm xương 2 tầng** (chỉ quét trong `0 .. X cắt đứt cuối tấm`):
+  - **Tầng 1 (Khoanh tôn thừa):** giữ vùng trống đạt ngưỡng `X >= 500 mm` & `Y >= 100 mm`, khe an toàn `>= 4 mm`, chia đoạn `<= 3000 mm`; Chế độ 1 khoanh chữ nhật lớn nhất (hỗ trợ `clampRemnantRectEdge` kéo 4 cạnh); Chế độ 2 bám biên giãn thực hỗ trợ đầy đủ **đường thẳng, đường chéo và cung tròn (`G02/G03`)**.
+  - **Tầng 2 (Băm xương thông minh):** tự động băm mọi dải/mảng dư không vuông hoặc nhỏ hơn ngưỡng giữ lại theo bước `500 mm`, **cắt đứt hẳn từ sát mép chi tiết ra đúng khung biên tôn thực tế (`Y0 → Y1204`)**, né 100% chi tiết khác (`checkContoursIntrudeParts === 0`) và né mảng tôn thừa Tầng 1.
+- `src/core/pathOptimizer.js` — **Bộ lập lịch đồng bộ chu trình cắt cuốn chiếu (`scheduleSynchronizedCycle`)**: chèn băm xương & khoanh tôn thừa ngay sau chi tiết/khoang `X` liên quan (không cắt sạch hết rồi quay ngược đầu cắt), bảo toàn 100% **Cắt An Toàn** (`X_min` không giảm), hỗ trợ **Cắt nối cầu**, tách riêng **`remnantTravelMetrics` ("Hành trình cắt tôn thừa")** khỏi bảng `% So Sánh` chu trình cắt chi tiết (`baseMetrics`).
+- `src/services/fileService.js`, `src/services/settingsService.js` — Đọc/xuất `.CNC`, xuất hàng loạt `.ZIP` (`jszip`), và lưu/đọc `Cài đặt xưởng` (`localStorage`).
+- `src/App.jsx`, `src/App.css`, `src/components/{SheetListPanel,CadCanvasPanel,ParametersPanel,WorkshopSettingsModal}.jsx` — Giao diện 3 cột 100% thuần Việt + hộp thoại `Cài đặt xưởng`, tô đỏ nổi bật lỗi CAMduct trên 2D, đồng bộ 2 tầng lên Bản vẽ 2D & `Tôn thừa sau lấy phôi`, hộp thoại Đúp chuột và menu Chuột phải.
 - `tests/fixtures/cnc/197.CNC`, `tests/fixtures/cnc/16617.CNC` — Tệp mẫu xưởng cho Golden Test.
-- `tests/core/*.test.js`, `tests/services/fileService.test.js` — Bộ 7 file Unit & Golden Test Vitest.
+- `tests/core/*.test.js`, `tests/services/*.test.js` — Bộ 8 file Unit & Golden Test Vitest.
 
 ## 3. Rào chắn bất biến
-- **Hệ trục thực tế máy Bodor:** Gốc đậu đầu cắt `(X=0, Y=0)` tiến `X: 0 -> X_max`, kết thúc trực tiếp bằng `M03` (**bỏ lệnh về gốc `G00 X0.0 Y0.0 Z0.0`**). Cấm nhảy từ `(0,0)` ra `X_max` cắt ngược.
-- Chuẩn tọa độ máy **SeYoung** đúng **1 chữ số thập phân** (không `-0.0`), `CRLF`.
-- **Cắt An Toàn (mặc định Bật):** Khóa `X_min` chi tiết luôn không giảm (`x2 >= x1`).
-- **Gap giữ phôi (mặc định Tắt):** Tự lọc khung bao `X <= 50 mm` HOẶC cả `X` & `Y < 200 mm` (tùy chỉnh), bật/tắt nhanh từng chi tiết qua Đúp chuột hoặc Chuột phải.
-- **Tôn thừa & Băm xương:** Chỉ quét trong `[0 .. X cắt đứt cuối tấm] × [0 .. Y chuẩn]`; khe an toàn tới mọi chi tiết bắt buộc **`>= 4 mm`**; bước băm xương mặc định **`500 mm`** (tự kích hoạt khi vùng dư `< 100 mm`); chia đoạn tối đa mặc định **`3000 mm`**; tự cắt ngắn/bỏ đoạn đường cắt đứt cuối tấm nếu trùng mảng tôn thừa giữ lại.
-- Giới hạn khổ tôn mặc định: trục Y **`1200 mm`** (tùy chỉnh), chốt phụ trục X **`<= 6100 mm`**.
-- **Chọn tường minh** chế độ cắt trước khi tải tệp đơn hoặc tải hàng loạt `.ZIP`.
-- Tách trang **`.PDF` CAMduct theo loại tôn / độ dày**, không trộn vật liệu.
-- **100% giao diện thuần Việt dễ hiểu** (cho phép giữ `Gap giữ phôi`, `.CNC`, `.ZIP`).
-- Mọi thay đổi trong `src/core/` bắt buộc khóa sai số bằng Unit/Golden Test trước khi nối UI.
+- **Hệ trục thực tế máy Bodor:** Gốc `(X=0, Y=0)` tiến `X: 0 -> X_max`, kết thúc trực tiếp bằng `M03` (**bỏ `G00 X0.0 Y0.0 Z0.0`**). Cấm nhảy từ `(0,0)` ra `X_max` cắt ngược.
+- Chuẩn tọa độ **SeYoung** đúng **1 chữ số thập phân** (không `-0.0`), `CRLF`.
+- **Đường cắt đứt cuối tấm luôn cắt trọn vẹn:** tuyệt đối KHÔNG cắt ngắn hay xóa khi trùng mảng tôn thừa.
+- **Bộ soi lỗi tệp CAMduct (4 lỗi bắt buộc):** chi tiết không khép kín, chi tiết đè/giao cắt nhau, đường cắt lạ trong lòng chi tiết, cổ trổ / lỗ tyren hở biên.
+- **Tôn thừa & Băm xương 2 tầng (trong `0 .. X cắt đứt`):** Tầng 1 ngưỡng `Y >= 100 mm`, `X >= 500 mm`, khe `>= 4 mm`, bám biên giãn thực hỗ trợ thẳng + chéo + cung tròn `G02/G03`, chia đoạn `<= 3000 mm`; Tầng 2 băm xương bước `500 mm` cắt đứt hẳn từ sát mép chi tiết ra khung biên tôn thực tế, 0% xâm nhập lòng chi tiết và né mảng tôn thừa Tầng 1.
+- **Lập lịch đồng bộ cuốn chiếu & Tách riêng thống kê:** không quay ngược từ cuối tấm về đầu tấm băm xương; bảo toàn 100% **Cắt An Toàn** (`X_min` không giảm); KHÔNG cộng đường tôn thừa/băm xương vào cột `% So Sánh`; hiển thị riêng **`Hành trình cắt tôn thừa`**.
+- **Chọn tường minh** chế độ cắt trước khi tải `.CNC` đơn hoặc `.ZIP` hàng loạt; toàn bộ thông số kích thước chuẩn xưởng gom vào **`Cài đặt xưởng`** (`localStorage`).
+- **100% giao diện thuần Việt** (dùng **`Cắt nối cầu`**, giữ `Gap giữ phôi`, `.CNC`, `.ZIP`); tách trang **`.PDF` CAMduct theo loại tôn / độ dày** ở đợt sau.
 
 ## 4. Trạng thái các Đợt
-- **Đợt 0 (Hoàn thành — `4dd680e`, `384b8b7`):** Khởi tạo repo Vite + React JS + Vitest, khung 3 lớp, vỏ UI 3 cột.
-- **Đợt 1 (Hoàn thành — `7b3b261`):** Parser/Generator chuẩn SeYoung, kiểm định khổ tôn & cung `G02/G03`, bù đường cắt đứt cuối tấm, CI/CD GitHub Pages.
-- **Đợt 2 (Hoàn thành — `a11fbfc`, `bcdf64e`, `c68b4f7`, `731f433`, `66978fa`):** Tối ưu 3 chế độ chuẩn hệ trục Bodor, Cắt An Toàn, bỏ `G00 X0.0 Y0.0 Z0.0`, bảng so sánh 5 cột theo % Tổng quãng đường, mô phỏng 1x–50x, menu Chuột phải, xem `Tôn thừa sau lấy phôi`.
-- **Đợt 3 (Hoàn thành — đang chốt commit trên `main`):**
-  - Dựng `src/core/remnantOptimizer.js` 3 chế độ (Khoanh chữ nhật lớn nhất + chia đoạn `<= 3000 mm`, Cắt bám biên gấp khúc + tùy chọn bo góc nhẹ, Băm dải xương phế liệu `500 mm` tự bật khi vùng dư `< 100 mm`), khóa khe `>= 4 mm`, khóa biên không vượt khổ, tự cắt ngắn đường cắt đứt cuối tấm.
-  - Nâng cấp `CadCanvasPanel.jsx`, `ParametersPanel.jsx`, `SheetListPanel.jsx`, `App.jsx`: đồng bộ 3 chế độ lên Bản vẽ 2D & `Tôn thừa sau lấy phôi`, kéo thả chỉnh 4 cạnh khung tôn thừa khóa an toàn `>= 4 mm`, hộp thoại chỉnh nhanh khi **Đúp chuột** vào chi tiết, và xuất hàng loạt nhiều tấm `.CNC` đóng gói `.ZIP` (`jszip`).
-  - **Số liệu Golden Test mới nhất (Cắt An Toàn = Bật):**
-    - `197.CNC` (Gốc: không tải `10.21 m`, tổng `44.16 m`, `15` điểm bắt đầu):
-      - Tắt tôn thừa: CĐ1 `41.29 m` (`-6.5%`), CĐ2 `41.90 m` (`-5.1%`), CĐ3 `40.39 m` (`-8.5%`, không tải `6.44 m`).
-      - CĐ1 Khoanh chữ nhật: giữ **2 mảng `1.68 m²`** (`2938×522 mm` & `379×378 mm`), khe thực `4.09 mm`, rút ngắn cắt đứt `1204.0 → 822.5 mm`; CĐ3 tổng `48.87 m` (`+10.7%`).
-      - CĐ2 Bám biên gấp khúc: giữ **1 mảng `1.68 m²`**, khe thực `4.10 mm`, tự chia đoạn (`> 3000 mm`), rút ngắn cắt đứt `1204.0 → 813.6 mm`; CĐ3 tổng `49.05 m` (`+11.1%`).
-      - CĐ3 Băm xương `500 mm`: **11 nhát**, khe thực `4.10 mm`; CĐ3 tổng `55.67 m` (`+26.1%`).
-    - `16617.CNC` (Gốc: không tải `25.97 m`, tổng `100.26 m`, `50` điểm bắt đầu):
-      - Tắt tôn thừa: CĐ1 `92.70 m` (`-7.5%`), CĐ2 `91.96 m` (`-8.3%`), CĐ3 `89.65 m` (`-10.6%`, không tải `15.35 m`).
-      - CĐ3 Băm xương `500 mm`: **17 nhát**, khe thực `4.10 mm` (tự kích hoạt ở CĐ2 khi không có dải dư đủ giữ); CĐ3 tổng `102.97 m` (`+2.7%`).
-  - **Kiểm chứng (`/eus-verify` + `/browser`):** `npm test` Pass **26/26** (7 file test), `npm run build` sạch lỗi (45 modules), kiểm thử trình duyệt `197.CNC` sạch 0 lỗi console/network, 0 từ cấm tiếng Anh, xác nhận chế độ `Tôn thừa sau lấy phôi` hiển thị 2 khung giữ tôn thừa màu xanh ngọc góc trên-phải + 4 tay nắm, hộp thoại Đúp chuột và nút tải hàng loạt `.ZIP`.
-- **Tồn đọng:** Chưa triển khai tách trang `.PDF` CAMduct theo loại tôn / độ dày (chờ tệp mẫu `.PDF` thật đưa vào `tests/fixtures/pdf/`).
+- **Đợt 0–2 (Hoàn thành):** Khung 3 lớp, Parser/Generator SeYoung, bù cắt đứt, tối ưu 3 chế độ hệ trục Bodor, Cắt An Toàn, mô phỏng 1x–50x, menu Chuột phải, xem `Tôn thừa sau lấy phôi`.
+- **Đợt 3A (Hoàn thành — `d78c3c7`):** Khung 3 chế độ tôn thừa, kéo thả 4 cạnh khung tôn thừa, hộp thoại Đúp chuột, xuất hàng loạt `.ZIP`.
+- **Đợt 3B (Hoàn thành — đang chốt commit trên `main`):**
+  - Khóa cứng đường cắt đứt cuối tấm luôn cắt trọn vẹn (`ripCutAdjuster.js`); bổ sung Bộ soi 4 lỗi CAMduct (`sheetValidator.js`, tô đỏ 2D + `Trạng thái Tấm`).
+  - Đại tu `remnantOptimizer.js` 2 tầng (`X >= 500, Y >= 100`, bám biên giãn thực thẳng+chéo+cung `G02/G03` `>= 4 mm`; băm xương sát mép chi tiết ra khung biên tôn thực `Y0 → Y1204`, `0` xâm nhập).
+  - Đại tu `pathOptimizer.js` lập lịch đồng bộ cuốn chiếu bảo toàn Cắt An Toàn, tách riêng **`Hành trình cắt tôn thừa`** khỏi cột `% So Sánh`, đổi nhãn **`Cắt nối cầu`**, thêm hộp thoại **`Cài đặt xưởng`** (`localStorage`), cập nhật Phần B `AGENTS.md`.
+  - **Số liệu Golden Test mới nhất (Cắt An Toàn = Bật — cột `% So Sánh` bất biến khi bật/tắt tôn thừa):**
+    - `197.CNC` (0 lỗi CAMduct, cắt đứt trọn vẹn `X6008.9 Y0→1204`):
+      - Chu trình chi tiết: Gốc `44.16 m` (`10.21 m` không tải) → CĐ1 `41.29 m` (`-6.5%`), CĐ2 `41.90 m` (`-5.1%`), CĐ3 `40.39 m` (`-8.5%`, `6.44 m` không tải).
+      - CĐ1 Khoanh chữ nhật + Băm: Tầng 1 `1 mảng 1.53 m²` (`2938×522 mm`, khe `4.09 mm`) + Tầng 2 `18 nhát` (`0` xâm nhập); Hành trình cắt tôn thừa `+23.72 m` (cắt `4.31 m`).
+      - CĐ2 Bám biên giãn thực + Băm: Tầng 1 `1 mảng 1.72 m²` (thẳng + chéo + 11 cung `G02/G03`, khe `4.08 mm`) + Tầng 2 `19 nhát` (`0` xâm nhập); Hành trình cắt tôn thừa `+25.58 m` (cắt `4.98 m`).
+      - CĐ3 Chỉ băm xương `500 mm`: `23 nhát` (`0` xâm nhập); Hành trình cắt tôn thừa `+23.36 m` (cắt `3.53 m`).
+    - `16617.CNC` (0 lỗi CAMduct, cắt đứt trọn vẹn `X5996.7 Y0→1204`):
+      - Chu trình chi tiết: Gốc `100.26 m` (`25.97 m` không tải) → CĐ1 `92.70 m` (`-7.5%`), CĐ2 `91.96 m` (`-8.3%`), CĐ3 `89.65 m` (`-10.6%`, `15.35 m` không tải).
+      - Tự chuyển Tầng 2 băm xương toàn tấm (`0` mảng đạt `X≥500 & Y≥100`): `28 nhát` ra biên `Y0 → Y1204` (`0` xâm nhập, cuốn chiếu 26/28 trước chi tiết cuối); Hành trình cắt tôn thừa `+23.63 m` (cắt `1.30 m`).
+  - **Kiểm chứng (`/eus-verify` + `/browser`):** `npm test` Pass **28/28** (8 file test), `npm run build` sạch lỗi (47 modules), trình duyệt kiểm tra sạch trên cả `197.CNC` & `16617.CNC` (0 lỗi console/network, 0 từ cấm tiếng Anh, xác nhận mô phỏng cuốn chiếu, Cài đặt xưởng, `% So Sánh` không đổi và `Tôn thừa sau lấy phôi`).
+- **Tồn đọng:** Chưa triển khai tách trang `.PDF` CAMduct theo loại tôn / độ dày (chờ tệp mẫu `.PDF` thật trong `tests/fixtures/pdf/`).
 
 ## 5. Mục tiêu Đợt tiếp theo
-- Nhận tệp mẫu `.PDF` CAMduct thật đưa vào `tests/fixtures/pdf/` và triển khai lõi tách & gom trang `.PDF` theo loại tôn / độ dày (`src/core/` + `src/services/fileService.js`) kèm Golden Test.
-- Bổ sung giao diện tab / khu vực tách trang `.PDF` CAMduct thuần Việt (chọn tường minh nhóm vật liệu/độ dày trước khi xuất `.PDF` / `.ZIP`).
+- Nhận tệp mẫu `.PDF` CAMduct thật đưa vào `tests/fixtures/pdf/` và triển khai lõi đọc + tách/gom trang `.PDF` theo loại tôn / độ dày (không trộn vật liệu) kèm Golden Test.
+- Bổ sung giao diện tách trang `.PDF` CAMduct thuần Việt (chọn tường minh nhóm vật liệu/độ dày trước khi xuất `.PDF` / `.ZIP`).

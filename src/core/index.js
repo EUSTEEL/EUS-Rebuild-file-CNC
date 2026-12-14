@@ -2,6 +2,7 @@ export { CNC_GUARDRAILS, formatSeYoungCoord } from './cncConstants.js';
 export { parseSeYoungCnc } from './cncParser.js';
 export { generateSeYoungCnc } from './cncGenerator.js';
 export {
+  CAMDUCT_ERROR_CODES,
   computeArcGeometry,
   computeArcBounds,
   computeContourBounds,
@@ -11,9 +12,14 @@ export {
   findPartAtPoint,
   identifyRipCut,
   classifyContours,
+  detectCamductErrors,
   validateSheet,
 } from './sheetValidator.js';
-export { computeRipCutYRange, adjustRipCut } from './ripCutAdjuster.js';
+export {
+  computeRipCutYRange,
+  adjustRipCut,
+  buildFullRipCutContour,
+} from './ripCutAdjuster.js';
 export {
   OPTIMIZE_MODES,
   computeSegmentLength,
@@ -24,6 +30,7 @@ export {
   detectSmallPartIds,
   resolveActiveMicroJointIds,
   computeProgramMetrics,
+  scheduleSynchronizedCycle,
   optimizeCuttingPath,
   compareCuttingModes,
   buildSimulationTimeline,
@@ -34,8 +41,7 @@ export {
   REMNANT_MODES,
   resolveScanBounds,
   measureMinClearanceToParts,
+  checkContoursIntrudeParts,
   clampRemnantRectEdge,
-  trimRipCutByRemnantIntervals,
   computeRemnantPlan,
-  attachRemnantPlanToContours,
 } from './remnantOptimizer.js';

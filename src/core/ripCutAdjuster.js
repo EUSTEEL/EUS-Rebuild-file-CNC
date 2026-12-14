@@ -113,7 +113,45 @@ export function adjustRipCut(program, options = {}) {
       originalEndY,
       adjustedStartY,
       adjustedEndY,
+      alwaysFullCut: true,
       ...yRange,
     },
+  };
+}
+
+/**
+ * Khóa cứng đường cắt đứt cuối tấm luôn cắt trọn vẹn 100% chiều dài (từ yLow đến yHigh),
+ * chỉ chọn hướng cắt gần đầu cắt hiện tại nhất để tối ưu chạy không tải.
+ * Tuyệt đối KHÔNG cắt ngắn hay xóa đoạn khi trùng mảng tôn thừa.
+ */
+export function buildFullRipCutContour(ripCutEntry, cursorPoint = null) {
+  if (!ripCutEntry?.contour?.segments?.length) return null;
+  const orig = ripCutEntry.contour;
+  const x = round1(orig.startPoint.x);
+  const yLow = round1(Math.min(orig.startPoint.y, orig.endPoint.y));
+  const yHigh = round1(Math.max(orig.startPoint.y, orig.endPoint.y));
+
+  const pLow = { x, y: yLow, z: 0 };
+  const pHigh = { x, y: yHigh, z: 0 };
+
+  let start = pLow;
+  let end = pHigh;
+  if (cursorPoint && Number.isFinite(cursorPoint.x) && Number.isFinite(cursorPoint.y)) {
+    const dLow = Math.hypot(cursorPoint.x - pLow.x, cursorPoint.y - pLow.y);
+    const dHigh = Math.hypot(cursorPoint.x - pHigh.x, cursorPoint.y - pHigh.y);
+    if (dHigh < dLow) {
+      start = pHigh;
+      end = pLow;
+    }
+  }
+
+  return {
+    ...orig,
+    role: 'rip_cut',
+    alwaysFullCut: true,
+    startPoint: { ...start },
+    endPoint: { ...end },
+    segments: [{ type: 'G01', from: { ...start }, to: { ...end } }],
+    isClosed: false,
   };
 }

@@ -4,10 +4,10 @@ import { REMNANT_MODES } from '../core/index.js';
 const SAMPLE_FILES = ['197.CNC', '16617.CNC'];
 
 const REMNANT_BADGE_MAP = {
-  [REMNANT_MODES.OFF]: 'Không cắt tôn thừa',
-  [REMNANT_MODES.RECTANGLE]: 'Khoanh chữ nhật',
-  [REMNANT_MODES.CONTOUR_FOLLOW]: 'Bám biên gấp khúc',
-  [REMNANT_MODES.SKELETON_CHOP]: 'Băm xương 500mm',
+  [REMNANT_MODES.OFF]: 'Tắt',
+  [REMNANT_MODES.RECTANGLE]: 'Khoanh chữ nhật + Băm',
+  [REMNANT_MODES.CONTOUR_FOLLOW]: 'Bám biên thực + Băm',
+  [REMNANT_MODES.SKELETON_CHOP]: 'Chỉ băm xương 500mm',
 };
 
 export function SheetListPanel({
@@ -120,9 +120,15 @@ export function SheetListPanel({
             <ul className="sheet-items">
               {sheets.map((item) => {
                 const isSelected = item.id === selectedId;
+                const hasCamductErr = item.validation.hasCamductErrors;
                 const isOverY = item.validation.exceedsMaxY;
-                const statusClass = isOverY ? 'status-danger' : 'status-ok';
-                const statusText = isOverY ? 'Vượt khổ Y' : 'Đạt';
+                const statusClass =
+                  hasCamductErr || isOverY ? 'status-danger' : 'status-ok';
+                const statusText = hasCamductErr
+                  ? `Lỗi (${item.validation.camductErrors.length})`
+                  : isOverY
+                    ? 'Vượt khổ Y'
+                    : 'Đạt';
                 const ripLabel = item.validation.ripCut
                   ? `Cắt đứt X${item.validation.ripCut.contour.startPoint.x.toFixed(1)}`
                   : 'Không có cắt đứt';

@@ -1,7 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import {
   CNC_GUARDRAILS,
-  REMNANT_MODES,
   adjustRipCut,
   compareCuttingModes,
   computeRemnantPlan,
@@ -19,36 +18,28 @@ import {
   loadSampleCncFile,
   readCncFiles,
 } from './services/fileService.js';
+import {
+  loadWorkshopSettings,
+  saveWorkshopSettings,
+} from './services/settingsService.js';
 import { SheetListPanel } from './components/SheetListPanel.jsx';
 import { CadCanvasPanel } from './components/CadCanvasPanel.jsx';
 import { ParametersPanel } from './components/ParametersPanel.jsx';
+import { WorkshopSettingsModal } from './components/WorkshopSettingsModal.jsx';
 import './App.css';
 
-const INITIAL_PARAMS = {
-  maxY: CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
-  actualSheetWidthMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.ACTUAL_SHEET_WIDTH_DEFAULT_MM,
-  edgeSeekOffsetY: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.EDGE_SEEK_OFFSET_Y_MM,
-  overcutMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.OVERCUT_MM,
-  clampYToZero: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.CLAMP_Y_TO_ZERO,
-  safeCutEnabled: CNC_GUARDRAILS.SAFE_CUT_DEFAULT,
-  holesFirst: true,
-  microJointEnabled: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.ENABLED,
-  microJointMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.DEFAULT_MM,
-  smallPartMaxXMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_MAX_X_MM,
-  smallPartBothLtMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_LT_MM,
-  bridgeCutEnabled: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.ENABLED,
-  bridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
-  // Thông số Đợt 3: Tôn thừa & Băm xương
-  remnantMode: CNC_GUARDRAILS.REMNANT_DEFAULTS.MODE,
-  remnantClearanceMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.CLEARANCE_MM,
-  remnantMinWidthMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RECT_WIDTH_MM,
-  remnantMinHeightMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RECT_HEIGHT_MM,
-  remnantMaxSegmentLengthMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MAX_SEGMENT_LENGTH_MM,
-  skeletonChopStepMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.CHOP_STEP_MM,
-  autoChopWhenSmall: CNC_GUARDRAILS.REMNANT_DEFAULTS.AUTO_CHOP_WHEN_SMALL,
-  remnantRoundCorners: CNC_GUARDRAILS.REMNANT_DEFAULTS.ROUND_CORNERS,
-  trimRipCut: CNC_GUARDRAILS.REMNANT_DEFAULTS.TRIM_RIP_CUT,
-};
+function createInitialParams() {
+  const workshop = loadWorkshopSettings();
+  return {
+    ...workshop,
+    safeCutEnabled: CNC_GUARDRAILS.SAFE_CUT_DEFAULT,
+    holesFirst: true,
+    microJointEnabled: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.ENABLED,
+    bridgeCutEnabled: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.ENABLED,
+    remnantMode: CNC_GUARDRAILS.REMNANT_DEFAULTS.MODE,
+    remnantRoundCorners: CNC_GUARDRAILS.REMNANT_DEFAULTS.ROUND_CORNERS,
+  };
+}
 
 let sheetSeq = 1;
 
@@ -57,7 +48,8 @@ export function App() {
   const [selectedId, setSelectedId] = useState(null);
   // Người dùng phải chọn tường minh chế độ cắt trong bảng so sánh
   const [selectedMode, setSelectedMode] = useState(null);
-  const [params, setParams] = useState(INITIAL_PARAMS);
+  const [params, setParams] = useState(() => createInitialParams());
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [microJointOverridesBySheet, setMicroJointOverridesBySheet] = useState({});
   const [customStartPointsBySheet, setCustomStartPointsBySheet] = useState({});
   const [remnantModeBySheet, setRemnantModeBySheet] = useState({});
@@ -156,6 +148,14 @@ export function App() {
     cleanupSheetMap(setCustomRemnantRectsBySheet);
   };
 
+  const handleSaveWorkshopSettings = (nextWorkshop) => {
+    const saved = saveWorkshopSettings(nextWorkshop);
+    setParams((prev) => ({
+      ...prev,
+      ...saved,
+    }));
+  };
+
   const sheetsWithValidation = useMemo(
     () =>
       rawSheets.map((s) => ({
@@ -230,28 +230,32 @@ export function App() {
     return computeRemnantPlan(adjustedResult.program, {
       remnantMode: currentRemnantMode,
       maxY: params.maxY,
+      actualSheetWidthMm: params.actualSheetWidthMm,
+      edgeSeekOffsetY: params.edgeSeekOffsetY,
+      overcutMm: params.overcutMm,
+      clampYToZero: params.clampYToZero,
       clearanceMm: params.remnantClearanceMm,
-      minRectWidthMm: params.remnantMinWidthMm,
-      minRectHeightMm: params.remnantMinHeightMm,
+      minRectXMm: params.remnantMinXMm,
+      minRectYMm: params.remnantMinYMm,
       maxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
       chopStepMm: params.skeletonChopStepMm,
-      autoChopWhenSmall: params.autoChopWhenSmall,
       roundCorners: params.remnantRoundCorners,
-      trimRipCut: params.trimRipCut,
       customRects: currentCustomRemnantRects,
     });
   }, [
     adjustedResult,
     currentRemnantMode,
     params.maxY,
+    params.actualSheetWidthMm,
+    params.edgeSeekOffsetY,
+    params.overcutMm,
+    params.clampYToZero,
     params.remnantClearanceMm,
-    params.remnantMinWidthMm,
-    params.remnantMinHeightMm,
+    params.remnantMinXMm,
+    params.remnantMinYMm,
     params.remnantMaxSegmentLengthMm,
     params.skeletonChopStepMm,
-    params.autoChopWhenSmall,
     params.remnantRoundCorners,
-    params.trimRipCut,
     currentCustomRemnantRects,
   ]);
 
@@ -355,7 +359,6 @@ export function App() {
         ...prev,
         [selectedSheet.id]: modeId,
       }));
-      // Khi đổi chế độ tôn thừa, xóa chỉnh tay khung chữ nhật cũ để tính lại gọn sạch
       setCustomRemnantRectsBySheet((prev) => {
         if (!prev[selectedSheet.id]) return prev;
         const copy = { ...prev };
@@ -411,14 +414,16 @@ export function App() {
           const sheetRemnantPlan = computeRemnantPlan(adj.program, {
             remnantMode: sheetRemnantMode,
             maxY: params.maxY,
+            actualSheetWidthMm: params.actualSheetWidthMm,
+            edgeSeekOffsetY: params.edgeSeekOffsetY,
+            overcutMm: params.overcutMm,
+            clampYToZero: params.clampYToZero,
             clearanceMm: params.remnantClearanceMm,
-            minRectWidthMm: params.remnantMinWidthMm,
-            minRectHeightMm: params.remnantMinHeightMm,
+            minRectXMm: params.remnantMinXMm,
+            minRectYMm: params.remnantMinYMm,
             maxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
             chopStepMm: params.skeletonChopStepMm,
-            autoChopWhenSmall: params.autoChopWhenSmall,
             roundCorners: params.remnantRoundCorners,
-            trimRipCut: params.trimRipCut,
             customRects: customRemnantRectsBySheet[sheetItem.id] ?? null,
           });
 
@@ -458,7 +463,7 @@ export function App() {
       <header className="app-header">
         <div className="app-brand">
           <h1>Tối ưu đường cắt CNC</h1>
-          <span className="phase-tag">Tối ưu 3 chế độ · Tôn thừa &amp; Băm xương</span>
+          <span className="phase-tag">Đồng bộ chu trình · Tôn thừa 2 tầng · Soi lỗi CAMduct</span>
           {errorMsg && <span className="header-error">{errorMsg}</span>}
         </div>
         <div className="header-actions">
@@ -475,6 +480,14 @@ export function App() {
               }
             }}
           />
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => setIsSettingsOpen(true)}
+            title="Cài đặt tập trung khổ tôn, ngưỡng tôn thừa, khe an toàn, băm xương và Gap giữ phôi"
+          >
+            Cài đặt xưởng
+          </button>
           <button
             type="button"
             className="btn-secondary"
@@ -542,6 +555,11 @@ export function App() {
           ripCutInfo={adjustedResult?.ripCutInfo ?? null}
           comparison={comparison}
           remnantPlan={remnantPlan}
+          remnantTravelMetrics={
+            activePlan?.remnantTravelMetrics ??
+            comparison?.modes?.shortest_free?.remnantTravelMetrics ??
+            null
+          }
           currentRemnantMode={currentRemnantMode}
           hasCustomRemnantRects={Boolean(currentCustomRemnantRects?.length)}
           onSelectRemnantMode={handleSelectRemnantMode}
@@ -553,12 +571,20 @@ export function App() {
           onResetMicroJointOverrides={handleResetMicroJointOverrides}
           params={params}
           onChangeParams={setParams}
+          onOpenWorkshopSettings={() => setIsSettingsOpen(true)}
           sheetCount={sheetsWithValidation.length}
           isExportingBatch={isExportingBatch}
           onDownloadCnc={handleDownloadCnc}
           onDownloadBatchZip={handleDownloadBatchZip}
         />
       </main>
+
+      <WorkshopSettingsModal
+        isOpen={isSettingsOpen}
+        settings={params}
+        onSave={handleSaveWorkshopSettings}
+        onClose={() => setIsSettingsOpen(false)}
+      />
     </div>
   );
 }
