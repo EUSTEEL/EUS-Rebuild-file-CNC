@@ -1039,12 +1039,17 @@ export function CadCanvasPanel({
         traceContourPath(ctx, item.contour, worldToScreen);
 
         if (isCamductErr || isOverY) {
-          ctx.fillStyle = isCamductErr
-            ? 'rgba(239, 68, 68, 0.24)'
-            : 'rgba(239, 68, 68, 0.16)';
-          ctx.fill();
+          if (item.role !== 'internal_divider') {
+            ctx.fillStyle = isCamductErr
+              ? 'rgba(239, 68, 68, 0.24)'
+              : 'rgba(239, 68, 68, 0.16)';
+            ctx.fill();
+          }
           ctx.strokeStyle = '#ef4444';
           ctx.lineWidth = isCamductErr ? 2.8 : 2;
+        } else if (item.role === 'internal_divider') {
+          ctx.strokeStyle = isMidSim ? 'rgba(129, 140, 248, 0.35)' : '#818cf8';
+          ctx.lineWidth = 1.5;
         } else if (item.role === 'hole') {
           ctx.fillStyle = 'rgba(251, 191, 36, 0.12)';
           ctx.fill();
@@ -1194,6 +1199,9 @@ export function CadCanvasPanel({
             } else if (step.role === 'hole') {
               ctx.strokeStyle = '#fbbf24';
               ctx.lineWidth = 2.2;
+            } else if (step.role === 'internal_divider') {
+              ctx.strokeStyle = '#818cf8';
+              ctx.lineWidth = 2.1;
             } else {
               ctx.strokeStyle = '#22d3ee';
               ctx.lineWidth = 2.1;
@@ -1743,7 +1751,7 @@ export function CadCanvasPanel({
             <p className="empty-title">Chưa chọn tấm cắt</p>
             <p className="empty-hint">
               Nạp tệp <code>.CNC</code> hoặc chọn nhanh <code>197.CNC</code> /{' '}
-              <code>16617.CNC</code> ở cột trái để xem bản vẽ 2D, so sánh 3 chế độ, giữ tôn thừa và mô phỏng đường cắt.
+              <code>16617.CNC</code> ở cột trái để xem bản vẽ 2D, so sánh Tối Ưu với Tệp gốc, giữ tôn thừa và mô phỏng đường cắt.
             </p>
           </div>
         )}
@@ -1922,14 +1930,6 @@ export function CadCanvasPanel({
                 )}
               </div>
             </div>
-          </div>
-        )}
-
-        {/* Cảnh báo nổi bật khi Bộ soi lỗi CAMduct phát hiện lỗi hình học */}
-        {sheet && validation?.hasCamductErrors && (
-          <div className="camduct-error-banner" role="alert">
-            <strong>Phát hiện {validation.camductErrors.length} lỗi tệp CAMduct:</strong>{' '}
-            <span>{validation.camductErrors[0]?.message}</span>
           </div>
         )}
 

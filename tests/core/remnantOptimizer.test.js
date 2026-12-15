@@ -106,7 +106,7 @@ describe('remnantOptimizer + Lập lịch đồng bộ cuốn chiếu (Đợt 3B
 
     // Tối ưu đồng bộ cuốn chiếu: đường cắt đứt cuối tấm bắt buộc cắt trọn vẹn 0..1204, không bị cắt ngắn
     const opt = optimizeCuttingPath(program, {
-      mode: OPTIMIZE_MODES.SHORTEST_FREE,
+      mode: OPTIMIZE_MODES.OPTIMAL,
       safeCutEnabled: true,
       remnantMode: REMNANT_MODES.RECTANGLE,
       maxY: 1200,
@@ -171,7 +171,7 @@ describe('remnantOptimizer + Lập lịch đồng bộ cuốn chiếu (Đợt 3B
     expect(plan.splitLines.length).toBeGreaterThanOrEqual(1);
 
     const opt = optimizeCuttingPath(program, {
-      mode: OPTIMIZE_MODES.CLUSTER_ZIGZAG,
+      mode: OPTIMIZE_MODES.OPTIMAL,
       safeCutEnabled: true,
       remnantMode: REMNANT_MODES.CONTOUR_FOLLOW,
       maxY: 1200,
@@ -211,7 +211,7 @@ describe('remnantOptimizer + Lập lịch đồng bộ cuốn chiếu (Đợt 3B
     expect(Math.min(...chopYs)).toBeCloseTo(0, 1);
 
     const opt = optimizeCuttingPath(program, {
-      mode: OPTIMIZE_MODES.SHORTEST_FREE,
+      mode: OPTIMIZE_MODES.OPTIMAL,
       safeCutEnabled: true,
       remnantMode: REMNANT_MODES.SKELETON_CHOP,
       maxY: 1200,
@@ -234,7 +234,7 @@ describe('remnantOptimizer + Lập lịch đồng bộ cuốn chiếu (Đợt 3B
     assertValidSeYoungOutput(generateSeYoungCnc(opt.program));
   });
 
-  it('Tách riêng thống kê: Cột % So Sánh KHÔNG ĐỔI khi bật/tắt hoặc đổi chế độ Tôn thừa, đồng thời trả riêng Hành trình cắt tôn thừa', () => {
+  it('So sánh công bằng 2 dòng (Tệp gốc vs Tối Ưu) khi bật Tôn thừa/Băm xương + tách riêng Hành trình cắt tôn thừa', () => {
     const parsed = parseSeYoungCnc(loadFixture('197.CNC'));
     const { program } = adjustRipCut(parsed);
 
@@ -242,6 +242,7 @@ describe('remnantOptimizer + Lập lịch đồng bộ cuốn chiếu (Đợt 3B
       safeCutEnabled: true,
       remnantMode: REMNANT_MODES.OFF,
     });
+    expect(cmpOff.comparisonRows).toHaveLength(2);
 
     for (const mode of [
       REMNANT_MODES.RECTANGLE,
@@ -255,22 +256,21 @@ describe('remnantOptimizer + Lập lịch đồng bộ cuốn chiếu (Đợt 3B
         remnantClearanceMm: 4,
       });
 
-      // Mọi dòng trong bảng So Sánh phải giữ nguyên 100% số liệu & % chênh lệch chu trình cắt chi tiết
-      expect(cmpOn.comparisonRows).toHaveLength(cmpOff.comparisonRows.length);
-      for (let i = 0; i < cmpOff.comparisonRows.length; i += 1) {
-        expect(cmpOn.comparisonRows[i].totalDiffPercent).toBe(
-          cmpOff.comparisonRows[i].totalDiffPercent,
-        );
-        expect(cmpOn.comparisonRows[i].metrics.totalDistance).toBe(
-          cmpOff.comparisonRows[i].metrics.totalDistance,
-        );
-        expect(cmpOn.comparisonRows[i].metrics.rapidDistance).toBe(
-          cmpOff.comparisonRows[i].metrics.rapidDistance,
-        );
-      }
+      // Cả 2 dòng (Tệp gốc & Tối Ưu) đều được cộng hành trình tôn thừa công bằng ở cả rapid & total
+      expect(cmpOn.comparisonRows).toHaveLength(2);
+      const origRow = cmpOn.comparisonRows[0];
+      const optRow = cmpOn.comparisonRows[1];
+      expect(origRow.metrics.totalDistance).toBeGreaterThan(
+        cmpOff.comparisonRows[0].metrics.totalDistance,
+      );
+      expect(optRow.metrics.totalDistance).toBeGreaterThan(
+        cmpOff.comparisonRows[1].metrics.totalDistance,
+      );
+      expect(optRow.metrics.totalDistance).toBeLessThan(origRow.metrics.totalDistance);
+      expect(optRow.totalDiffPercent).toBeLessThan(0);
 
-      // Chỉ số "Hành trình cắt tôn thừa" tách riêng phải dương và đầy đủ
-      const travel = cmpOn.modes[OPTIMIZE_MODES.SHORTEST_FREE].remnantTravelMetrics;
+      // Chỉ số "Hành trình cắt tôn thừa" tách riêng vẫn đầy đủ và dương
+      const travel = cmpOn.optimized.remnantTravelMetrics;
       expect(travel).not.toBeNull();
       expect(travel.cutDistance).toBeGreaterThan(0);
       expect(travel.totalAddedDistance).toBeGreaterThan(0);

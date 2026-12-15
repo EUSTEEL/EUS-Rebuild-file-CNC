@@ -9,6 +9,7 @@ export {
   computeSheetBounds,
   sampleContourPoints,
   isPointInPolygon,
+  distancePointToContourExact,
   findPartAtPoint,
   identifyRipCut,
   classifyContours,
@@ -22,11 +23,15 @@ export {
 } from './ripCutAdjuster.js';
 export {
   OPTIMIZE_MODES,
+  HOLE_CUT_MODES,
   computeSegmentLength,
+  projectPointOntoArc,
+  splitArcSegment,
   findBestCleanStartOnContour,
   findNearestStartOnHole,
   findNearestStartPointOnPart,
   reanchorContourAtCleanG01,
+  isBridgeSegmentSafe,
   detectSmallPartIds,
   resolveActiveMicroJointIds,
   computeProgramMetrics,

@@ -20,8 +20,9 @@ export const DEFAULT_WORKSHOP_SETTINGS = Object.freeze({
   remnantMaxSegmentLengthMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MAX_SEGMENT_LENGTH_MM,
   microJointMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.DEFAULT_MM,
   smallPartMaxXMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_MAX_X_MM,
-  smallPartBothLtMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_LT_MM,
+  smallPartBothLtMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_MAX_MM,
   bridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
+  splitHalfMinSavingPerPierceMm: CNC_GUARDRAILS.SPLIT_HALF_MIN_SAVING_PER_PIERCE_MM,
 });
 
 function toSafeNumber(value, fallback, minVal, maxVal) {
@@ -104,6 +105,12 @@ export function sanitizeWorkshopSettings(raw = {}) {
       DEFAULT_WORKSHOP_SETTINGS.bridgeMaxDistanceMm,
       2,
       100,
+    ),
+    splitHalfMinSavingPerPierceMm: toSafeNumber(
+      src.splitHalfMinSavingPerPierceMm,
+      DEFAULT_WORKSHOP_SETTINGS.splitHalfMinSavingPerPierceMm,
+      0,
+      1000,
     ),
   };
 }

@@ -14,8 +14,9 @@ export function SheetListPanel({
   sheets,
   selectedId,
   remnantModeBySheet,
+  microJointEnabledBySheet,
   defaultRemnantMode,
-  selectedMode,
+  canDownloadBatch,
   isExportingBatch,
   onSelectSheet,
   onRemoveSheet,
@@ -134,12 +135,15 @@ export function SheetListPanel({
                   : 'Không có cắt đứt';
                 const sheetRemnantMode =
                   remnantModeBySheet?.[item.id] ?? defaultRemnantMode;
-                const remnantLabel = REMNANT_BADGE_MAP[sheetRemnantMode] || '';
+                const remnantLabel = REMNANT_BADGE_MAP[sheetRemnantMode] || 'Tắt';
+                const hasGapOnSheet = Boolean(microJointEnabledBySheet?.[item.id]);
+                const dividerCount = item.validation.dividers?.length ?? 0;
+                const nestedCount = item.validation.nestedParts?.length ?? 0;
 
                 return (
                   <li
                     key={item.id}
-                    className={`sheet-card ${isSelected ? 'sheet-card-active' : ''}`}
+                    className={`sheet-card ${isSelected ? 'sheet-card-active' : 'sheet-card-compact'}`}
                     onClick={() => onSelectSheet(item.id)}
                   >
                     <div className="sheet-card-top">
@@ -162,25 +166,40 @@ export function SheetListPanel({
                         </button>
                       </div>
                     </div>
-                    <div className="sheet-meta">
-                      <span>{item.validation.parts.length} chi tiết</span>
-                      <span>·</span>
-                      <span>{item.validation.holes.length} lỗ</span>
-                      <span>·</span>
-                      <span>{ripLabel}</span>
-                    </div>
-                    <div className="sheet-meta">
-                      <span>
-                        Rộng Y: {item.validation.partsBounds.maxY.toFixed(1)} mm
-                      </span>
-                      <span>·</span>
-                      <span>
-                        Dài X: {item.validation.bounds.maxX.toFixed(1)} mm
-                      </span>
-                    </div>
-                    {remnantLabel && (
-                      <div className="sheet-meta sheet-meta-remnant">
-                        <span>Tôn thừa: {remnantLabel}</span>
+
+                    {isSelected && (
+                      <div className="sheet-card-details">
+                        <div className="sheet-meta">
+                          <span>
+                            {item.validation.parts.length} chi tiết
+                            {nestedCount > 0 ? ` (${nestedCount} lồng)` : ''}
+                          </span>
+                          <span>·</span>
+                          <span>{item.validation.holes.length} lỗ</span>
+                          {dividerCount > 0 && (
+                            <>
+                              <span>·</span>
+                              <span>{dividerCount} đường chia</span>
+                            </>
+                          )}
+                        </div>
+                        <div className="sheet-meta">
+                          <span>
+                            Rộng Y: {item.validation.partsBounds.maxY.toFixed(1)} mm
+                          </span>
+                          <span>·</span>
+                          <span>
+                            Dài X: {item.validation.bounds.maxX.toFixed(1)} mm
+                          </span>
+                        </div>
+                        <div className="sheet-meta">
+                          <span>{ripLabel}</span>
+                          <span>·</span>
+                          <span>Gap: {hasGapOnSheet ? 'Bật' : 'Tắt'}</span>
+                        </div>
+                        <div className="sheet-meta sheet-meta-remnant">
+                          <span>Tôn thừa: {remnantLabel}</span>
+                        </div>
                       </div>
                     )}
                   </li>
@@ -191,14 +210,14 @@ export function SheetListPanel({
             <button
               type="button"
               className="btn-secondary btn-batch-list"
-              disabled={!selectedMode || isExportingBatch}
+              disabled={!canDownloadBatch || isExportingBatch}
               onClick={onDownloadBatchZip}
             >
               {isExportingBatch
                 ? 'Đang đóng gói .ZIP...'
-                : selectedMode
+                : canDownloadBatch
                   ? `Tải tất cả ${sheets.length} tấm (.ZIP)`
-                  : 'Chọn chế độ cắt để tải .ZIP'}
+                  : 'Chưa có thay đổi để tải .ZIP'}
             </button>
           </>
         )}

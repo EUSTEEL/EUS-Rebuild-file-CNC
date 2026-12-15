@@ -81,11 +81,13 @@ export function parseSeYoungCnc(rawText) {
   const rawLines = rawText.split(/\r?\n/);
   const contours = [];
   const ignoredLines = [];
+  const duplicateG00Lines = [];
 
   let currentPos = { x: 0, y: 0, z: 0 };
   let currentContour = null;
   let hasEndMarker = false;
   let arcCount = 0;
+  let lastValidCmd = null;
 
   const closeCurrentContour = () => {
     if (!currentContour) return;
@@ -122,15 +124,30 @@ export function parseSeYoungCnc(rawText) {
     const args = cmdMatch[2] || '';
 
     if (cmd === 'G00') {
-      closeCurrentContour();
       const x = parseParam(args, 'X');
       const y = parseParam(args, 'Y');
       const z = parseParam(args, 'Z');
-      currentPos = {
+      const nextPos = {
         x: x ?? currentPos.x,
         y: y ?? currentPos.y,
         z: z ?? currentPos.z,
       };
+      if (
+        lastValidCmd === 'G00' &&
+        Math.abs(nextPos.x - currentPos.x) <= 1e-6 &&
+        Math.abs(nextPos.y - currentPos.y) <= 1e-6 &&
+        Math.abs(nextPos.z - currentPos.z) <= 1e-6
+      ) {
+        duplicateG00Lines.push({
+          lineNumber,
+          text: rawTrimmed,
+          position: { ...nextPos },
+        });
+        continue;
+      }
+      closeCurrentContour();
+      currentPos = nextPos;
+      lastValidCmd = 'G00';
       continue;
     }
 
@@ -142,17 +159,20 @@ export function parseSeYoungCnc(rawText) {
           segments: [],
         };
       }
+      lastValidCmd = cmd;
       continue;
     }
 
     if (cmd === 'T20' || cmd === 'T02') {
       closeCurrentContour();
+      lastValidCmd = cmd;
       continue;
     }
 
     if (cmd === 'M03') {
       closeCurrentContour();
       hasEndMarker = true;
+      lastValidCmd = 'M03';
       continue;
     }
 
@@ -182,6 +202,7 @@ export function parseSeYoungCnc(rawText) {
         to: nextPos,
       });
       currentPos = nextPos;
+      lastValidCmd = 'G01';
       continue;
     }
 
@@ -214,6 +235,7 @@ export function parseSeYoungCnc(rawText) {
       });
       arcCount += 1;
       currentPos = nextPos;
+      lastValidCmd = cmd;
     }
   }
 
@@ -222,11 +244,13 @@ export function parseSeYoungCnc(rawText) {
   return {
     contours,
     ignoredLines,
+    duplicateG00Lines,
     hasEndMarker,
     stats: {
       totalLines: rawLines.filter((l) => l.trim().length > 0).length,
       parsedContours: contours.length,
       ignoredCount: ignoredLines.length,
+      duplicateG00RemovedCount: duplicateG00Lines.length,
       arcCount,
     },
   };

@@ -15,15 +15,18 @@ describe('settingsService — Cài đặt xưởng tập trung', () => {
     expect(DEFAULT_WORKSHOP_SETTINGS.skeletonChopStepMm).toBe(500);
     expect(DEFAULT_WORKSHOP_SETTINGS.smallPartMaxXMm).toBe(50);
     expect(DEFAULT_WORKSHOP_SETTINGS.smallPartBothLtMm).toBe(200);
+    expect(DEFAULT_WORKSHOP_SETTINGS.splitHalfMinSavingPerPierceMm).toBe(150);
 
     // Nếu người dùng nhập khe < 4 mm thì tự khóa về >= 4 mm
     const sanitized = sanitizeWorkshopSettings({
       remnantClearanceMm: 1.2,
       remnantMinYMm: 120,
       remnantMinXMm: 600,
+      splitHalfMinSavingPerPierceMm: 220,
     });
     expect(sanitized.remnantClearanceMm).toBe(4);
     expect(sanitized.remnantMinYMm).toBe(120);
     expect(sanitized.remnantMinXMm).toBe(600);
+    expect(sanitized.splitHalfMinSavingPerPierceMm).toBe(220);
   });
 });

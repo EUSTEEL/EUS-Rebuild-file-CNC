@@ -302,7 +302,158 @@ export function identifyRipCut(contours, precomputedSheetBounds = null) {
 }
 
 /**
- * Phân loại toàn bộ contours thành: 'part' (biên ngoài), 'hole' (lỗ trong), 'rip_cut'.
+ * Tính khoảng cách chính xác từ 1 điểm tới 1 đoạn thẳng G01 hoặc cung tròn G02/G03.
+ */
+function distancePointToSegmentOrArc(pt, seg) {
+  if (seg.type === 'G02' || seg.type === 'G03') {
+    const arc = computeArcGeometry(seg.from, seg.to, seg.radius, seg.type);
+    if (arc) {
+      const ang = Math.atan2(pt.y - arc.cy, pt.x - arc.cx);
+      if (isAngleOnArc(ang, arc.startAngle, arc.sweep)) {
+        return Math.abs(Math.hypot(pt.x - arc.cx, pt.y - arc.cy) - arc.radius);
+      }
+      return Math.min(dist2D(pt, seg.from), dist2D(pt, seg.to));
+    }
+  }
+  return pointToSegmentDistance(pt, seg.from, seg.to);
+}
+
+/**
+ * Khoảng cách chính xác từ 1 điểm tới toàn bộ biên contour (hỗ trợ G01 & G02/G03).
+ */
+export function distancePointToContourExact(pt, contour) {
+  if (!contour?.segments?.length) return Number.POSITIVE_INFINITY;
+  let minD = Number.POSITIVE_INFINITY;
+  for (const seg of contour.segments) {
+    const d = distancePointToSegmentOrArc(pt, seg);
+    if (d < minD) minD = d;
+  }
+  return minD;
+}
+
+const DIVIDER_ENDPOINT_TOL_MM = 1.0;
+const DIVIDER_MIN_SPAN_MM = 5.0;
+
+/**
+ * Lấy tối đa 5 điểm mẫu dọc thân contour (ưu tiên các điểm giữa đoạn) để kiểm tra bao chứa.
+ */
+function sampleInteriorProbePoints(contour) {
+  const segs = contour?.segments || [];
+  if (segs.length === 0) return [];
+  const indices = new Set([
+    0,
+    Math.floor(segs.length * 0.25),
+    Math.floor(segs.length * 0.5),
+    Math.floor(segs.length * 0.75),
+    segs.length - 1,
+  ]);
+  const pts = [];
+  for (const idx of indices) {
+    const s = segs[idx];
+    if (!s) continue;
+    if (s.type === 'G02' || s.type === 'G03') {
+      const arc = computeArcGeometry(s.from, s.to, s.radius, s.type);
+      if (arc) {
+        const midAng = arc.startAngle + arc.sweep * 0.5;
+        pts.push({
+          x: arc.cx + arc.radius * Math.cos(midAng),
+          y: arc.cy + arc.radius * Math.sin(midAng),
+        });
+        continue;
+      }
+    }
+    pts.push({
+      x: (s.from.x + s.to.x) / 2,
+      y: (s.from.y + s.to.y) / 2,
+    });
+  }
+  return pts;
+}
+
+/**
+ * Kiểm tra contour candidate có nằm gọn bên trong 1 contour kín potentialParent hay không.
+ */
+function isContourContainedInClosedParent(candidate, potentialParent) {
+  if (!potentialParent.isClosedStrict) return false;
+  if (potentialParent.id === candidate.id) return false;
+  if (potentialParent.area <= candidate.area + EPS) return false;
+  if (!boundsContains(potentialParent.bounds, candidate.bounds, DIVIDER_ENDPOINT_TOL_MM)) {
+    return false;
+  }
+
+  const probes = sampleInteriorProbePoints(candidate.contour);
+  if (probes.length === 0) return false;
+
+  let strictlyInsideCount = 0;
+  for (const pt of probes) {
+    const inside = isPointInPolygon(pt, potentialParent.polygon);
+    const edgeDist = distancePointToContourExact(pt, potentialParent.contour);
+    if (!inside && edgeDist > DIVIDER_ENDPOINT_TOL_MM + 0.05) {
+      return false;
+    }
+    if (inside && edgeDist > 0.15) {
+      strictlyInsideCount += 1;
+    }
+  }
+
+  if (strictlyInsideCount > 0) return true;
+
+  // Dự phòng tâm bbox cho contour rất hẹp
+  const center = {
+    x: (candidate.bounds.minX + candidate.bounds.maxX) / 2,
+    y: (candidate.bounds.minY + candidate.bounds.maxY) / 2,
+  };
+  return isPointInPolygon(center, potentialParent.polygon);
+}
+
+/**
+ * Kiểm tra đường hở có phải "đường chia nội bộ" hợp lệ (dấu ngã có khía tâm) theo MỌI hướng:
+ * - Không khép kín (!isClosedStrict), không phải đường cắt đứt cuối tấm
+ * - Cha bao chứa trực tiếp là chi tiết kín (role === 'part')
+ * - Cả 2 đầu mút chạm sát biên khung cha (<= 1.0 mm)
+ * - Khoảng cách 2 đầu mút >= 5.0 mm (loại lỗ hở nhỏ)
+ * - Có điểm nội bộ nằm thực sự trong lòng khung cha và không vượt ra ngoài biên quá 1.0 mm
+ */
+function isValidInternalDivider(item, parentItem) {
+  if (!item || !parentItem) return false;
+  if (item.isClosedStrict || item.role === 'rip_cut') return false;
+  if (!parentItem.isClosedStrict || parentItem.role !== 'part') return false;
+
+  const start = item.contour.startPoint ?? item.contour.segments[0]?.from;
+  const end =
+    item.contour.endPoint ?? item.contour.segments[item.contour.segments.length - 1]?.to;
+  if (!start || !end) return false;
+
+  if (dist2D(start, end) < DIVIDER_MIN_SPAN_MM) return false;
+
+  const dStart = distancePointToContourExact(start, parentItem.contour);
+  const dEnd = distancePointToContourExact(end, parentItem.contour);
+  if (dStart > DIVIDER_ENDPOINT_TOL_MM + EPS || dEnd > DIVIDER_ENDPOINT_TOL_MM + EPS) {
+    return false;
+  }
+
+  const probes = sampleInteriorProbePoints(item.contour);
+  let hasDeepInterior = false;
+  for (const pt of probes) {
+    const inside = isPointInPolygon(pt, parentItem.polygon);
+    const dEdge = distancePointToContourExact(pt, parentItem.contour);
+    if (!inside && dEdge > DIVIDER_ENDPOINT_TOL_MM + 0.05) {
+      return false;
+    }
+    if (inside && dEdge > 0.3) {
+      hasDeepInterior = true;
+    }
+  }
+
+  return hasDeepInterior;
+}
+
+/**
+ * Phân loại toàn bộ contours theo cây phân cấp lồng phôi chẵn-lẻ đa tầng (Cấp 0 -> 1 -> 2 -> 3):
+ * - Cấp chẵn (0, 2, 4...): 'part' (chi tiết lấy phôi; Cấp >= 2 đặt isNestedPart = true)
+ * - Cấp lẻ (1, 3, 5...): 'hole' (cổ trổ / lỗ khoét)
+ * - Đường chia hở chạm sát biên khung cha <= 1 mm cả 2 đầu theo mọi hướng: 'internal_divider'
+ * - Đường cắt đứt cuối tấm: 'rip_cut'
  */
 export function classifyContours(contours) {
   if (!Array.isArray(contours) || contours.length === 0) {
@@ -315,58 +466,115 @@ export function classifyContours(contours) {
 
   const items = contours.map((contour) => {
     const bounds = computeContourBounds(contour);
-    const polygon = sampleContourPoints(contour);
+    const polygon = sampleContourPoints(contour, 5);
     const area = computePolygonAreaAbs(polygon);
     const isRipCut = contour.id === ripCutId;
+    const isClosedStrict = isContourClosedStrict(contour, 0.5);
     return {
       contour,
       id: contour.id,
       bounds,
       polygon,
       area,
+      isClosedStrict,
       role: isRipCut ? 'rip_cut' : 'part',
+      nestingLevel: 0,
+      isNestedPart: false,
+      rootPartId: contour.id,
       parentId: null,
       childIds: [],
     };
   });
 
-  // Kiểm tra quan hệ bao chứa cho các contour không phải Rip Cut
+  const itemById = new Map(items.map((it) => [it.id, it]));
   const nonRipItems = items.filter((item) => item.role !== 'rip_cut');
+  const closedParents = nonRipItems.filter((item) => item.isClosedStrict && item.area > EPS);
+
+  // 1. Xây cây bao chứa trực tiếp (cha có diện tích nhỏ nhất bao chứa candidate)
   for (const candidate of nonRipItems) {
-    const probePoint = {
-      x: (candidate.bounds.minX + candidate.bounds.maxX) / 2,
-      y: (candidate.bounds.minY + candidate.bounds.maxY) / 2,
-    };
-
     let smallestParent = null;
-    for (const potentialParent of nonRipItems) {
-      if (potentialParent.id === candidate.id) continue;
-      if (potentialParent.area <= candidate.area + EPS) continue;
-      if (!boundsContains(potentialParent.bounds, candidate.bounds)) continue;
-
-      if (isPointInPolygon(probePoint, potentialParent.polygon)) {
-        if (!smallestParent || potentialParent.area < smallestParent.area) {
-          smallestParent = potentialParent;
-        }
+    for (const potentialParent of closedParents) {
+      if (!isContourContainedInClosedParent(candidate, potentialParent)) continue;
+      if (!smallestParent || potentialParent.area < smallestParent.area) {
+        smallestParent = potentialParent;
       }
     }
 
     if (smallestParent) {
-      candidate.role = 'hole';
       candidate.parentId = smallestParent.id;
       smallestParent.childIds.push(candidate.id);
     }
   }
 
-  return items.map(({ contour, id, bounds, area, role, parentId, childIds }) => ({
-    id,
-    contour,
-    bounds,
-    area,
-    role,
-    parentId,
-    childIds,
-  }));
+  // 2. Tính độ sâu cây nestingLevel và tổ tiên gốc rootPartId cho mọi nút
+  for (const item of nonRipItems) {
+    let depth = 0;
+    let curr = item;
+    const visited = new Set([item.id]);
+    while (curr.parentId !== null) {
+      const parent = itemById.get(curr.parentId);
+      if (!parent || visited.has(parent.id)) break;
+      visited.add(parent.id);
+      depth += 1;
+      curr = parent;
+    }
+    item.nestingLevel = depth;
+    item.rootPartId = curr.id;
+  }
+
+  // 3. Gán vai trò chẵn-lẻ cho contour kín trước (Cấp 0, 2, 4... = part; Cấp 1, 3... = hole)
+  for (const item of nonRipItems) {
+    if (!item.isClosedStrict) continue;
+    if (item.nestingLevel % 2 === 0) {
+      item.role = 'part';
+      item.isNestedPart = item.nestingLevel >= 2;
+    } else {
+      item.role = 'hole';
+      item.isNestedPart = false;
+    }
+  }
+
+  // 4. Phân loại contour hở: nhận diện ngoại lệ đường chia dấu ngã vs lỗ hở / đường lạ / chi tiết hở
+  for (const item of nonRipItems) {
+    if (item.isClosedStrict) continue;
+    const parent = item.parentId !== null ? itemById.get(item.parentId) : null;
+    if (parent && isValidInternalDivider(item, parent)) {
+      item.role = 'internal_divider';
+      item.isNestedPart = false;
+    } else if (parent && parent.role === 'part') {
+      item.role = 'hole';
+      item.isNestedPart = false;
+    } else {
+      item.role = 'part';
+      item.isNestedPart = false;
+    }
+  }
+
+  return items.map(
+    ({
+      contour,
+      id,
+      bounds,
+      area,
+      role,
+      nestingLevel,
+      isNestedPart,
+      rootPartId,
+      parentId,
+      childIds,
+    }) => ({
+      id,
+      contour,
+      bounds,
+      area,
+      role,
+      nestingLevel,
+      isNestedPart,
+      rootPartId,
+      parentId,
+      childIds,
+    }),
+  );
 }
 
 export const CAMDUCT_ERROR_CODES = Object.freeze({
@@ -462,12 +670,25 @@ function isLikelyOpenHoleGeometry(item, gapMm) {
   );
 }
 
+function isAncestorInTree(ancestorId, descendantItem, byId) {
+  let curr = descendantItem;
+  const visited = new Set();
+  while (curr && curr.parentId !== null) {
+    if (curr.parentId === ancestorId) return true;
+    if (visited.has(curr.parentId)) return false;
+    visited.add(curr.parentId);
+    curr = byId.get(curr.parentId);
+  }
+  return false;
+}
+
 /**
  * Bộ soi lỗi tệp CAMduct bắt buộc:
  * 1. Chi tiết không khép kín (OPEN_PART_CONTOUR)
  * 2. Chi tiết đè / giao cắt nhau (OVERLAPPING_PARTS)
  * 3. Đường cắt lạ nằm trong lòng chi tiết (STRAY_CUT_INSIDE_PART)
  * 4. Cổ trổ / lỗ tyren bị hở biên (OPEN_HOLE_CONTOUR)
+ * Ngoại lệ: đường chia nội bộ (role === 'internal_divider') và chi tiết Cấp 2 lồng hợp lệ trong lỗ Cấp 1 không bị báo lỗi.
  */
 export function detectCamductErrors(classifiedContours) {
   if (!Array.isArray(classifiedContours) || classifiedContours.length === 0) {
@@ -475,6 +696,7 @@ export function detectCamductErrors(classifiedContours) {
   }
 
   const errors = [];
+  const byId = new Map(classifiedContours.map((c) => [c.id, c]));
   const nonRip = classifiedContours
     .filter((c) => c.role !== 'rip_cut')
     .map((item) => {
@@ -501,7 +723,7 @@ export function detectCamductErrors(classifiedContours) {
 
   // 1 & 2. Kiểm tra lỗ bị hở biên và đường cắt lạ nằm trong lòng chi tiết
   for (const item of nonRip) {
-    if (item.isClosed) continue;
+    if (item.isClosed || item.role === 'internal_divider') continue;
 
     if (item.role === 'hole') {
       if (isLikelyOpenHoleGeometry(item, item.gapMm)) {
@@ -548,7 +770,6 @@ export function detectCamductErrors(classifiedContours) {
         continue;
       }
 
-      // Lấy các điểm giữa từng đoạn của contour hở để kiểm tra nằm sâu trong lòng chi tiết
       for (const seg of item.contour.segments) {
         const mid = {
           x: (seg.from.x + seg.to.x) / 2,
@@ -595,7 +816,7 @@ export function detectCamductErrors(classifiedContours) {
     }
   }
 
-  // 4. Kiểm tra chi tiết đè / giao cắt nhau
+  // 4. Kiểm tra chi tiết đè / giao cắt nhau (không báo nhầm phôi Cấp 2 lồng hợp lệ trong lỗ của phôi Cấp 0)
   const partCandidates = nonRip.filter(
     (item) => item.role === 'part' && !strayIds.has(item.id) && item.polygon.length >= 3,
   );
@@ -613,9 +834,12 @@ export function detectCamductErrors(classifiedContours) {
         continue;
       }
 
+      const validNestedRelation =
+        isAncestorInTree(a.id, b, byId) || isAncestorInTree(b.id, a, byId);
+
       let overlapPoint = null;
 
-      // Kiểm tra giao cắt thực sự giữa các cạnh
+      // Luôn kiểm tra giao cắt thực sự giữa các cạnh (kể cả cặp có quan hệ lồng phôi)
       for (let ei = 0; ei < a.polygon.length - 1 && !overlapPoint; ei += 1) {
         const a1 = a.polygon[ei];
         const a2 = a.polygon[ei + 1];
@@ -630,8 +854,8 @@ export function detectCamductErrors(classifiedContours) {
         }
       }
 
-      // Kiểm tra trường hợp 1 chi tiết chồng lấp sâu vào lòng chi tiết kia (trùng biên hoặc bao đè)
-      if (!overlapPoint) {
+      // Kiểm tra chồng lấp sâu vào lòng chi tiết kia (bỏ qua nếu là lồng phôi hợp lệ qua lỗ Cấp lẻ)
+      if (!overlapPoint && !validNestedRelation) {
         const checkDeepInside = (src, dst) => {
           for (let k = 0; k < src.polygon.length - 1; k += 1) {
             const p = src.polygon[k];
@@ -674,7 +898,7 @@ export function detectCamductErrors(classifiedContours) {
  * Kiểm định toàn bộ tấm CNC:
  * - Bounding box (cả cung G02/G03)
  * - Cảnh báo vượt khổ Y (mặc định 1200 mm) và chốt phụ X <= 6100 mm
- * - Phân loại chi tiết, lỗ trong và đường cắt đứt cuối tấm
+ * - Cây phân cấp lồng phôi đa tầng (part, hole, nestedParts, internal_divider, rip_cut)
  * - Bộ soi lỗi tệp CAMduct (4 loại lỗi hình học bắt buộc)
  */
 export function validateSheet(programOrContours, options = {}) {
@@ -690,7 +914,9 @@ export function validateSheet(programOrContours, options = {}) {
   const classifiedContours = classifyContours(contours);
 
   const parts = classifiedContours.filter((c) => c.role === 'part');
+  const nestedParts = parts.filter((c) => c.nestingLevel >= 2);
   const holes = classifiedContours.filter((c) => c.role === 'hole');
+  const dividers = classifiedContours.filter((c) => c.role === 'internal_divider');
   const ripCutEntry = classifiedContours.find((c) => c.role === 'rip_cut') ?? null;
 
   const nonRipContours = classifiedContours
@@ -735,7 +961,9 @@ export function validateSheet(programOrContours, options = {}) {
     limits: { maxX, maxY },
     classifiedContours,
     parts,
+    nestedParts,
     holes,
+    dividers,
     ripCut: ripCutEntry,
     warnings,
     camductErrors,
@@ -748,22 +976,42 @@ export function validateSheet(programOrContours, options = {}) {
 }
 
 /**
- * Tìm chi tiết (biên ngoài) chứa tọa độ (x, y) trên bản vẽ 2D.
- * Ưu tiên chi tiết có diện tích nhỏ nhất nếu trùng bao.
+ * Tìm chi tiết (biên ngoài ở bất kỳ cấp chẵn nào) chứa tọa độ (x, y) trên bản vẽ 2D.
+ * Ưu tiên chi tiết có độ sâu lồng cao nhất / diện tích nhỏ nhất (bắt đúng cả phôi Cấp 2 lồng trong lỗ).
  */
 export function findPartAtPoint(validation, x, y) {
   if (!validation || !Array.isArray(validation.parts)) return null;
   const pt = { x, y };
-  let best = null;
+  const holesByParent = new Map();
+  for (const h of validation.holes || []) {
+    const list = holesByParent.get(h.parentId) ?? [];
+    list.push(h);
+    holesByParent.set(h.parentId, list);
+  }
 
+  let best = null;
   for (const part of validation.parts) {
     const b = part.bounds;
     if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) continue;
     const polygon = sampleContourPoints(part.contour, 10);
-    if (isPointInPolygon(pt, polygon)) {
-      if (!best || part.area < best.area) {
-        best = part;
+    if (!isPointInPolygon(pt, polygon)) continue;
+
+    // Nếu điểm nằm lọt vào lỗ con trực tiếp của part này thì không chọn part này (sẽ chọn phôi Cấp 2 nếu có)
+    const childHoles = holesByParent.get(part.id) ?? [];
+    const inChildHole = childHoles.some((h) => {
+      if (x < h.bounds.minX || x > h.bounds.maxX || y < h.bounds.minY || y > h.bounds.maxY) {
+        return false;
       }
+      return isPointInPolygon(pt, sampleContourPoints(h.contour, 10));
+    });
+    if (inChildHole) continue;
+
+    if (
+      !best ||
+      (part.nestingLevel ?? 0) > (best.nestingLevel ?? 0) ||
+      ((part.nestingLevel ?? 0) === (best.nestingLevel ?? 0) && part.area < best.area)
+    ) {
+      best = part;
     }
   }
 

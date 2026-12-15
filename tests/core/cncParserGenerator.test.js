@@ -96,4 +96,30 @@ describe('cncParser & cncGenerator (Chuẩn SeYoung)', () => {
       expect(second.contours[i].segments).toEqual(first.contours[i].segments);
     }
   });
+
+  it('Lọc dòng G00 trùng tọa độ lặp liền nhau trước đường cắt đứt cuối tấm trên cả 7 tệp mẫu thật', () => {
+    const sevenFiles = [
+      '252.CNC',
+      '290.CNC',
+      '292.CNC',
+      '304.CNC',
+      '572.CNC',
+      '391.CNC',
+      '392.CNC',
+    ];
+    for (const filename of sevenFiles) {
+      const parsed = parseSeYoungCnc(loadFixture(filename));
+      expect(parsed.ignoredLines).toHaveLength(0);
+      expect(parsed.stats.duplicateG00RemovedCount).toBe(1);
+      expect(parsed.duplicateG00Lines).toHaveLength(1);
+
+      // Xuất lại không bao giờ chứa 2 dòng G00 liền nhau
+      const out = generateSeYoungCnc(parsed);
+      const lines = out.trimEnd().split('\r\n');
+      for (let i = 1; i < lines.length; i += 1) {
+        const bothG00 = /\bG00\b/.test(lines[i - 1]) && /\bG00\b/.test(lines[i]);
+        expect(bothG00).toBe(false);
+      }
+    }
+  });
 });

@@ -168,4 +168,87 @@ describe('sheetValidator (Bounding Box cung tròn, Khổ tôn, Bao chứa & Rip 
     expect(codes.has('OPEN_HOLE_CONTOUR')).toBe(true);
     expect(report.errorContourIds.length).toBeGreaterThanOrEqual(4);
   });
+
+  it('Golden Test 290.CNC: cây lồng phôi chẵn-lẻ đa tầng bắt đúng 2 chi tiết Cấp 2 (#5, #8) nằm trong lỗ và 0 lỗi CAMduct', () => {
+    const parsed = parseSeYoungCnc(loadFixture('290.CNC'));
+    const report = validateSheet(parsed);
+
+    expect(report.hasCamductErrors).toBe(false);
+    expect(report.camductErrors).toHaveLength(0);
+    // 6 chi tiết Cấp 0 + 2 chi tiết Cấp 2 (#5 trong lỗ #6, #8 trong lỗ #9) = 8 parts; 4 lỗ (#1, #3, #6, #9)
+    expect(report.parts).toHaveLength(8);
+    expect(report.holes).toHaveLength(4);
+    expect(report.nestedParts).toHaveLength(2);
+    expect(report.nestedParts.map((p) => p.id).sort((a, b) => a - b)).toEqual([5, 8]);
+    for (const np of report.nestedParts) {
+      expect(np.nestingLevel).toBe(2);
+      expect(np.isNestedPart).toBe(true);
+    }
+  });
+
+  it('Golden Test 292.CNC: 18 đường chia dấu ngã nằm ngang chạm biên 2 đầu <= 1 mm không báo lỗi CAMduct', () => {
+    const parsed = parseSeYoungCnc(loadFixture('292.CNC'));
+    const report = validateSheet(parsed);
+
+    expect(report.hasCamductErrors).toBe(false);
+    expect(report.camductErrors).toHaveLength(0);
+    expect(report.parts).toHaveLength(49);
+    expect(report.holes).toHaveLength(0);
+    expect(report.dividers).toHaveLength(18);
+    for (const d of report.dividers) {
+      expect(d.role).toBe('internal_divider');
+      expect(d.parentId).not.toBeNull();
+    }
+  });
+
+  it('Golden Test 572.CNC: 54 đường chia dấu ngã cả ngang & dọc chạm biên 2 đầu <= 1 mm không báo lỗi CAMduct', () => {
+    const parsed = parseSeYoungCnc(loadFixture('572.CNC'));
+    const report = validateSheet(parsed);
+
+    expect(report.hasCamductErrors).toBe(false);
+    expect(report.camductErrors).toHaveLength(0);
+    expect(report.parts).toHaveLength(27);
+    expect(report.holes).toHaveLength(0);
+    expect(report.dividers).toHaveLength(54);
+  });
+
+  it('Cây lồng 4 tầng (Cấp 0 -> 1 -> 2 -> 3) và ngoại lệ đường chia chéo chạm 2 đầu <= 1 mm vs đường lạ chạm 1 đầu', () => {
+    const nested4Levels = [
+      // Cấp 0 (part): 0..1000 x 0..1000
+      'N00 G00 X10.0 Y10.0 Z0.0', 'N01 T01', 'N02 T10',
+      'N03 G01 X1010.0 Y10.0 Z0.0', 'N04 G01 X1010.0 Y1010.0 Z0.0',
+      'N05 G01 X10.0 Y1010.0 Z0.0', 'N06 G01 X10.0 Y10.0 Z0.0', 'N07 T20', 'N08 T02',
+      // Cấp 1 (hole): 100..900 x 100..900
+      'N09 G00 X100.0 Y100.0 Z0.0', 'N10 T01', 'N11 T10',
+      'N12 G01 X900.0 Y100.0 Z0.0', 'N13 G01 X900.0 Y900.0 Z0.0',
+      'N14 G01 X100.0 Y900.0 Z0.0', 'N15 G01 X100.0 Y100.0 Z0.0', 'N16 T20', 'N17 T02',
+      // Cấp 2 (part lồng trong lỗ): 200..800 x 200..800
+      'N18 G00 X200.0 Y200.0 Z0.0', 'N19 T01', 'N20 T10',
+      'N21 G01 X800.0 Y200.0 Z0.0', 'N22 G01 X800.0 Y800.0 Z0.0',
+      'N23 G01 X200.0 Y800.0 Z0.0', 'N24 G01 X200.0 Y200.0 Z0.0', 'N25 T20', 'N26 T02',
+      // Cấp 3 (hole bên trong chi tiết Cấp 2): 350..450 x 350..450
+      'N27 G00 X350.0 Y350.0 Z0.0', 'N28 T01', 'N29 T10',
+      'N30 G01 X450.0 Y350.0 Z0.0', 'N31 G01 X450.0 Y450.0 Z0.0',
+      'N32 G01 X350.0 Y450.0 Z0.0', 'N33 G01 X350.0 Y350.0 Z0.0', 'N34 T20', 'N35 T02',
+      // Đường chia chéo hợp lệ trong chi tiết Cấp 2 (chạm biên 2 đầu cách 0.5 mm <= 1 mm)
+      'N36 G00 X200.5 Y500.0 Z0.0', 'N37 T01', 'N38 T10',
+      'N39 G01 X500.0 Y600.0 Z0.0', 'N40 G01 X799.5 Y700.0 Z0.0', 'N41 T20', 'N42 T02',
+      // Đường cắt lạ chỉ chạm 1 đầu vào biên Cấp 2 (đầu kia cách biên 50 mm > 1 mm) -> PHẢI báo lỗi!
+      'N43 G00 X200.2 Y260.0 Z0.0', 'N44 T01', 'N45 T10',
+      'N46 G01 X550.0 Y260.0 Z0.0', 'N47 T20', 'N48 T02',
+      'N49 M03',
+    ].join('\r\n');
+
+    const report = validateSheet(parseSeYoungCnc(nested4Levels));
+    const byId = new Map(report.classifiedContours.map((c) => [c.id, c]));
+    expect(byId.get(1)).toMatchObject({ role: 'part', nestingLevel: 0 });
+    expect(byId.get(2)).toMatchObject({ role: 'hole', nestingLevel: 1, parentId: 1 });
+    expect(byId.get(3)).toMatchObject({ role: 'part', nestingLevel: 2, parentId: 2, isNestedPart: true });
+    expect(byId.get(4)).toMatchObject({ role: 'hole', nestingLevel: 3, parentId: 3 });
+    expect(byId.get(5)).toMatchObject({ role: 'internal_divider', parentId: 3 });
+    // Chỉ có đúng 1 lỗi STRAY_CUT_INSIDE_PART tại contour #6
+    expect(report.camductErrors).toHaveLength(1);
+    expect(report.camductErrors[0].code).toBe('STRAY_CUT_INSIDE_PART');
+    expect(report.camductErrors[0].contourIds).toEqual([6]);
+  });
 });

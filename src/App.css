@@ -260,6 +260,60 @@ body,
   background: rgba(59, 130, 246, 0.14);
 }
 
+.sheet-card-compact {
+  padding: 7px 10px;
+}
+
+.sheet-card-details {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 4px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.hole-mode-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hole-mode-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.hole-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.btn-hole-mode {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.btn-hole-mode:hover {
+  color: var(--text-primary);
+  border-color: #475b78;
+}
+
+.btn-hole-mode-active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: var(--accent);
+  color: #dbeafe;
+  font-weight: 600;
+}
+
 .sheet-card-top {
   display: flex;
   align-items: center;

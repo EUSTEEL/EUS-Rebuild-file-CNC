@@ -254,7 +254,7 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                   />
                 </div>
                 <div className="param-field">
-                  <label htmlFor="ws-small-both">Hoặc cả X &amp; Y cùng &lt; (mm)</label>
+                  <label htmlFor="ws-small-both">Hoặc cả 2 chiều X &amp; Y ≤ (mm)</label>
                   <input
                     id="ws-small-both"
                     type="number"
@@ -263,6 +263,20 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                     max="600"
                     value={draft.smallPartBothLtMm}
                     onChange={updateNum('smallPartBothLtMm')}
+                  />
+                </div>
+                <div className="param-field">
+                  <label htmlFor="ws-split-saving">
+                    Ngưỡng tiết kiệm xẻ nửa (mm / điểm bắt đầu thêm)
+                  </label>
+                  <input
+                    id="ws-split-saving"
+                    type="number"
+                    step="10"
+                    min="0"
+                    max="1000"
+                    value={draft.splitHalfMinSavingPerPierceMm}
+                    onChange={updateNum('splitHalfMinSavingPerPierceMm')}
                   />
                 </div>
               </div>

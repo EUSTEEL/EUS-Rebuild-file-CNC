@@ -6,7 +6,10 @@ describe('CNC_GUARDRAILS (Đợt 0 — Rào chắn bất biến)', () => {
     expect(CNC_GUARDRAILS.SEYOUNG_DECIMALS).toBe(1);
     expect(CNC_GUARDRAILS.MIN_REMNANT_GAP_MM).toBeGreaterThanOrEqual(4);
     expect(CNC_GUARDRAILS.SKELETON_CHOP_MM).toBe(500);
-    expect(CNC_GUARDRAILS.CUT_MODES.length).toBeGreaterThanOrEqual(2);
+    expect(CNC_GUARDRAILS.CUT_MODES).toHaveLength(1);
+    expect(CNC_GUARDRAILS.CUT_MODES[0].id).toBe('optimal');
+    expect(CNC_GUARDRAILS.HOLE_CUT_MODES).toHaveLength(3);
+    expect(CNC_GUARDRAILS.SPLIT_HALF_MIN_SAVING_PER_PIERCE_MM).toBe(150);
   });
 
   it('định dạng tọa độ chuẩn SeYoung đúng 1 chữ số thập phân', () => {

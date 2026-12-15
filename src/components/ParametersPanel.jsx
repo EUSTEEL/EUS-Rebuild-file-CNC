@@ -1,10 +1,8 @@
-import { REMNANT_MODES } from '../core/index.js';
+import { CNC_GUARDRAILS, REMNANT_MODES } from '../core/index.js';
 
 const COMPACT_MODE_LABELS = {
   original: 'Tệp gốc',
-  cluster_zigzag: 'CĐ 1: Gom cụm',
-  nearest_part: 'CĐ 2: Gần nhất',
-  shortest_free: 'CĐ 3: Ngắn nhất',
+  optimal: 'Tối Ưu',
 };
 
 const REMNANT_MODE_OPTIONS = [
@@ -51,6 +49,8 @@ export function ParametersPanel({
   onResetCustomRemnantRects,
   selectedMode,
   onSelectMode,
+  currentMicroJointEnabled,
+  onToggleSheetMicroJoint,
   activeMicroJointCount,
   hasMicroJointOverrides,
   onResetMicroJointOverrides,
@@ -58,6 +58,8 @@ export function ParametersPanel({
   onChangeParams,
   onOpenWorkshopSettings,
   sheetCount,
+  canDownloadSingle,
+  canDownloadBatch,
   isExportingBatch,
   onDownloadCnc,
   onDownloadBatchZip,
@@ -65,6 +67,11 @@ export function ParametersPanel({
   const activeRow = comparison?.comparisonRows?.find((r) => r.id === selectedMode) ?? null;
   const activeRemnantOption =
     REMNANT_MODE_OPTIONS.find((opt) => opt.id === currentRemnantMode) ?? REMNANT_MODE_OPTIONS[0];
+  const activeHoleModeOption =
+    CNC_GUARDRAILS.HOLE_CUT_MODES.find((m) => m.id === params.holeCutMode) ??
+    CNC_GUARDRAILS.HOLE_CUT_MODES[2];
+  const dividerCount = validation?.dividers?.length ?? 0;
+  const nestedCount = validation?.nestedParts?.length ?? 0;
 
   return (
     <aside className="panel panel-right" aria-label="Bảng thông số">
@@ -80,21 +87,21 @@ export function ParametersPanel({
       </div>
 
       <div className="panel-body params-list">
-        {/* 1. Bảng so sánh & Chọn tường minh chế độ cắt (chỉ tính chu trình cắt chi tiết) */}
+        {/* 1. Bảng so sánh 2 dòng: Tệp gốc vs Tối Ưu */}
         <div className="param-section">
           <div className="section-head-row">
-            <p className="section-title">So sánh &amp; chọn chế độ cắt (chu trình chi tiết)</p>
+            <p className="section-title">So sánh &amp; chọn phương án cắt</p>
           </div>
 
           {!sheet || !comparison ? (
-            <p className="empty-hint">Nạp tệp .CNC để so sánh 3 chế độ tối ưu với tệp gốc.</p>
+            <p className="empty-hint">Nạp tệp .CNC để so sánh phương án Tối Ưu với Tệp gốc.</p>
           ) : (
             <>
               <div className="compare-table-wrap">
-                <table className="compare-table" aria-label="Bảng so sánh chế độ cắt">
+                <table className="compare-table" aria-label="Bảng so sánh phương án cắt">
                   <thead>
                     <tr>
-                      <th className="col-mode">Chế độ</th>
+                      <th className="col-mode">Phương án</th>
                       <th className="col-num">Tổng Không Tải</th>
                       <th className="col-num">Tổng quãng đường</th>
                       <th className="col-num">Số điểm bắt đầu</th>
@@ -154,16 +161,12 @@ export function ParametersPanel({
                 </table>
               </div>
 
-              {activeRow ? (
+              {activeRow && (
                 <p className="mode-desc-box">
                   <strong>Đang chọn:</strong> {activeRow.label}
                   {activeRow.bridgeCount > 0 && (
                     <> · Cắt nối cầu <strong>{activeRow.bridgeCount}</strong> chỗ</>
                   )}
-                </p>
-              ) : (
-                <p className="mode-desc-box mode-desc-warn">
-                  Chưa chọn chế độ cắt — hãy bấm trực tiếp vào 1 dòng trong bảng trên để áp dụng và tải tệp.
                 </p>
               )}
             </>
@@ -203,20 +206,6 @@ export function ParametersPanel({
           </div>
 
           <p className="field-note">{activeRemnantOption.hint}</p>
-
-          {currentRemnantMode === REMNANT_MODES.CONTOUR_FOLLOW && (
-            <label className="toggle-field" htmlFor="param-round-corners">
-              <input
-                id="param-round-corners"
-                type="checkbox"
-                checked={params.remnantRoundCorners}
-                onChange={(e) =>
-                  onChangeParams({ ...params, remnantRoundCorners: e.target.checked })
-                }
-              />
-              <span>Bo cung tròn góc mượt (giữ khe an toàn ≥ {params.remnantClearanceMm} mm)</span>
-            </label>
-          )}
 
           {currentRemnantMode !== REMNANT_MODES.OFF && sheet && remnantPlan && (
             <div className="remnant-summary-box">
@@ -265,7 +254,7 @@ export function ParametersPanel({
                 </strong>
               </div>
 
-              {/* Chỉ số tách riêng: Hành trình cắt tôn thừa (không trộn vào bảng % So Sánh) */}
+              {/* Chỉ số tách riêng: Hành trình cắt tôn thừa */}
               {remnantTravelMetrics && (
                 <div className="remnant-travel-card" aria-label="Hành trình cắt tôn thừa">
                   <div className="summary-row">
@@ -309,7 +298,7 @@ export function ParametersPanel({
           )}
         </div>
 
-        {/* 3. Tùy chọn đường cắt & giữ phôi */}
+        {/* 3. Tùy chọn đường cắt, lỗ trổ & giữ phôi */}
         <div className="param-section">
           <p className="section-title">Tùy chọn đường cắt &amp; giữ phôi</p>
 
@@ -325,34 +314,50 @@ export function ParametersPanel({
             <span>Cắt An Toàn (tiến đều trục X, không quay lùi qua phôi cũ)</span>
           </label>
 
-          <label className="toggle-field" htmlFor="param-holes-first">
-            <input
-              id="param-holes-first"
-              type="checkbox"
-              checked={params.holesFirst}
-              onChange={(e) =>
-                onChangeParams({ ...params, holesFirst: e.target.checked })
-              }
-            />
-            <span>Cắt cổ trổ &amp; lỗ tyren trước biên ngoài</span>
-          </label>
+          {/* 3 chế độ cắt cổ trổ & lỗ tyren */}
+          <div className="hole-mode-block">
+            <span className="hole-mode-label">Thứ tự cắt lỗ trổ:</span>
+            <div
+              className="hole-mode-grid"
+              role="radiogroup"
+              aria-label="Chọn chế độ cắt lỗ trổ"
+            >
+              {CNC_GUARDRAILS.HOLE_CUT_MODES.map((m) => {
+                const isActive = params.holeCutMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isActive}
+                    className={`btn-hole-mode ${isActive ? 'btn-hole-mode-active' : ''}`}
+                    title={m.label}
+                    onClick={() => onChangeParams({ ...params, holeCutMode: m.id })}
+                  >
+                    {m.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="field-note">{activeHoleModeOption.label}</p>
+          </div>
 
+          {/* Gap giữ phôi — công tắc riêng cho tệp đang chọn */}
           <label className="toggle-field" htmlFor="param-micro-joint">
             <input
               id="param-micro-joint"
               type="checkbox"
-              checked={params.microJointEnabled}
-              onChange={(e) =>
-                onChangeParams({ ...params, microJointEnabled: e.target.checked })
-              }
+              disabled={!sheet}
+              checked={currentMicroJointEnabled}
+              onChange={(e) => onToggleSheetMicroJoint?.(e.target.checked)}
             />
             <span>
-              Gap giữ phôi ({params.microJointMm} mm · tự lọc X ≤ {params.smallPartMaxXMm} hoặc X &amp; Y &lt;{' '}
+              Gap giữ phôi cho tệp này ({params.microJointMm} mm · tự lọc X ≤ {params.smallPartMaxXMm} hoặc 2 chiều ≤{' '}
               {params.smallPartBothLtMm})
             </span>
           </label>
 
-          {params.microJointEnabled && (
+          {(currentMicroJointEnabled || activeMicroJointCount > 0 || hasMicroJointOverrides) && sheet && (
             <div className="sub-param-box">
               <div className="micro-joint-status">
                 <span>
@@ -369,7 +374,7 @@ export function ParametersPanel({
                 )}
               </div>
               <p className="field-note">
-                Mẹo: đúp chuột hoặc bấm chuột phải vào chi tiết trên bản vẽ 2D để bật/tắt Gap giữ phôi và đặt điểm bắt đầu.
+                Mẹo: đúp chuột hoặc bấm chuột phải vào chi tiết trên bản vẽ 2D để bật/tắt Gap giữ phôi riêng từng phôi.
               </p>
             </div>
           )}
@@ -387,7 +392,7 @@ export function ParametersPanel({
           </label>
         </div>
 
-        {/* 4. Thông số xưởng hiện hành (chỉnh tập trung trong hộp thoại Cài đặt xưởng) */}
+        {/* 4. Thông số xưởng hiện hành */}
         <div className="param-section workshop-digest-card">
           <div className="section-head-row">
             <p className="section-title">Thông số kích thước xưởng</p>
@@ -405,7 +410,7 @@ export function ParametersPanel({
             <span>Lùi mép / Lố: <strong>{params.edgeSeekOffsetY} / {params.overcutMm} mm</strong></span>
             <span>Ngưỡng tôn thừa: <strong>Y≥{params.remnantMinYMm} · X≥{params.remnantMinXMm}</strong></span>
             <span>Khe an toàn: <strong>≥ {params.remnantClearanceMm} mm</strong></span>
-            <span>Bước băm xương: <strong>{params.skeletonChopStepMm} mm</strong></span>
+            <span>Xẻ nửa cột Y: <strong>≥ {params.splitHalfMinSavingPerPierceMm} mm/điểm</strong></span>
           </div>
         </div>
 
@@ -453,7 +458,9 @@ export function ParametersPanel({
               <div className="summary-row">
                 <span>Chi tiết / Lỗ trong:</span>
                 <strong>
-                  {validation.parts.length} chi tiết · {validation.holes.length} lỗ
+                  {validation.parts.length} chi tiết
+                  {nestedCount > 0 ? ` (${nestedCount} lồng)` : ''} · {validation.holes.length} lỗ
+                  {dividerCount > 0 ? ` · ${dividerCount} đường chia` : ''}
                 </strong>
               </div>
               {ripCutInfo ? (
@@ -486,24 +493,26 @@ export function ParametersPanel({
           <button
             type="button"
             className="btn-primary btn-download-full"
-            disabled={!sheet || !selectedMode}
+            disabled={!sheet || !canDownloadSingle}
             onClick={onDownloadCnc}
           >
-            {selectedMode
+            {canDownloadSingle
               ? 'Tải tệp .CNC đã tối ưu'
-              : 'Chọn chế độ cắt trước khi tải tệp'}
+              : 'Chưa có thay đổi so với tệp gốc'}
           </button>
 
           {sheetCount > 0 && (
             <button
               type="button"
               className="btn-secondary btn-download-full"
-              disabled={!selectedMode || isExportingBatch}
+              disabled={!canDownloadBatch || isExportingBatch}
               onClick={onDownloadBatchZip}
             >
               {isExportingBatch
                 ? 'Đang đóng gói .ZIP...'
-                : `Tải hàng loạt ${sheetCount} tấm (.ZIP)`}
+                : canDownloadBatch
+                  ? `Tải hàng loạt ${sheetCount} tấm (.ZIP)`
+                  : 'Chưa có thay đổi để tải .ZIP'}
             </button>
           )}
         </div>

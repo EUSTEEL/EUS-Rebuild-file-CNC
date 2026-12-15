@@ -10,36 +10,54 @@ export const CNC_GUARDRAILS = Object.freeze({
   MIN_REMNANT_GAP_MM: 4,
   /** Bước băm xương tiêu chuẩn (mm). */
   SKELETON_CHOP_MM: 500,
-  /** Chế độ cắt hỗ trợ so sánh quãng đường (người dùng phải chọn tường minh). */
+  /** Chế độ tối ưu đường cắt duy nhất (so sánh trực tiếp với Tệp gốc). */
   CUT_MODES: Object.freeze([
     {
-      id: 'cluster_zigzag',
-      shortLabel: 'Chế độ 1: Gom cụm',
-      label: 'Cắt trọn 100% chi tiết — Gom cụm ngã tư, zíc-zắc Phải→Trái, tiến dần từ gốc (0,0) lên cuối tấm',
-    },
-    {
-      id: 'nearest_part',
-      shortLabel: 'Chế độ 2: Gần nhất',
-      label: 'Cắt trọn 100% chi tiết — Chuyển sang chi tiết gần nhất xuất phát từ gốc máy (0,0)',
-    },
-    {
-      id: 'shortest_free',
-      shortLabel: 'Chế độ 3: Ngắn nhất',
-      label: 'Cắt đường ngắn nhất không ép hết chi tiết — Chia 2 nửa theo dải, nhảy khe ngắn rồi quay đầu khép kín',
+      id: 'optimal',
+      shortLabel: 'Tối Ưu',
+      label:
+        'Tối ưu đường cắt tổng hợp — Quy hoạch động toàn cục, mở khóa chia cung tròn, xẻ nửa theo cột Y khi tiết kiệm ≥ 150 mm/điểm bắt đầu',
     },
   ]),
+  /** 3 chế độ cắt cổ trổ & lỗ tyren (đường chia dấu ngã vẫn luôn cắt trước khung ngoài; phôi Cấp 2 luôn trước lỗ Cấp 1). */
+  HOLE_CUT_MODES: Object.freeze([
+    {
+      id: 'before',
+      shortLabel: 'Trước',
+      label: 'Luôn cắt toàn bộ cổ trổ & lỗ tyren trước biên ngoài chi tiết',
+    },
+    {
+      id: 'after',
+      shortLabel: 'Sau',
+      label: 'Cắt biên ngoài chi tiết trước, cắt lỗ trổ sau (đường chia dấu ngã vẫn luôn cắt trước khung ngoài)',
+    },
+    {
+      id: 'smart',
+      shortLabel: 'Thông minh',
+      label: 'Chỉ ép cắt trước với lỗ hẹp trục X ≤ 50 mm; lỗ lớn tối ưu đường đi ngắn nhất',
+    },
+  ]),
+  /** Thông số mặc định cho chế độ cắt lỗ trổ. */
+  HOLE_CUT_DEFAULTS: Object.freeze({
+    MODE: 'smart',
+    SMART_FORCE_BEFORE_MAX_X_MM: 50,
+  }),
   /** Độ dài tối thiểu của đoạn thẳng sạch để đặt điểm mở cắt (mm). */
   MIN_CLEAN_STRAIGHT_MM: 15,
+  /** Ngưỡng tiết kiệm chạy không tải tối thiểu (mm) trên mỗi điểm bắt đầu tăng thêm khi xẻ nửa chi tiết theo cột Y. */
+  SPLIT_HALF_MIN_SAVING_PER_PIERCE_MM: 150,
   /** Cắt An Toàn (khóa X_min chi tiết không giảm) mặc định Bật. */
   SAFE_CUT_DEFAULT: true,
-  /** Thông số mặc định cho Gap giữ phôi (mm). */
+  /** Thông số mặc định cho Gap giữ phôi (mm) — công tắc riêng từng file mặc định Tắt. */
   MICRO_JOINT_DEFAULTS: Object.freeze({
     ENABLED: false,
     MIN_MM: 0.5,
     MAX_MM: 1.0,
     DEFAULT_MM: 0.8,
-    /** Tự lọc theo khung bao vuông: X <= 50mm HOẶC cả X và Y < 200mm. */
+    /** Tự lọc theo khung bao vuông: X <= 50 mm HOẶC cả 2 chiều X và Y <= 200 mm. */
     AUTO_MAX_X_MM: 50,
+    AUTO_BOTH_MAX_MM: 200,
+    /** Alias tương thích ngược cho cài đặt đã lưu. */
     AUTO_BOTH_LT_MM: 200,
   }),
   /** Thông số mặc định cho Cắt nối cầu. */
@@ -84,9 +102,9 @@ export const CNC_GUARDRAILS = Object.freeze({
       label: 'Băm nhỏ toàn bộ dải xương phế liệu theo bước 500 mm từ sát mép chi tiết ra khung biên tôn thực tế',
     },
   ]),
-  /** Thông số mặc định cho xử lý Tôn thừa & Băm xương 2 tầng. */
+  /** Thông số mặc định cho xử lý Tôn thừa & Băm xương 2 tầng (mặc định Tắt khi mới nạp tệp). */
   REMNANT_DEFAULTS: Object.freeze({
-    MODE: 'rectangle',
+    MODE: 'off',
     CLEARANCE_MM: 4,
     MIN_RECT_X_MM: 500,
     MIN_RECT_Y_MM: 100,
