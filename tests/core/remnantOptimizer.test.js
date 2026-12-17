@@ -23,6 +23,13 @@ function loadFixture(filename) {
   return readFileSync(resolve(FIXTURES_DIR, filename), 'utf8');
 }
 
+function loadAdjusted(filename) {
+  const parsed = parseSeYoungCnc(loadFixture(filename));
+  const { program, ripCutInfo } = adjustRipCut(parsed);
+  const validation = validateSheet(program, { maxY: 1200, excludeRipCutFromYCheck: true });
+  return { parsed, program, ripCutInfo, validation };
+}
+
 function assertValidSeYoungOutput(cncText) {
   expect(cncText.includes('\r\n')).toBe(true);
   expect(cncText.endsWith('\r\n')).toBe(true);
@@ -60,248 +67,375 @@ function assertFullRipCutAtEnd(contours, expectedX, expectedYLow, expectedYHigh)
   expect(yMax).toBeCloseTo(expectedYHigh, 1);
 }
 
-describe('remnantOptimizer + Lập lịch đồng bộ cuốn chiếu (Đợt 3B)', () => {
-  it('Golden Test 197.CNC — Chế độ 1 (2 tầng): giữ chữ nhật đạt ngưỡng X>=500 & Y>=100 (khe >= 4 mm), Tầng 2 băm xương chạm biên tôn thực (0..1204) & không phạm phôi, cắt đứt luôn nguyên vẹn', () => {
-    const parsed = parseSeYoungCnc(loadFixture('197.CNC'));
-    const { program } = adjustRipCut(parsed);
-    const validation = validateSheet(program, { maxY: 1200, excludeRipCutFromYCheck: true });
-
-    const plan = computeRemnantPlan(validation, {
-      remnantMode: REMNANT_MODES.RECTANGLE,
-      maxY: 1200,
-      clearanceMm: 4,
-      minRectXMm: 500,
-      minRectYMm: 100,
-      maxSegmentLengthMm: 3000,
-    });
-
-    expect(plan.effectiveMode).toBe(REMNANT_MODES.RECTANGLE);
-    expect(plan.scanBounds.maxX).toBeCloseTo(6008.9, 1);
-    expect(plan.scanBounds.actualYMin).toBeCloseTo(0, 1);
-    expect(plan.scanBounds.actualYMax).toBeCloseTo(1204, 1);
-
-    // Tầng 1: chỉ giữ hình chữ nhật đạt chuẩn X >= 500 mm, Y >= 100 mm
-    expect(plan.rects.length).toBeGreaterThanOrEqual(1);
-    for (const r of plan.rects) {
-      expect(r.width).toBeGreaterThanOrEqual(500);
-      expect(r.height).toBeGreaterThanOrEqual(100);
-      expect(r.x1).toBeGreaterThanOrEqual(0);
-      expect(r.x2).toBeLessThanOrEqual(6008.9);
-      expect(r.y1).toBeGreaterThanOrEqual(0);
-      expect(r.y2).toBeLessThanOrEqual(1200);
+/**
+ * Khóa kỹ thuật #1: Tuyệt đối không cho đường cắt Tầng 1 hay Tầng 2 bắt đầu đục mồi tại Y > maxY (ngoài khổ tôn).
+ */
+function assertNoOutOfSheetPierceAtTop(contours, maxY = 1200) {
+  for (const c of contours) {
+    if (c.role === 'remnant_cut' || c.role === 'remnant_split' || c.role === 'frame_relief') {
+      expect(c.startPoint.y).toBeLessThanOrEqual(maxY + 0.05);
     }
-    expect(plan.totalRemnantAreaM2).toBeGreaterThan(1.4);
+  }
+}
 
-    // Khe Tầng 1 bắt buộc >= 4 mm tới mọi chi tiết
-    expect(plan.minRemnantClearanceMm).toBeGreaterThanOrEqual(CNC_GUARDRAILS.MIN_REMNANT_GAP_MM);
-    expect(measureMinClearanceToParts(plan.remnantContours, validation.parts)).toBeGreaterThanOrEqual(4);
+/**
+ * Khóa bảo toàn Khung chữ L: không có nhát xẻ frame_relief nào cắt đứt thanh viền Dưới (Y=0) hoặc Trái (X=0),
+ * và mọi nhát xẻ đều dài >= 30 mm.
+ */
+function assertLFramePreserved(reliefContours, partsMinX = 4, partsMinY = 4) {
+  for (const c of reliefContours) {
+    const len = Math.hypot(c.endPoint.x - c.startPoint.x, c.endPoint.y - c.startPoint.y);
+    expect(len).toBeGreaterThanOrEqual(CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RELIEF_CUT_MM - 0.1);
+    expect(c.preserveDirection).toBe(true);
+    if (c.reliefKind === 'heavy_pocket_bottom') {
+      expect(c.endPoint.y).toBeGreaterThanOrEqual(partsMinY - 0.1);
+      expect(c.startPoint.y).toBeGreaterThan(c.endPoint.y);
+    } else if (c.reliefKind === 'heavy_pocket_left') {
+      expect(c.endPoint.x).toBeGreaterThanOrEqual(partsMinX - 0.1);
+      expect(c.startPoint.x).toBeGreaterThan(c.endPoint.x);
+    } else {
+      // Phía Trên: cắt từ trong lên biên ngoài actualYMax
+      expect(c.endPoint.y).toBeGreaterThan(c.startPoint.y);
+    }
+  }
+}
 
-    // Tầng 2: băm xương tự động kết hợp trên phần dải rác còn lại, chạm biên tôn thực (0..1204) và 0% xâm nhập lòng phôi
-    expect(plan.chopContours.length).toBeGreaterThan(0);
-    expect(plan.chopIntrusionCount).toBe(0);
-    expect(checkContoursIntrudeParts(plan.chopContours, validation.parts)).toHaveLength(0);
-    const chopYs = plan.chopContours.flatMap((c) => [c.startPoint.y, c.endPoint.y]);
-    expect(Math.max(...chopYs)).toBeCloseTo(1204, 1);
-    expect(Math.min(...chopYs)).toBeCloseTo(0, 1);
+describe('remnantOptimizer + Bảo toàn Khung chữ L — Golden Test Lát 3C-2 (9 tệp mẫu thật)', () => {
+  it('Golden Test 252.CNC — Dạng (2) 1 đường chéo sạch (~0.71 m², khe >= 4 mm, đi từ đầu X lên Y=1204) + mở khóa X >= 0 cắt lố X=-3.0', () => {
+    const { program, validation } = loadAdjusted('252.CNC');
 
-    // Tối ưu đồng bộ cuốn chiếu: đường cắt đứt cuối tấm bắt buộc cắt trọn vẹn 0..1204, không bị cắt ngắn
+    const smart = computeRemnantPlan(validation, {
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: 1200,
+      clampXToZero: true,
+    });
+
+    expect(smart.diagonalRemnants).toHaveLength(1);
+    expect(smart.diagonalRemnants[0].areaM2).toBeGreaterThan(0.65);
+    expect(smart.minRemnantClearanceMm).toBeGreaterThanOrEqual(4);
+    expect(smart.reliefIntrusionCount).toBe(0);
+
+    const diagContour = smart.remnantContours.find((c) => c.remnantKind === 'diagonal');
+    expect(diagContour).toBeDefined();
+    expect(diagContour.preserveDirection).toBe(true);
+    expect(diagContour.startPoint.x).toBeCloseTo(0, 1);
+    expect(diagContour.endPoint.y).toBeCloseTo(1204, 1);
+    assertLFramePreserved(smart.reliefContours, smart.scanBounds.partsMinX, smart.scanBounds.partsMinY);
+
+    // Mở khóa X >= 0 -> đầu trái kéo lố ra X = -3.0 (edgeSeekOffsetX=2, overcut=1)
+    const unlockedX = computeRemnantPlan(validation, {
+      remnantMode: REMNANT_MODES.REMNANT_ONLY,
+      maxY: 1200,
+      edgeSeekOffsetX: 2,
+      overcutMm: 1,
+      clampXToZero: false,
+    });
+    expect(unlockedX.reliefContours).toHaveLength(0);
+    expect(unlockedX.diagonalRemnants).toHaveLength(1);
+    expect(unlockedX.remnantContours[0].startPoint.x).toBeCloseTo(-3.0, 1);
+    expect(unlockedX.remnantContours[0].endPoint.y).toBeCloseTo(1204, 1);
+
+    // Cuốn chiếu trong optimizeCuttingPath: không đảo chiều đường chéo để đục mồi tại Y=1204
     const opt = optimizeCuttingPath(program, {
       mode: OPTIMIZE_MODES.OPTIMAL,
       safeCutEnabled: true,
-      remnantMode: REMNANT_MODES.RECTANGLE,
+      remnantMode: REMNANT_MODES.SMART,
       maxY: 1200,
-      remnantClearanceMm: 4,
     });
     assertNonDecreasingPartMinX(opt.program.contours);
-    assertFullRipCutAtEnd(opt.program.contours, 6008.9, 0, 1204);
-
-    // Nhát băm xương phải được chèn cuốn chiếu trước chi tiết cuối cùng (không dồn toàn bộ ra cuối tấm)
-    const lastPartIdx = opt.program.contours
-      .map((c, idx) => (c.role === 'part' ? idx : -1))
-      .filter((i) => i >= 0)
-      .pop();
-    const interleavedChops = opt.program.contours.filter(
-      (c, idx) => c.role === 'skeleton_chop' && idx < lastPartIdx,
-    );
-    expect(interleavedChops.length).toBeGreaterThan(plan.chopContours.length * 0.5);
-
-    // Xuất mã .CNC đạt chuẩn 1 chữ số thập phân
-    const output = generateSeYoungCnc(opt.program);
-    assertValidSeYoungOutput(output);
-    const reparsed = parseSeYoungCnc(output);
-    expect(reparsed.ignoredLines).toHaveLength(0);
-    expect(reparsed.contours.length).toBe(opt.program.contours.length);
+    assertFullRipCutAtEnd(opt.program.contours, 5240.8, 0, 1204);
+    assertNoOutOfSheetPierceAtTop(opt.program.contours, 1200);
+    assertValidSeYoungOutput(generateSeYoungCnc(opt.program));
   });
 
-  it('Golden Test 197.CNC — Chế độ 2 (Bám biên giãn thực + Băm xương): hỗ trợ đủ đường thẳng, đường chéo và cung tròn G02/G03 cách chi tiết >= 4 mm', () => {
-    const parsed = parseSeYoungCnc(loadFixture('197.CNC'));
-    const { program } = adjustRipCut(parsed);
-    const validation = validateSheet(program, { maxY: 1200, excludeRipCutFromYCheck: true });
+  it('Golden Test 290.CNC — Đủ Dạng (1) chữ nhật ngoài (ngang + đứng, chia đoạn <= 3000 mm) & Dạng (3) Tôn thừa trong lỗ (0 mm cắt thêm cho 2 lỗ trống + 2 phần dư quanh phôi Cấp 2)', () => {
+    const { program, validation } = loadAdjusted('290.CNC');
 
     const plan = computeRemnantPlan(validation, {
-      remnantMode: REMNANT_MODES.CONTOUR_FOLLOW,
+      remnantMode: REMNANT_MODES.SMART,
       maxY: 1200,
-      clearanceMm: 4,
-      minRectXMm: 500,
-      minRectYMm: 100,
-      maxSegmentLengthMm: 3000,
-      roundCorners: true,
     });
 
-    expect(plan.effectiveMode).toBe(REMNANT_MODES.CONTOUR_FOLLOW);
-    expect(plan.polygons.length).toBeGreaterThanOrEqual(1);
-    expect(plan.totalRemnantAreaM2).toBeGreaterThan(1.5);
-    expect(plan.minRemnantClearanceMm).toBeGreaterThanOrEqual(4);
-    expect(plan.chopIntrusionCount).toBe(0);
-
-    // Xác minh bám biên giãn thực sinh ra đủ cả: đoạn thẳng, đoạn chéo và cung tròn G02/G03
-    const allSegs = plan.remnantContours.flatMap((c) => c.segments);
-    const hasStraight = allSegs.some(
-      (s) => s.type === 'G01' && (Math.abs(s.from.x - s.to.x) < 0.2 || Math.abs(s.from.y - s.to.y) < 0.2),
-    );
-    const hasDiagonal = allSegs.some(
-      (s) => s.type === 'G01' && Math.abs(s.from.x - s.to.x) > 1 && Math.abs(s.from.y - s.to.y) > 1,
-    );
-    const hasArc = allSegs.some((s) => s.type === 'G02' || s.type === 'G03');
-    expect(hasStraight).toBe(true);
-    expect(hasDiagonal).toBe(true);
-    expect(hasArc).toBe(true);
-
-    // Vùng trống dài > 3000 mm -> tự chia đoạn
+    // Dạng (1): chữ nhật ngoài (dải trên ~4842x154 chia đoạn + 2 mảng đứng ~200x530)
+    expect(plan.rects.length).toBeGreaterThanOrEqual(3);
     expect(plan.splitLines.length).toBeGreaterThanOrEqual(1);
+    expect(plan.minRemnantClearanceMm).toBeGreaterThanOrEqual(4);
+
+    // Dạng (3): Tôn thừa trong lỗ (0 mm cắt thêm): 2 lỗ trống 1055x700 + 2 phần dư quanh phôi Cấp 2 (#5, #8)
+    expect(plan.inHoleRemnants).toHaveLength(4);
+    const fullHoles = plan.inHoleRemnants.filter((h) => h.isFullHole);
+    const partialHoles = plan.inHoleRemnants.filter((h) => !h.isFullHole);
+    expect(fullHoles).toHaveLength(2);
+    expect(partialHoles).toHaveLength(2);
+    for (const fh of fullHoles) {
+      expect(fh.width).toBeCloseTo(1055, 0);
+      expect(fh.height).toBeCloseTo(700, 0);
+      expect(fh.cutLengthMm).toBe(0);
+    }
+    for (const ph of partialHoles) {
+      expect(Math.min(ph.width, ph.height)).toBeGreaterThanOrEqual(100);
+      expect(Math.max(ph.width, ph.height)).toBeGreaterThanOrEqual(500);
+      expect(ph.cutLengthMm).toBe(0);
+    }
+
+    // Diện tích trong lỗ được cộng vào tổng diện tích tái sử dụng
+    expect(plan.inHoleAreaM2).toBeGreaterThan(1.8);
+    expect(plan.totalRemnantAreaM2).toBeGreaterThan(2.5);
+    expect(plan.reliefIntrusionCount).toBe(0);
 
     const opt = optimizeCuttingPath(program, {
       mode: OPTIMIZE_MODES.OPTIMAL,
       safeCutEnabled: true,
-      remnantMode: REMNANT_MODES.CONTOUR_FOLLOW,
+      remnantMode: REMNANT_MODES.SMART,
       maxY: 1200,
-      remnantClearanceMm: 4,
-      remnantRoundCorners: true,
     });
     assertNonDecreasingPartMinX(opt.program.contours);
-    assertFullRipCutAtEnd(opt.program.contours, 6008.9, 0, 1204);
+    assertFullRipCutAtEnd(opt.program.contours, 5670.7, 0, 1204);
+    assertNoOutOfSheetPierceAtTop(opt.program.contours, 1200);
     assertValidSeYoungOutput(generateSeYoungCnc(opt.program));
   });
 
-  it('Golden Test 16617.CNC — Tầng 1 không giữ mẩu nhỏ < 500×100, Tầng 2 băm xương bước 500 mm chạm biên tôn thực (0..1204), 0 xâm nhập 49 chi tiết, cuốn chiếu đồng bộ', () => {
-    const parsed = parseSeYoungCnc(loadFixture('16617.CNC'));
-    const { program } = adjustRipCut(parsed);
-    const validation = validateSheet(program, { maxY: 1200, excludeRipCutFromYCheck: true });
+  it('Golden Test 304.CNC (Phương án A) — Giữ mảng chữ nhật trên-phải (~1889x180), 6 mảng tam giác cong đặc nặng xẻ bảo toàn Khung chữ L (3 Trên ra 1204, 3 Dưới dừng đúng Y=4.0), 0 va chạm 6 cung R707', () => {
+    const { program, validation } = loadAdjusted('304.CNC');
+
+    const smart = computeRemnantPlan(validation, {
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: 1200,
+    });
+
+    // Phương án A: không chui góc lõm mí cắt đứt thanh viền Dưới; chỉ giữ mảng lớn góc trên-phải
+    expect(smart.rects).toHaveLength(1);
+    expect(smart.rects[0].width).toBeGreaterThan(1800);
+    expect(smart.rects[0].height).toBeGreaterThan(160);
+    expect(smart.minRemnantClearanceMm).toBeGreaterThanOrEqual(4);
+
+    // 6 mảng tam giác cong: 3 Trên ra 1204, 3 Dưới dừng ở partsMinY (~4.0)
+    const topReliefs = smart.reliefContours.filter((c) => c.reliefKind === 'heavy_pocket_top');
+    const botReliefs = smart.reliefContours.filter((c) => c.reliefKind === 'heavy_pocket_bottom');
+    expect(topReliefs).toHaveLength(3);
+    expect(botReliefs).toHaveLength(3);
+    for (const c of topReliefs) {
+      expect(c.endPoint.y).toBeCloseTo(1204, 1);
+    }
+    for (const c of botReliefs) {
+      expect(c.endPoint.y).toBeCloseTo(smart.scanBounds.partsMinY, 1);
+      expect(c.endPoint.y).toBeGreaterThan(0);
+    }
+    assertLFramePreserved(smart.reliefContours, smart.scanBounds.partsMinX, smart.scanBounds.partsMinY);
+    expect(smart.reliefIntrusionCount).toBe(0);
+    expect(checkContoursIntrudeParts(smart.cutContours, validation.parts)).toHaveLength(0);
+
+    // Chế độ Chỉ khoanh tôn thừa -> 0 nhát xẻ khung
+    const remOnly = computeRemnantPlan(validation, {
+      remnantMode: REMNANT_MODES.REMNANT_ONLY,
+      maxY: 1200,
+    });
+    expect(remOnly.rects).toHaveLength(1);
+    expect(remOnly.reliefContours).toHaveLength(0);
+
+    const opt = optimizeCuttingPath(program, {
+      mode: OPTIMIZE_MODES.OPTIMAL,
+      safeCutEnabled: true,
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: 1200,
+    });
+    assertNonDecreasingPartMinX(opt.program.contours);
+    assertFullRipCutAtEnd(opt.program.contours, 5765.2, 0, 1204);
+    assertNoOutOfSheetPierceAtTop(opt.program.contours, 1200);
+    assertValidSeYoungOutput(generateSeYoungCnc(opt.program));
+  });
+
+  it('Golden Test 572.CNC — Ngưỡng không phân biệt trục X/Y: giữ đủ cả mảng ngang (~580x235) lẫn mảng đứng (~200x621), khe >= 4 mm, 0 va chạm', () => {
+    const { program, validation } = loadAdjusted('572.CNC');
 
     const plan = computeRemnantPlan(validation, {
-      remnantMode: REMNANT_MODES.RECTANGLE,
+      remnantMode: REMNANT_MODES.SMART,
       maxY: 1200,
-      clearanceMm: 4,
-      minRectXMm: 500,
-      minRectYMm: 100,
-      chopStepMm: 500,
     });
 
-    // Trên 16617.CNC mọi khoảng trống đều nhỏ hơn 500 mm theo X -> Tầng 1 giữ 0 mảng, tự chuyển Tầng 2 băm xương
-    expect(plan.rects).toHaveLength(0);
-    expect(plan.effectiveMode).toBe(REMNANT_MODES.SKELETON_CHOP);
-    expect(plan.autoFallbackToChopOnly).toBe(true);
-    expect(plan.chopContours.length).toBeGreaterThanOrEqual(15);
-    expect(plan.chopIntrusionCount).toBe(0);
-    expect(checkContoursIntrudeParts(plan.chopContours, validation.parts)).toHaveLength(0);
-
-    // Nhát băm xương phải chạm sát biên tôn thực tế (0.0 và 1204.0)
-    const chopYs = plan.chopContours.flatMap((c) => [c.startPoint.y, c.endPoint.y]);
-    expect(Math.max(...chopYs)).toBeCloseTo(1204, 1);
-    expect(Math.min(...chopYs)).toBeCloseTo(0, 1);
+    expect(plan.rects).toHaveLength(2);
+    const hasHorizontal = plan.rects.some((r) => r.width >= 500 && r.height >= 100);
+    const hasVertical = plan.rects.some((r) => r.height >= 500 && r.width >= 100);
+    expect(hasHorizontal).toBe(true);
+    expect(hasVertical).toBe(true);
+    expect(plan.minRemnantClearanceMm).toBeGreaterThanOrEqual(4);
+    expect(plan.reliefIntrusionCount).toBe(0);
 
     const opt = optimizeCuttingPath(program, {
       mode: OPTIMIZE_MODES.OPTIMAL,
       safeCutEnabled: true,
-      remnantMode: REMNANT_MODES.SKELETON_CHOP,
+      remnantMode: REMNANT_MODES.SMART,
       maxY: 1200,
-      skeletonChopStepMm: 500,
     });
-
     assertNonDecreasingPartMinX(opt.program.contours);
-    assertFullRipCutAtEnd(opt.program.contours, 5996.7, 0, 1204);
-
-    // Xác minh băm xương cuốn chiếu xen kẽ (phần lớn nhát băm cắt trước chi tiết cuối cùng)
-    const lastPartIdx = opt.program.contours
-      .map((c, idx) => (c.role === 'part' ? idx : -1))
-      .filter((i) => i >= 0)
-      .pop();
-    const interleavedChops = opt.program.contours.filter(
-      (c, idx) => c.role === 'skeleton_chop' && idx < lastPartIdx,
-    );
-    expect(interleavedChops.length).toBeGreaterThan(plan.chopContours.length * 0.7);
-
+    assertFullRipCutAtEnd(opt.program.contours, 2816.2, 0, 1204);
+    assertNoOutOfSheetPierceAtTop(opt.program.contours, 1200);
     assertValidSeYoungOutput(generateSeYoungCnc(opt.program));
   });
 
-  it('So sánh công bằng 2 dòng (Tệp gốc vs Tối Ưu) khi bật Tôn thừa/Băm xương + tách riêng Hành trình cắt tôn thừa', () => {
-    const parsed = parseSeYoungCnc(loadFixture('197.CNC'));
-    const { program } = adjustRipCut(parsed);
-
-    const cmpOff = compareCuttingModes(program, {
-      safeCutEnabled: true,
-      remnantMode: REMNANT_MODES.OFF,
-    });
-    expect(cmpOff.comparisonRows).toHaveLength(2);
-
-    for (const mode of [
-      REMNANT_MODES.RECTANGLE,
-      REMNANT_MODES.CONTOUR_FOLLOW,
-      REMNANT_MODES.SKELETON_CHOP,
+  it('Golden Test 292.CNC & 391.CNC — Mở bung biên Trên theo nhịp 1200-1500 mm gọn gàng, 0 cắt đứt Y=0/X=0, 0 xâm nhập phôi', () => {
+    for (const [filename, ripX] of [
+      ['292.CNC', 5967.2],
+      ['391.CNC', 5999.5],
     ]) {
-      const cmpOn = compareCuttingModes(program, {
-        safeCutEnabled: true,
-        remnantMode: mode,
+      const { program, validation } = loadAdjusted(filename);
+      const smart = computeRemnantPlan(validation, {
+        remnantMode: REMNANT_MODES.SMART,
         maxY: 1200,
-        remnantClearanceMm: 4,
+        topFramePitchMm: 1500,
       });
 
-      // Cả 2 dòng (Tệp gốc & Tối Ưu) đều được cộng hành trình tôn thừa công bằng ở cả rapid & total
-      expect(cmpOn.comparisonRows).toHaveLength(2);
-      const origRow = cmpOn.comparisonRows[0];
-      const optRow = cmpOn.comparisonRows[1];
-      expect(origRow.metrics.totalDistance).toBeGreaterThan(
-        cmpOff.comparisonRows[0].metrics.totalDistance,
-      );
-      expect(optRow.metrics.totalDistance).toBeGreaterThan(
-        cmpOff.comparisonRows[1].metrics.totalDistance,
-      );
-      expect(optRow.metrics.totalDistance).toBeLessThan(origRow.metrics.totalDistance);
-      expect(optRow.totalDiffPercent).toBeLessThan(0);
+      expect(smart.rects).toHaveLength(0);
+      expect(smart.reliefContours.length).toBeGreaterThanOrEqual(2);
+      expect(smart.reliefContours.length).toBeLessThanOrEqual(8);
+      expect(smart.reliefIntrusionCount).toBe(0);
+      expect(checkContoursIntrudeParts(smart.cutContours, validation.parts)).toHaveLength(0);
+      assertLFramePreserved(smart.reliefContours, smart.scanBounds.partsMinX, smart.scanBounds.partsMinY);
 
-      // Chỉ số "Hành trình cắt tôn thừa" tách riêng vẫn đầy đủ và dương
-      const travel = cmpOn.optimized.remnantTravelMetrics;
-      expect(travel).not.toBeNull();
-      expect(travel.cutDistance).toBeGreaterThan(0);
-      expect(travel.totalAddedDistance).toBeGreaterThan(0);
-      expect(travel.pierceCount).toBeGreaterThan(0);
+      const remOnly = computeRemnantPlan(validation, {
+        remnantMode: REMNANT_MODES.REMNANT_ONLY,
+        maxY: 1200,
+      });
+      expect(remOnly.cutContours).toHaveLength(0);
+
+      const opt = optimizeCuttingPath(program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        remnantMode: REMNANT_MODES.SMART,
+        maxY: 1200,
+      });
+      assertNonDecreasingPartMinX(opt.program.contours);
+      assertFullRipCutAtEnd(opt.program.contours, ripX, 0, 1204);
+      assertNoOutOfSheetPierceAtTop(opt.program.contours, 1200);
+      assertValidSeYoungOutput(generateSeYoungCnc(opt.program));
     }
   });
 
-  it('Kéo thả chỉnh 4 cạnh khung chữ nhật tôn thừa (clampRemnantRectEdge): khóa không chạm phôi >= 4 mm và không vượt khổ', () => {
-    const parsed = parseSeYoungCnc(loadFixture('197.CNC'));
-    const { program } = adjustRipCut(parsed);
-    const validation = validateSheet(program, { maxY: 1200, excludeRipCutFromYCheck: true });
-    const plan = computeRemnantPlan(validation, {
-      remnantMode: REMNANT_MODES.RECTANGLE,
+  it('Golden Test 392.CNC — Tấm lưới dày đặc phôi nhỏ: 0 tôn thừa, 0 nhát xẻ khung, giữ nguyên 100% khung ngoài', () => {
+    const { validation } = loadAdjusted('392.CNC');
+    const smart = computeRemnantPlan(validation, {
+      remnantMode: REMNANT_MODES.SMART,
       maxY: 1200,
-      clearanceMm: 4,
     });
 
-    const rect1 = plan.rects[0];
-    const draggedBottom = clampRemnantRectEdge(rect1, 'y1', 200, validation, {
+    expect(smart.isDenseSmallPartGrid).toBe(true);
+    expect(smart.polygons).toHaveLength(0);
+    expect(smart.reliefContours).toHaveLength(0);
+    expect(smart.cutContours).toHaveLength(0);
+  });
+
+  it('Khóa kỹ thuật #2 — Bảo vệ tấm lưới phôi nhỏ dài 5–6 m (>= 70% phôi nhỏ, 0 mảng đặc nặng >= 0.08 m²) không xẻ khung trên', () => {
+    // Tạo chương trình giả lập dài 5600 mm gồm lưới dày đặc 150 phôi nhỏ 180x180 mm phủ đều cả tấm
+    const lines = ['N00 G90', 'N01 G00 X0.0 Y0.0'];
+    let n = 2;
+    for (let col = 0; col < 25; col += 1) {
+      const x1 = 4 + col * 220;
+      const x2 = x1 + 180;
+      for (let row = 0; row < 6; row += 1) {
+        const y1 = 4 + row * 198;
+        const y2 = y1 + 180;
+        lines.push(`N${n++} G00 X${x1.toFixed(1)} Y${y1.toFixed(1)}`);
+        lines.push(`N${n++} T01`);
+        lines.push(`N${n++} G01 X${x2.toFixed(1)} Y${y1.toFixed(1)}`);
+        lines.push(`N${n++} G01 X${x2.toFixed(1)} Y${y2.toFixed(1)}`);
+        lines.push(`N${n++} G01 X${x1.toFixed(1)} Y${y2.toFixed(1)}`);
+        lines.push(`N${n++} G01 X${x1.toFixed(1)} Y${y1.toFixed(1)}`);
+        lines.push(`N${n++} T02`);
+      }
+    }
+    lines.push(`N${n++} G00 X5600.0 Y0.0`);
+    lines.push(`N${n++} T01`);
+    lines.push(`N${n++} G01 X5600.0 Y1204.0`);
+    lines.push(`N${n++} T02`);
+    lines.push(`N${n++} M03`);
+
+    const parsed = parseSeYoungCnc(lines.join('\r\n') + '\r\n');
+    const validation = validateSheet(parsed, { maxY: 1200, excludeRipCutFromYCheck: true });
+    const plan = computeRemnantPlan(validation, {
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: 1200,
+      topFramePitchMm: 1500,
+    });
+    expect(plan.isDenseSmallPartGrid).toBe(true);
+    const topSplits = plan.reliefContours.filter((c) => c.reliefKind === 'top_frame_split');
+    expect(topSplits).toHaveLength(0);
+  });
+
+  it('Golden Test 197.CNC & 16617.CNC — Giữ tương thích 2 tệp gốc, so sánh công bằng 2 dòng và kéo thả 4 cạnh khung chữ nhật', () => {
+    // 197.CNC
+    const f197 = loadAdjusted('197.CNC');
+    const plan197 = computeRemnantPlan(f197.validation, {
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: 1200,
+    });
+    expect(plan197.rects.length).toBeGreaterThanOrEqual(1);
+    expect(plan197.totalRemnantAreaM2).toBeGreaterThan(1.4);
+    expect(plan197.minRemnantClearanceMm).toBeGreaterThanOrEqual(4);
+    expect(measureMinClearanceToParts(plan197.remnantContours, f197.validation.parts)).toBeGreaterThanOrEqual(4);
+    expect(plan197.reliefIntrusionCount).toBe(0);
+
+    // Kéo thả 4 cạnh khung chữ nhật (clampRemnantRectEdge)
+    const rect1 = plan197.rects[0];
+    const draggedBottom = clampRemnantRectEdge(rect1, 'y1', 200, f197.validation, {
       maxY: 1200,
       clearanceMm: 4,
-      otherRects: plan.rects,
+      otherRects: plan197.rects,
     });
     expect(draggedBottom.minClearanceMm).toBeGreaterThanOrEqual(4);
     expect(draggedBottom.y1).toBeGreaterThanOrEqual(676);
 
-    const draggedTop = clampRemnantRectEdge(rect1, 'y2', 1400, validation, {
+    const draggedTop = clampRemnantRectEdge(rect1, 'y2', 1400, f197.validation, {
       maxY: 1200,
       clearanceMm: 4,
-      otherRects: plan.rects,
+      otherRects: plan197.rects,
     });
     expect(draggedTop.y2).toBeLessThanOrEqual(1200);
+
+    // So sánh công bằng 2 dòng (Tệp gốc vs Tối Ưu) cho cả SMART & REMNANT_ONLY
+    const cmpOff = compareCuttingModes(f197.program, {
+      safeCutEnabled: true,
+      remnantMode: REMNANT_MODES.OFF,
+    });
+    for (const mode of [REMNANT_MODES.SMART, REMNANT_MODES.REMNANT_ONLY]) {
+      const cmpOn = compareCuttingModes(f197.program, {
+        safeCutEnabled: true,
+        remnantMode: mode,
+        maxY: 1200,
+      });
+      expect(cmpOn.comparisonRows).toHaveLength(2);
+      const origRow = cmpOn.comparisonRows[0];
+      const optRow = cmpOn.comparisonRows[1];
+      expect(origRow.metrics.totalDistance).toBeGreaterThan(cmpOff.comparisonRows[0].metrics.totalDistance);
+      expect(optRow.metrics.totalDistance).toBeGreaterThan(cmpOff.comparisonRows[1].metrics.totalDistance);
+      expect(optRow.metrics.totalDistance).toBeLessThan(origRow.metrics.totalDistance);
+      expect(optRow.totalDiffPercent).toBeLessThan(0);
+      expect(cmpOn.optimized.remnantTravelMetrics.cutDistance).toBeGreaterThan(0);
+      expect(cmpOn.optimized.remnantTravelMetrics.pierceCount).toBeGreaterThan(0);
+    }
+
+    // 16617.CNC
+    const f16617 = loadAdjusted('16617.CNC');
+    const plan16617 = computeRemnantPlan(f16617.validation, {
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: 1200,
+    });
+    expect(plan16617.reliefContours.length).toBeGreaterThanOrEqual(2);
+    expect(plan16617.reliefIntrusionCount).toBe(0);
+    assertLFramePreserved(
+      plan16617.reliefContours,
+      plan16617.scanBounds.partsMinX,
+      plan16617.scanBounds.partsMinY,
+    );
+
+    const opt16617 = optimizeCuttingPath(f16617.program, {
+      mode: OPTIMIZE_MODES.OPTIMAL,
+      safeCutEnabled: true,
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: 1200,
+    });
+    assertNonDecreasingPartMinX(opt16617.program.contours);
+    assertFullRipCutAtEnd(opt16617.program.contours, 5996.7, 0, 1204);
+    assertNoOutOfSheetPierceAtTop(opt16617.program.contours, 1200);
+    assertValidSeYoungOutput(generateSeYoungCnc(opt16617.program));
   });
 });

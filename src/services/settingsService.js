@@ -11,12 +11,14 @@ export const DEFAULT_WORKSHOP_SETTINGS = Object.freeze({
   maxY: CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
   actualSheetWidthMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.ACTUAL_SHEET_WIDTH_DEFAULT_MM,
   edgeSeekOffsetY: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.EDGE_SEEK_OFFSET_Y_MM,
+  edgeSeekOffsetX: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.EDGE_SEEK_OFFSET_X_MM,
   overcutMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.OVERCUT_MM,
   clampYToZero: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.CLAMP_Y_TO_ZERO,
-  remnantMinYMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RECT_Y_MM,
-  remnantMinXMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RECT_X_MM,
+  clampXToZero: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.CLAMP_X_TO_ZERO,
+  remnantMinShortMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_SHORT_EDGE_MM,
+  remnantMinLongMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_LONG_EDGE_MM,
   remnantClearanceMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.CLEARANCE_MM,
-  skeletonChopStepMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.CHOP_STEP_MM,
+  topFramePitchMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_DEFAULT_MM,
   remnantMaxSegmentLengthMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MAX_SEGMENT_LENGTH_MM,
   microJointMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.DEFAULT_MM,
   smallPartMaxXMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_MAX_X_MM,
@@ -33,6 +35,21 @@ function toSafeNumber(value, fallback, minVal, maxVal) {
 
 export function sanitizeWorkshopSettings(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
+  const minShort = toSafeNumber(
+    src.remnantMinShortMm ?? src.remnantMinYMm,
+    DEFAULT_WORKSHOP_SETTINGS.remnantMinShortMm,
+    40,
+    1200,
+  );
+  const minLong = Math.max(
+    minShort,
+    toSafeNumber(
+      src.remnantMinLongMm ?? src.remnantMinXMm,
+      DEFAULT_WORKSHOP_SETTINGS.remnantMinLongMm,
+      100,
+      3000,
+    ),
+  );
   return {
     maxY: toSafeNumber(src.maxY, DEFAULT_WORKSHOP_SETTINGS.maxY, 100, 3000),
     actualSheetWidthMm: toSafeNumber(
@@ -47,34 +64,34 @@ export function sanitizeWorkshopSettings(raw = {}) {
       0,
       30,
     ),
+    edgeSeekOffsetX: toSafeNumber(
+      src.edgeSeekOffsetX,
+      DEFAULT_WORKSHOP_SETTINGS.edgeSeekOffsetX,
+      0,
+      30,
+    ),
     overcutMm: toSafeNumber(src.overcutMm, DEFAULT_WORKSHOP_SETTINGS.overcutMm, 0, 20),
     clampYToZero:
       typeof src.clampYToZero === 'boolean'
         ? src.clampYToZero
         : DEFAULT_WORKSHOP_SETTINGS.clampYToZero,
-    remnantMinYMm: toSafeNumber(
-      src.remnantMinYMm,
-      DEFAULT_WORKSHOP_SETTINGS.remnantMinYMm,
-      40,
-      1200,
-    ),
-    remnantMinXMm: toSafeNumber(
-      src.remnantMinXMm,
-      DEFAULT_WORKSHOP_SETTINGS.remnantMinXMm,
-      100,
-      3000,
-    ),
+    clampXToZero:
+      typeof src.clampXToZero === 'boolean'
+        ? src.clampXToZero
+        : DEFAULT_WORKSHOP_SETTINGS.clampXToZero,
+    remnantMinShortMm: minShort,
+    remnantMinLongMm: minLong,
     remnantClearanceMm: toSafeNumber(
       src.remnantClearanceMm,
       DEFAULT_WORKSHOP_SETTINGS.remnantClearanceMm,
       CNC_GUARDRAILS.MIN_REMNANT_GAP_MM,
       50,
     ),
-    skeletonChopStepMm: toSafeNumber(
-      src.skeletonChopStepMm,
-      DEFAULT_WORKSHOP_SETTINGS.skeletonChopStepMm,
-      100,
-      1500,
+    topFramePitchMm: toSafeNumber(
+      src.topFramePitchMm,
+      DEFAULT_WORKSHOP_SETTINGS.topFramePitchMm,
+      CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_MIN_MM,
+      CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_MAX_MM,
     ),
     remnantMaxSegmentLengthMm: toSafeNumber(
       src.remnantMaxSegmentLengthMm,

@@ -8,8 +8,6 @@ export const CNC_GUARDRAILS = Object.freeze({
   SEYOUNG_DECIMALS: 1,
   /** Khe hở tối thiểu với vùng tôn thừa (mm). */
   MIN_REMNANT_GAP_MM: 4,
-  /** Bước băm xương tiêu chuẩn (mm). */
-  SKELETON_CHOP_MM: 500,
   /** Chế độ tối ưu đường cắt duy nhất (so sánh trực tiếp với Tệp gốc). */
   CUT_MODES: Object.freeze([
     {
@@ -69,51 +67,52 @@ export const CNC_GUARDRAILS = Object.freeze({
   DEFAULT_MAX_Y_MM: 1200,
   /** Giới hạn chốt phụ trục X mặc định (mm). */
   DEFAULT_MAX_X_MM: 6100,
-  /** Thông số mặc định cho bù đường cắt đứt cuối tấm theo lùi mép căn tấm (luôn cắt trọn vẹn). */
+  /** Thông số mặc định cho bù đường cắt đứt cuối tấm & căn biên X/Y (luôn cắt trọn vẹn). */
   RIP_CUT_DEFAULTS: Object.freeze({
     ACTUAL_SHEET_WIDTH_MIN_MM: 1203,
     ACTUAL_SHEET_WIDTH_MAX_MM: 1206,
     ACTUAL_SHEET_WIDTH_DEFAULT_MM: 1205,
     EDGE_SEEK_OFFSET_Y_MM: 2,
+    EDGE_SEEK_OFFSET_X_MM: 2,
     OVERCUT_MM: 1,
     CLAMP_Y_TO_ZERO: true,
+    CLAMP_X_TO_ZERO: true,
     ALWAYS_FULL_CUT: true,
   }),
-  /** Các chế độ xử lý tôn thừa & băm xương phế liệu 2 tầng. */
+  /** 3 chế độ xử lý tôn thừa & bảo toàn khung chữ L (Lát 3C-2). */
   REMNANT_MODES: Object.freeze([
     {
       id: 'off',
       shortLabel: 'Tắt',
-      label: 'Chỉ cắt phôi, không khoanh tôn thừa hay băm xương',
+      label: 'Chỉ cắt phôi, không khoanh tôn thừa hay xẻ khung',
     },
     {
-      id: 'rectangle',
-      shortLabel: 'Chế độ 1: Khoanh chữ nhật + Băm xương',
-      label: 'Tầng 1 khoanh chữ nhật lớn nhất (X ≥ 500, Y ≥ 100 mm, chia đoạn ≤ 3000 mm); Tầng 2 tự băm xương dải rác 500 mm',
+      id: 'smart',
+      shortLabel: 'Tự động thông minh',
+      label:
+        'Tự nhận diện 3 dạng tôn thừa (chữ nhật, đường chéo sạch, trong lỗ 0 mm) & bảo toàn khung chữ L (giữ liền Trái/Dưới, mở khung Trên)',
     },
     {
-      id: 'contour_follow',
-      shortLabel: 'Chế độ 2: Bám biên giãn thực + Băm xương',
-      label: 'Tầng 1 cắt bám biên giãn thực cách chi tiết ≥ 4 mm (đường thẳng, chéo, cung tròn); Tầng 2 tự băm xương dải rác 500 mm',
-    },
-    {
-      id: 'skeleton_chop',
-      shortLabel: 'Chế độ 3: Chỉ băm xương 500mm',
-      label: 'Băm nhỏ toàn bộ dải xương phế liệu theo bước 500 mm từ sát mép chi tiết ra khung biên tôn thực tế',
+      id: 'remnant_only',
+      shortLabel: 'Chỉ khoanh tôn thừa',
+      label:
+        'Chỉ giữ tôn thừa đạt ngưỡng cạnh ngắn × cạnh dài (chữ nhật, đường chéo sạch, trong lỗ), không xẻ khung phế liệu',
     },
   ]),
-  /** Thông số mặc định cho xử lý Tôn thừa & Băm xương 2 tầng (mặc định Tắt khi mới nạp tệp). */
+  /** Thông số mặc định cho xử lý Tôn thừa & Bảo toàn Khung chữ L (mặc định Tắt khi mới nạp tệp). */
   REMNANT_DEFAULTS: Object.freeze({
     MODE: 'off',
     CLEARANCE_MM: 4,
-    MIN_RECT_X_MM: 500,
-    MIN_RECT_Y_MM: 100,
-    MIN_RECT_WIDTH_MM: 500,
-    MIN_RECT_HEIGHT_MM: 100,
+    MIN_SHORT_EDGE_MM: 100,
+    MIN_LONG_EDGE_MM: 500,
     MAX_SEGMENT_LENGTH_MM: 3000,
-    CHOP_STEP_MM: 500,
-    ROUND_CORNERS: true,
-    ROUND_RADIUS_MM: 12,
+    TOP_FRAME_PITCH_MIN_MM: 1200,
+    TOP_FRAME_PITCH_MAX_MM: 1500,
+    TOP_FRAME_PITCH_DEFAULT_MM: 1500,
+    MIN_RELIEF_CUT_MM: 30,
+    RELIEF_PART_STANDOFF_MM: 0.4,
+    HEAVY_POCKET_MIN_AREA_MM2: 80000,
+    SMALL_GRID_PART_RATIO: 0.7,
   }),
 });
 

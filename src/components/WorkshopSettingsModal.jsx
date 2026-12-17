@@ -58,7 +58,7 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
           <div>
             <h2>Cài đặt xưởng</h2>
             <p className="modal-subtitle">
-              Lưu tự động trên trình duyệt — áp dụng chung cho kiểm định khổ tôn, tôn thừa &amp; băm xương và Gap giữ phôi
+              Lưu tự động trên trình duyệt — áp dụng chung cho khổ tôn, tôn thừa &amp; bảo toàn khung chữ L và Gap giữ phôi
             </p>
           </div>
           <button
@@ -73,9 +73,9 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
 
         <form onSubmit={handleSubmit} className="workshop-modal-form">
           <div className="workshop-modal-body">
-            {/* Nhóm 1: Khổ tôn & Đường cắt đứt cuối tấm */}
+            {/* Nhóm 1: Khổ tôn, Căn tấm & Đường cắt đứt cuối tấm */}
             <fieldset className="modal-group">
-              <legend>1. Khổ tôn &amp; Đường cắt đứt cuối tấm (luôn cắt trọn vẹn)</legend>
+              <legend>1. Khổ tôn, Căn tấm &amp; Đường cắt đứt cuối tấm (luôn cắt trọn vẹn)</legend>
               <div className="modal-grid-2">
                 <div className="param-field">
                   <label htmlFor="ws-max-y">Khổ tôn chuẩn trục Y (mm)</label>
@@ -116,6 +116,18 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                   />
                 </div>
                 <div className="param-field">
+                  <label htmlFor="ws-edge-seek-x">Lùi mép căn tấm trục X (mm)</label>
+                  <input
+                    id="ws-edge-seek-x"
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    max="30"
+                    value={draft.edgeSeekOffsetX}
+                    onChange={updateNum('edgeSeekOffsetX')}
+                  />
+                </div>
+                <div className="param-field">
                   <label htmlFor="ws-overcut">Cắt lố mỗi đầu (mm)</label>
                   <input
                     id="ws-overcut"
@@ -139,34 +151,45 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                 />
                 <span>Khóa tọa độ Y ≥ 0 (tránh vượt giới hạn hành trình âm)</span>
               </label>
+              <label className="toggle-field" htmlFor="ws-clamp-x">
+                <input
+                  id="ws-clamp-x"
+                  type="checkbox"
+                  checked={draft.clampXToZero}
+                  onChange={(e) =>
+                    setDraft((prev) => ({ ...prev, clampXToZero: e.target.checked }))
+                  }
+                />
+                <span>Khóa tọa độ X ≥ 0 (tắt để cho phép cắt lố mép đầu tấm X &lt; 0)</span>
+              </label>
             </fieldset>
 
-            {/* Nhóm 2: Tôn thừa & Băm xương 2 tầng */}
+            {/* Nhóm 2: Tôn thừa & Bảo toàn Khung chữ L */}
             <fieldset className="modal-group">
-              <legend>2. Tôn thừa &amp; Băm xương 2 tầng</legend>
+              <legend>2. Tôn thừa &amp; Bảo toàn Khung chữ L</legend>
               <div className="modal-grid-2">
                 <div className="param-field">
-                  <label htmlFor="ws-rem-y">Ngưỡng giữ tôn thừa tối thiểu Y (mm)</label>
+                  <label htmlFor="ws-rem-short">Ngưỡng cạnh ngắn tối thiểu (mm)</label>
                   <input
-                    id="ws-rem-y"
+                    id="ws-rem-short"
                     type="number"
                     step="10"
                     min="40"
                     max="1200"
-                    value={draft.remnantMinYMm}
-                    onChange={updateNum('remnantMinYMm')}
+                    value={draft.remnantMinShortMm}
+                    onChange={updateNum('remnantMinShortMm')}
                   />
                 </div>
                 <div className="param-field">
-                  <label htmlFor="ws-rem-x">Ngưỡng giữ tôn thừa tối thiểu X (mm)</label>
+                  <label htmlFor="ws-rem-long">Ngưỡng cạnh dài tối thiểu (mm)</label>
                   <input
-                    id="ws-rem-x"
+                    id="ws-rem-long"
                     type="number"
                     step="50"
                     min="100"
                     max="3000"
-                    value={draft.remnantMinXMm}
-                    onChange={updateNum('remnantMinXMm')}
+                    value={draft.remnantMinLongMm}
+                    onChange={updateNum('remnantMinLongMm')}
                   />
                 </div>
                 <div className="param-field">
@@ -184,15 +207,17 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                   />
                 </div>
                 <div className="param-field">
-                  <label htmlFor="ws-chop-step">Bước băm xương tiêu chuẩn (mm)</label>
+                  <label htmlFor="ws-top-pitch">
+                    Nhịp chia khung trên (mm) <span className="hint-inline">1200–1500</span>
+                  </label>
                   <input
-                    id="ws-chop-step"
+                    id="ws-top-pitch"
                     type="number"
                     step="50"
-                    min="100"
-                    max="1500"
-                    value={draft.skeletonChopStepMm}
-                    onChange={updateNum('skeletonChopStepMm')}
+                    min={CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_MIN_MM}
+                    max={CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_MAX_MM}
+                    value={draft.topFramePitchMm}
+                    onChange={updateNum('topFramePitchMm')}
                   />
                 </div>
                 <div className="param-field">
@@ -209,7 +234,7 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                 </div>
               </div>
               <p className="field-note">
-                Vùng dư nhỏ hơn ngưỡng Y/X hoặc không vuông sẽ tự động được băm xương từ sát mép chi tiết ra đúng khung biên tôn thực tế.
+                Tự giữ tôn thừa đạt ngưỡng Cạnh ngắn × Cạnh dài (chữ nhật, đường chéo sạch, trong lỗ 0 mm cắt) và bảo toàn khung chữ L (giữ liền viền Trái &amp; Dưới, mở khung Trên).
               </p>
             </fieldset>
 

@@ -168,7 +168,7 @@ function drawOriginMarker(ctx, p00) {
 }
 
 /**
- * Vẽ lớp phủ Tôn thừa & Băm xương (dùng chung cho Bản vẽ 2D và chế độ "Tôn thừa sau lấy phôi").
+ * Vẽ lớp phủ Tôn thừa (3 dạng: Chữ nhật / Đường chéo sạch / Trong lỗ 0 mm) & Bảo toàn Khung chữ L.
  */
 function drawRemnantOverlayLayer(
   ctx,
@@ -182,8 +182,8 @@ function drawRemnantOverlayLayer(
 
   ctx.save();
 
-  // 1. Tô mảng tôn thừa giữ lại (Chế độ 1: Hình chữ nhật; Chế độ 2: Đa giác bám biên gấp khúc)
-  if (remnantPlan.effectiveMode === REMNANT_MODES.RECTANGLE && remnantPlan.rects?.length > 0) {
+  // 1a. Dạng (1): Khoanh chữ nhật (hỗ trợ kéo thả 4 cạnh ở cả 2 chế độ Tự động thông minh & Chỉ khoanh tôn thừa)
+  if (remnantPlan.rects?.length > 0) {
     remnantPlan.rects.forEach((rect, idx) => {
       const pBL = worldToScreen(rect.x1, rect.y1);
       const pTR = worldToScreen(rect.x2, rect.y2);
@@ -197,7 +197,6 @@ function drawRemnantOverlayLayer(
         : 'rgba(16, 185, 129, 0.16)';
       ctx.fillRect(x, y, w, h);
 
-      // Vân sọc xanh ngọc nhẹ trên chế độ Tôn thừa sau lấy phôi để phân biệt rõ với phần xương rác xám
       if (isRemnantView && w > 12 && h > 12) {
         ctx.save();
         ctx.beginPath();
@@ -214,12 +213,10 @@ function drawRemnantOverlayLayer(
         ctx.restore();
       }
 
-      // Viền khung chữ nhật tôn thừa
       ctx.strokeStyle = '#10b981';
       ctx.lineWidth = isRemnantView ? 2.4 : 1.9;
       ctx.strokeRect(x, y, w, h);
 
-      // Highlight cạnh đang hover hoặc đang kéo thả chỉnh kích thước
       const highlightKey =
         activeDragEdge?.rectId === rect.id
           ? activeDragEdge.edgeKey
@@ -248,7 +245,6 @@ function drawRemnantOverlayLayer(
         ctx.restore();
       }
 
-      // Vẽ 4 tay nắm kéo chỉnh 4 cạnh (màu xanh ngọc sáng viền trắng)
       if (w > 22 && h > 22) {
         const handles = [
           { key: 'x1', hx: x, hy: y + h / 2, hw: 6, hh: 18 },
@@ -268,7 +264,6 @@ function drawRemnantOverlayLayer(
         }
       }
 
-      // Nhãn kích thước mảng tôn thừa ở giữa hình chữ nhật
       if (w > 56 && h > 26) {
         const label = `Tôn thừa #${idx + 1}: ${rect.width.toFixed(0)} × ${rect.height.toFixed(0)} mm`;
         const sub = `${rect.areaM2.toFixed(2)} m² · khe ${rect.minClearanceMm.toFixed(1)} mm`;
@@ -303,47 +298,109 @@ function drawRemnantOverlayLayer(
         }
       }
     });
-  } else if (
-    remnantPlan.effectiveMode === REMNANT_MODES.CONTOUR_FOLLOW &&
-    remnantPlan.polygons?.length > 0
-  ) {
-    remnantPlan.polygons.forEach((poly, idx) => {
-      if (!poly.points?.length) return;
+  }
+
+  // 1b. Dạng (2): Cắt 1 đường chéo sạch (mảng tam giác/vát lớn giáp biên)
+  if (remnantPlan.diagonalRemnants?.length > 0) {
+    remnantPlan.diagonalRemnants.forEach((diag, idx) => {
+      if (!diag.points?.length) return;
       ctx.beginPath();
-      const p0 = worldToScreen(poly.points[0].x, poly.points[0].y);
+      const p0 = worldToScreen(diag.points[0].x, diag.points[0].y);
       ctx.moveTo(p0.sx, p0.sy);
-      for (let i = 1; i < poly.points.length; i += 1) {
-        const pi = worldToScreen(poly.points[i].x, poly.points[i].y);
+      let sumX = p0.sx;
+      let sumY = p0.sy;
+      for (let i = 1; i < diag.points.length; i += 1) {
+        const pi = worldToScreen(diag.points[i].x, diag.points[i].y);
         ctx.lineTo(pi.sx, pi.sy);
+        sumX += pi.sx;
+        sumY += pi.sy;
       }
       ctx.closePath();
       ctx.fillStyle = isRemnantView
         ? 'rgba(16, 185, 129, 0.34)'
-        : 'rgba(16, 185, 129, 0.16)';
+        : 'rgba(16, 185, 129, 0.17)';
       ctx.fill();
       ctx.strokeStyle = '#10b981';
-      ctx.lineWidth = 2.2;
+      ctx.lineWidth = 1.8;
       ctx.stroke();
 
-      if (poly.bounds) {
-        const pBL = worldToScreen(poly.bounds.x1, poly.bounds.y1);
-        const pTR = worldToScreen(poly.bounds.x2, poly.bounds.y2);
-        const cx = (pBL.sx + pTR.sx) / 2;
-        const cy = (pBL.sy + pTR.sy) / 2;
-        const label = `Tôn thừa bám biên #${idx + 1} · ${poly.areaM2.toFixed(2)} m²`;
+      const cx = sumX / diag.points.length;
+      const cy = sumY / diag.points.length;
+      const label = `Tôn thừa chéo #${idx + 1}: ${diag.areaM2.toFixed(2)} m²`;
+      const sub = `1 nhát · khe ${diag.minClearanceMm.toFixed(1)} mm`;
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      const tw = Math.max(ctx.measureText(label).width, ctx.measureText(sub).width);
+      ctx.fillStyle = 'rgba(6, 28, 24, 0.88)';
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.8)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(cx - tw / 2 - 8, cy - 17, tw + 16, 34, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#a7f3d0';
+      ctx.fillText(label, cx, cy - 6);
+      ctx.fillStyle = '#6ee7b7';
+      ctx.font = '10px system-ui, sans-serif';
+      ctx.fillText(sub, cx, cy + 8);
+    });
+  }
+
+  // 1c. Dạng (3): Tôn thừa trong lỗ (0 mm cắt thêm — tô xanh + nhãn Dài × Rộng)
+  if (remnantPlan.inHoleRemnants?.length > 0) {
+    remnantPlan.inHoleRemnants.forEach((hRem) => {
+      const pBL = worldToScreen(hRem.x1, hRem.y1);
+      const pTR = worldToScreen(hRem.x2, hRem.y2);
+      const x = Math.min(pBL.sx, pTR.sx);
+      const y = Math.min(pBL.sy, pTR.sy);
+      const w = Math.abs(pTR.sx - pBL.sx);
+      const h = Math.abs(pBL.sy - pTR.sy);
+
+      ctx.fillStyle = isRemnantView
+        ? 'rgba(20, 184, 166, 0.36)'
+        : 'rgba(20, 184, 166, 0.20)';
+      ctx.fillRect(x, y, w, h);
+
+      ctx.save();
+      ctx.strokeStyle = '#2dd4bf';
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([5, 4]);
+      ctx.strokeRect(x, y, w, h);
+      ctx.restore();
+
+      if (w > 46 && h > 24) {
+        const label = `${hRem.width.toFixed(0)} × ${hRem.height.toFixed(0)} mm`;
+        const sub = `Trong lỗ · ${hRem.areaM2.toFixed(2)} m² (0 mm cắt)`;
         ctx.font = 'bold 11px system-ui, sans-serif';
-        const tw = ctx.measureText(label).width;
-        ctx.fillStyle = 'rgba(6, 28, 24, 0.86)';
-        ctx.strokeStyle = 'rgba(52, 211, 153, 0.75)';
+        const tw1 = ctx.measureText(label).width;
+        ctx.font = '10px system-ui, sans-serif';
+        const tw2 = ctx.measureText(sub).width;
+        const boxW = Math.min(w - 8, Math.max(tw1, tw2) + 14);
+        const boxH = h > 42 ? 32 : 20;
+        const bx = x + (w - boxW) / 2;
+        const by = y + (h - boxH) / 2;
+
+        ctx.fillStyle = 'rgba(4, 47, 46, 0.88)';
+        ctx.strokeStyle = 'rgba(45, 212, 191, 0.8)';
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.roundRect(cx - tw / 2 - 8, cy - 11, tw + 16, 22, 5);
+        ctx.roundRect(bx, by, boxW, boxH, 5);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = '#a7f3d0';
+
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(label, cx, cy);
+        ctx.fillStyle = '#99f6e4';
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        if (boxH >= 30) {
+          ctx.fillText(label, x + w / 2, by + 10, boxW - 8);
+          ctx.fillStyle = '#5eead4';
+          ctx.font = '10px system-ui, sans-serif';
+          ctx.fillText(sub, x + w / 2, by + 23, boxW - 8);
+        } else {
+          ctx.fillText(label, x + w / 2, by + 10, boxW - 6);
+        }
       }
     });
   }
@@ -365,10 +422,10 @@ function drawRemnantOverlayLayer(
     ctx.restore();
   }
 
-  // 3. Đường cắt tách tôn thừa Tầng 1 (xanh ngọc — hỗ trợ cả thẳng, chéo, cung G02/G03)
+  // 3. Đường cắt tách tôn thừa Tầng 1 (xanh ngọc — đường ngăn chữ nhật hoặc 1 đường chéo sạch)
   if (remnantPlan.remnantContours?.length > 0) {
-    ctx.strokeStyle = isRemnantView ? '#34d399' : 'rgba(52, 211, 153, 0.85)';
-    ctx.lineWidth = isRemnantView ? 2.5 : 2.0;
+    ctx.strokeStyle = isRemnantView ? '#34d399' : 'rgba(52, 211, 153, 0.9)';
+    ctx.lineWidth = isRemnantView ? 2.6 : 2.1;
     for (const c of remnantPlan.remnantContours) {
       ctx.beginPath();
       traceContourPath(ctx, c, worldToScreen);
@@ -376,14 +433,18 @@ function drawRemnantOverlayLayer(
     }
   }
 
-  // 4. Đường băm xương Tầng 2 (tím hồng sáng — cắt sát mép chi tiết ra đúng khung biên tôn thực tế)
-  if (remnantPlan.chopContours?.length > 0) {
-    ctx.strokeStyle = isRemnantView ? '#e879f9' : 'rgba(232, 121, 249, 0.8)';
-    ctx.lineWidth = isRemnantView ? 2.5 : 1.9;
-    for (const c of remnantPlan.chopContours) {
+  // 4. Đường xẻ bảo toàn Khung chữ L (tím hồng sáng — cắt từ trong ra ngoài)
+  if (remnantPlan.reliefContours?.length > 0) {
+    const color = isRemnantView ? '#e879f9' : 'rgba(232, 121, 249, 0.88)';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = isRemnantView ? 2.5 : 2.0;
+    for (const c of remnantPlan.reliefContours) {
       ctx.beginPath();
       traceContourPath(ctx, c, worldToScreen);
       ctx.stroke();
+      const sA = worldToScreen(c.startPoint.x, c.startPoint.y);
+      const sB = worldToScreen(c.endPoint.x, c.endPoint.y);
+      drawArrowHead(ctx, sA, sB, color, 6.5);
     }
   }
 
@@ -392,10 +453,10 @@ function drawRemnantOverlayLayer(
 
 /**
  * Vẽ chế độ "Tôn thừa sau lấy phôi":
- * - Tô phần tấm tôn thực tế còn lại sau khi đục rỗng toàn bộ các chi tiết đã lấy phôi.
- * - Đồng bộ hiển thị 2 tầng (Tầng 1: mảng tôn thừa giữ lại + 4 tay nắm; Tầng 2: nhát băm xương 500 mm
- *   đục chẻ xuyên tới đúng khung biên tôn thực tế), mạch Cắt nối cầu, đường cắt đứt cuối tấm trọn vẹn
- *   và chấm đỏ Gap giữ phôi.
+ * - Tô phần tấm tôn thực tế còn lại sau khi đục rỗng phôi theo đúng quy tắc chẵn-lẻ đa tầng
+ *   (Cấp 0 đục phôi -> Lỗ Cấp 1 giữ tôn thừa trong lỗ -> Phôi Cấp 2 đục phôi con).
+ * - Đồng bộ hiển thị 3 dạng tôn thừa, đường xẻ bảo toàn Khung chữ L, mạch Cắt nối cầu,
+ *   đường cắt đứt cuối tấm trọn vẹn và chấm đỏ Gap giữ phôi.
  */
 function drawRemnantSkeletonLayer(
   ctx,
@@ -435,9 +496,13 @@ function drawRemnantSkeletonLayer(
   const rectW = pTR.sx - pBL.sx;
   const rectH = pBL.sy - pTR.sy;
 
+  const paintSteelFill = (targetCtx) => {
+    targetCtx.fillStyle = 'rgba(100, 116, 139, 0.68)';
+    targetCtx.fillRect(left, top, rectW, rectH);
+  };
+
   // 1. Phủ nền tấm tôn nguyên bản màu thép sáng + vân gạch chéo theo khung biên tôn thực tế
-  rCtx.fillStyle = 'rgba(100, 116, 139, 0.68)';
-  rCtx.fillRect(left, top, rectW, rectH);
+  paintSteelFill(rCtx);
 
   rCtx.save();
   rCtx.beginPath();
@@ -454,15 +519,30 @@ function drawRemnantSkeletonLayer(
   rCtx.stroke();
   rCtx.restore();
 
-  // 2. Đục rỗng toàn bộ các chi tiết đã lấy phôi khỏi tấm tôn
-  rCtx.globalCompositeOperation = 'destination-out';
-  rCtx.fillStyle = '#000000';
-  for (const part of validation.parts) {
-    rCtx.beginPath();
-    traceContourPath(rCtx, part.contour, worldToScreen);
-    rCtx.closePath();
-    rCtx.fill();
+  // 2. Đục rỗng phôi theo đúng quy tắc chẵn-lẻ đa tầng (Cấp 0 đục -> Cấp 1 lỗ đắp lại -> Cấp 2 đục)
+  const layeredItems = (validation.classifiedContours || [])
+    .filter((item) => item.role === 'part' || item.role === 'hole')
+    .sort((a, b) => (a.nestingLevel ?? 0) - (b.nestingLevel ?? 0));
+
+  for (const item of layeredItems) {
+    if (item.role === 'part') {
+      rCtx.globalCompositeOperation = 'destination-out';
+      rCtx.fillStyle = '#000000';
+      rCtx.beginPath();
+      traceContourPath(rCtx, item.contour, worldToScreen);
+      rCtx.closePath();
+      rCtx.fill();
+    } else if (item.role === 'hole') {
+      rCtx.globalCompositeOperation = 'source-over';
+      rCtx.fillStyle = 'rgba(100, 116, 139, 0.68)';
+      rCtx.beginPath();
+      traceContourPath(rCtx, item.contour, worldToScreen);
+      rCtx.closePath();
+      rCtx.fill();
+    }
   }
+
+  rCtx.globalCompositeOperation = 'destination-out';
 
   // Đục khe mảnh dọc theo các đường Cắt nối cầu
   if (Array.isArray(bridges) && bridges.length > 0) {
@@ -478,11 +558,11 @@ function drawRemnantSkeletonLayer(
     rCtx.stroke();
   }
 
-  // Đục khe mảnh dọc theo TẤT CẢ các đường băm xương Tầng 2 (từ sát mép chi tiết ra khung biên tôn thực tế)
-  if (remnantPlan?.chopContours?.length > 0) {
+  // Đục khe mảnh dọc theo các đường xẻ Khung chữ L
+  if (remnantPlan?.reliefContours?.length > 0) {
     rCtx.strokeStyle = '#000000';
     rCtx.lineWidth = 3.0;
-    for (const c of remnantPlan.chopContours) {
+    for (const c of remnantPlan.reliefContours) {
       rCtx.beginPath();
       traceContourPath(rCtx, c, worldToScreen);
       rCtx.stroke();
@@ -509,7 +589,7 @@ function drawRemnantSkeletonLayer(
     ctx.stroke();
   }
 
-  // 4. Vẽ lớp Tôn thừa & Băm xương 2 tầng đồng bộ trên lớp tôn thừa sau lấy phôi
+  // 4. Vẽ lớp Tôn thừa & Khung chữ L đồng bộ trên lớp tôn thừa sau lấy phôi
   drawRemnantOverlayLayer(
     ctx,
     remnantPlan,
@@ -803,13 +883,13 @@ export function CadCanvasPanel({
   }, [sheet?.id, size.width > 0 && size.height > 0]);
 
   /**
-   * Kiểm tra chuột có đang trỏ vào 1 trong 4 cạnh của khung chữ nhật tôn thừa (Chế độ 1) không.
+   * Kiểm tra chuột có đang trỏ vào 1 trong 4 cạnh của khung chữ nhật tôn thừa không.
    */
   const hitTestRemnantRectEdge = useCallback(
     (sx, sy) => {
       if (
         !remnantPlan ||
-        remnantPlan.effectiveMode !== REMNANT_MODES.RECTANGLE ||
+        remnantPlan.effectiveMode === REMNANT_MODES.OFF ||
         !remnantPlan.rects?.length ||
         sx <= RULER_LEFT ||
         sy <= RULER_TOP
@@ -967,7 +1047,7 @@ export function CadCanvasPanel({
     ctx.stroke();
 
     if (showRemnantView) {
-      // CHẾ ĐỘ XEM "TÔN THỪA SAU LẤY PHÔI" (đồng bộ trực tiếp cả 3 chế độ Tôn thừa & Băm xương)
+      // CHẾ ĐỘ XEM "TÔN THỪA SAU LẤY PHÔI" (đồng bộ 3 dạng tôn thừa & Bảo toàn Khung chữ L)
       drawRemnantSkeletonLayer(
         ctx,
         W,
@@ -1013,7 +1093,7 @@ export function CadCanvasPanel({
         Math.max(RULER_TOP + 14, pMax.sy - 6),
       );
 
-      // Lớp nền Tôn thừa & Băm xương (3 chế độ + tay nắm kéo chỉnh 4 cạnh ở Chế độ 1)
+      // Lớp nền Tôn thừa & Bảo toàn Khung chữ L (kèm tay nắm kéo chỉnh 4 cạnh)
       drawRemnantOverlayLayer(
         ctx,
         remnantPlan,
@@ -1384,7 +1464,11 @@ export function CadCanvasPanel({
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
-    if (e.button === 0 && remnantPlan?.effectiveMode === REMNANT_MODES.RECTANGLE) {
+    if (
+      e.button === 0 &&
+      remnantPlan?.effectiveMode !== REMNANT_MODES.OFF &&
+      remnantPlan?.rects?.length > 0
+    ) {
       const edgeHit = hitTestRemnantRectEdge(sx, sy);
       if (edgeHit) {
         rectDragRef.current = {
@@ -1591,13 +1675,23 @@ export function CadCanvasPanel({
         ? ` · Có ${bridges.length} mạch Cắt nối cầu chẻ khung xương`
         : ' · Khung xương tôn thừa liền mảnh (đang tắt xử lý tôn thừa)';
     }
-    if (remnantPlan.effectiveMode === REMNANT_MODES.RECTANGLE) {
-      return ` · Tầng 1 khoanh chữ nhật: ${remnantPlan.rects.length} mảng (${remnantPlan.totalRemnantAreaM2.toFixed(2)} m²) + Tầng 2 băm xương: ${remnantPlan.chopCount} nhát — kéo 4 cạnh xanh để chỉnh`;
+    const parts = [];
+    if (remnantPlan.polygons?.length > 0) {
+      parts.push(
+        `Tôn thừa: ${remnantPlan.polygons.length} mảng (${remnantPlan.totalRemnantAreaM2.toFixed(2)} m²)`,
+      );
     }
-    if (remnantPlan.effectiveMode === REMNANT_MODES.CONTOUR_FOLLOW) {
-      return ` · Tầng 1 bám biên giãn thực: ${remnantPlan.polygons.length} mảng (${remnantPlan.totalRemnantAreaM2.toFixed(2)} m²), khe ≥ ${remnantPlan.minRemnantClearanceMm.toFixed(1)} mm + Tầng 2 băm xương: ${remnantPlan.chopCount} nhát`;
+    if (remnantPlan.effectiveMode === REMNANT_MODES.SMART) {
+      parts.push(
+        remnantPlan.reliefCount > 0
+          ? `Khung chữ L: ${remnantPlan.reliefCount} nhát xẻ (giữ liền Trái/Dưới)`
+          : 'Khung chữ L: giữ nguyên 0 nhát xẻ',
+      );
     }
-    return ` · Băm xương thông minh: ${remnantPlan.chopCount} nhát bước ${remnantPlan.chopStepMm} mm ra biên tôn thực (Y${remnantPlan.scanBounds.actualYMin.toFixed(0)} → Y${remnantPlan.scanBounds.actualYMax.toFixed(0)})`;
+    if (remnantPlan.rects?.length > 0) {
+      parts.push('kéo 4 cạnh xanh để chỉnh');
+    }
+    return parts.length > 0 ? ` · ${parts.join(' · ')}` : ' · Chưa có vùng tôn thừa đạt ngưỡng';
   }, [remnantPlan, bridges]);
 
   return (
@@ -1620,7 +1714,7 @@ export function CadCanvasPanel({
               setContextMenu(null);
               setShowRemnantView((v) => !v);
             }}
-            title="Xem phần tôn thừa khung xương còn lại và các khung giữ tôn thừa / nhát băm xương"
+            title="Xem phần tôn thừa còn lại sau lấy phôi và các đường xẻ bảo toàn khung chữ L"
           >
             Tôn thừa sau lấy phôi
           </button>
@@ -1952,7 +2046,7 @@ export function CadCanvasPanel({
                   <i className="dot dot-remnant" /> Xương phế liệu
                 </span>
                 <span>
-                  <i className="dot dot-chop" /> Băm xương 500 mm
+                  <i className="dot dot-chop" /> Xẻ khung chữ L
                 </span>
                 <span>
                   <i className="dot dot-cavity" /> Khoang đã lấy phôi
@@ -1982,7 +2076,7 @@ export function CadCanvasPanel({
                   <i className="dot dot-remnant-keep" /> Tôn thừa giữ lại
                 </span>
                 <span>
-                  <i className="dot dot-chop" /> Băm xương 500 mm
+                  <i className="dot dot-chop" /> Xẻ khung chữ L
                 </span>
                 <span>
                   <i className="dot dot-gap" /> Gap giữ phôi

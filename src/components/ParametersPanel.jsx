@@ -9,22 +9,17 @@ const REMNANT_MODE_OPTIONS = [
   {
     id: REMNANT_MODES.OFF,
     shortLabel: 'Tắt',
-    hint: 'Chỉ cắt phôi, không khoanh tôn thừa hay băm xương',
+    hint: 'Chỉ cắt phôi, không khoanh tôn thừa hay xẻ khung',
   },
   {
-    id: REMNANT_MODES.RECTANGLE,
-    shortLabel: 'CĐ 1: Khoanh chữ nhật',
-    hint: 'Tầng 1 khoanh chữ nhật lớn nhất (X ≥ ngưỡng, Y ≥ ngưỡng) · Tầng 2 tự băm xương dải rác 500 mm',
+    id: REMNANT_MODES.SMART,
+    shortLabel: 'Tự động thông minh',
+    hint: 'Tự giữ 3 dạng tôn thừa (chữ nhật, đường chéo sạch, trong lỗ 0 mm) & bảo toàn khung chữ L (giữ liền Trái/Dưới, mở khung Trên)',
   },
   {
-    id: REMNANT_MODES.CONTOUR_FOLLOW,
-    shortLabel: 'CĐ 2: Bám biên giãn thực',
-    hint: 'Tầng 1 bám sát biên chi tiết ≥ 4 mm (thẳng, chéo, cung tròn) · Tầng 2 tự băm xương dải rác 500 mm',
-  },
-  {
-    id: REMNANT_MODES.SKELETON_CHOP,
-    shortLabel: 'CĐ 3: Chỉ băm xương 500mm',
-    hint: 'Băm nhỏ toàn bộ dải xương phế liệu từ sát mép chi tiết ra đúng khung biên tôn thực tế',
+    id: REMNANT_MODES.REMNANT_ONLY,
+    shortLabel: 'Chỉ khoanh tôn thừa',
+    hint: 'Chỉ giữ tôn thừa đạt ngưỡng cạnh ngắn × cạnh dài (chữ nhật, đường chéo sạch, trong lỗ), không xẻ khung phế liệu',
   },
 ];
 
@@ -173,19 +168,16 @@ export function ParametersPanel({
           )}
         </div>
 
-        {/* 2. Tôn thừa & Băm xương 2 tầng + Chỉ số riêng Hành trình cắt tôn thừa */}
+        {/* 2. Tôn thừa & Bảo toàn Khung chữ L + Chỉ số riêng Hành trình cắt tôn thừa */}
         <div className="param-section">
           <div className="section-head-row">
-            <p className="section-title">Tôn thừa &amp; Băm xương (2 tầng)</p>
-            {remnantPlan?.autoFallbackToChopOnly && (
-              <span className="pill-auto-chop">Tự băm toàn tấm</span>
-            )}
+            <p className="section-title">Tôn thừa &amp; Bảo toàn Khung chữ L</p>
           </div>
 
           <div
             className="remnant-mode-grid"
             role="radiogroup"
-            aria-label="Chọn chế độ tôn thừa và băm xương"
+            aria-label="Chọn chế độ xử lý tôn thừa"
           >
             {REMNANT_MODE_OPTIONS.map((opt) => {
               const isActive = currentRemnantMode === opt.id;
@@ -209,50 +201,63 @@ export function ParametersPanel({
 
           {currentRemnantMode !== REMNANT_MODES.OFF && sheet && remnantPlan && (
             <div className="remnant-summary-box">
-              {/* Tầng 1: Khoanh tôn thừa */}
+              {/* Tôn thừa giữ lại (3 dạng: Chữ nhật / Đường chéo sạch / Trong lỗ 0 mm) */}
               {remnantPlan.polygons.length > 0 ? (
                 <>
                   <div className="summary-row">
-                    <span>Tầng 1 — Tôn thừa giữ lại:</span>
+                    <span>Tôn thừa tái sử dụng:</span>
                     <strong className="text-remnant-ok">
                       {remnantPlan.polygons.length} mảng · {remnantPlan.totalRemnantAreaM2.toFixed(2)} m²
                     </strong>
                   </div>
-                  {remnantPlan.rects.length > 0 && (
-                    <div className="remnant-rect-list">
-                      {remnantPlan.rects.map((r, idx) => (
-                        <span key={r.id} className="remnant-rect-chip">
-                          Mảng {idx + 1}: {r.width.toFixed(0)} × {r.height.toFixed(0)} mm
-                        </span>
-                      ))}
+                  <div className="remnant-rect-list">
+                    {remnantPlan.rects.map((r, idx) => (
+                      <span key={r.id} className="remnant-rect-chip">
+                        Chữ nhật #{idx + 1}: {r.width.toFixed(0)} × {r.height.toFixed(0)} mm
+                      </span>
+                    ))}
+                    {(remnantPlan.diagonalRemnants || []).map((d, idx) => (
+                      <span key={d.id} className="remnant-rect-chip">
+                        Đường chéo #{idx + 1}: {d.areaM2.toFixed(2)} m² (1 nhát)
+                      </span>
+                    ))}
+                    {(remnantPlan.inHoleRemnants || []).map((h, idx) => (
+                      <span key={h.id} className="remnant-rect-chip">
+                        Trong lỗ #{idx + 1}: {h.width.toFixed(0)} × {h.height.toFixed(0)} mm (0 mm cắt)
+                      </span>
+                    ))}
+                  </div>
+                  {Number.isFinite(remnantPlan.minRemnantClearanceMm) && (
+                    <div className="summary-row">
+                      <span>Khe an toàn tới phôi:</span>
+                      <strong className="text-ok">
+                        {remnantPlan.minRemnantClearanceMm.toFixed(1)} mm (Đạt)
+                      </strong>
                     </div>
                   )}
-                  <div className="summary-row">
-                    <span>Khe an toàn tới phôi (Tầng 1):</span>
-                    <strong className="text-ok">
-                      {Number.isFinite(remnantPlan.minRemnantClearanceMm)
-                        ? `${remnantPlan.minRemnantClearanceMm.toFixed(1)} mm (Đạt)`
-                        : '—'}
-                    </strong>
-                  </div>
                 </>
               ) : (
                 <div className="summary-row">
-                  <span>Tầng 1 — Tôn thừa giữ lại:</span>
+                  <span>Tôn thừa tái sử dụng:</span>
                   <span className="text-muted">
-                    Không có vùng đạt X ≥ {params.remnantMinXMm} · Y ≥ {params.remnantMinYMm} mm
+                    Không có vùng đạt ≥ {params.remnantMinShortMm} × {params.remnantMinLongMm} mm
                   </span>
                 </div>
               )}
 
-              {/* Tầng 2: Băm xương thông minh */}
-              <div className="summary-row">
-                <span>Tầng 2 — Băm xương ({params.skeletonChopStepMm} mm):</span>
-                <strong className="text-chop">
-                  {remnantPlan.chopCount} nhát (biên Y{remnantPlan.scanBounds.actualYMin.toFixed(0)} → Y
-                  {remnantPlan.scanBounds.actualYMax.toFixed(0)})
-                </strong>
-              </div>
+              {/* Bảo toàn Khung chữ L */}
+              {currentRemnantMode === REMNANT_MODES.SMART && (
+                <div className="summary-row">
+                  <span>Bảo toàn Khung chữ L:</span>
+                  <strong className="text-chop">
+                    {remnantPlan.reliefCount > 0
+                      ? `${remnantPlan.reliefCount} nhát xẻ (giữ liền Trái/Dưới)`
+                      : remnantPlan.isDenseSmallPartGrid
+                        ? '0 nhát (giữ nguyên khung lưới nhỏ)'
+                        : '0 nhát (khung đã gọn)'}
+                  </strong>
+                </div>
+              )}
 
               {/* Chỉ số tách riêng: Hành trình cắt tôn thừa */}
               {remnantTravelMetrics && (
@@ -275,25 +280,24 @@ export function ParametersPanel({
                 </div>
               )}
 
-              {currentRemnantMode === REMNANT_MODES.RECTANGLE &&
-                remnantPlan.rects.length > 0 && (
-                  <div className="micro-joint-status">
-                    <span>
-                      {hasCustomRemnantRects
-                        ? 'Đang dùng khung tôn thừa đã kéo chỉnh tay'
-                        : 'Kéo 4 cạnh khung xanh trên bản vẽ 2D để chỉnh'}
-                    </span>
-                    {hasCustomRemnantRects && (
-                      <button
-                        type="button"
-                        className="btn-link-inline"
-                        onClick={onResetCustomRemnantRects}
-                      >
-                        Khôi phục tự động
-                      </button>
-                    )}
-                  </div>
-                )}
+              {remnantPlan.rects.length > 0 && (
+                <div className="micro-joint-status">
+                  <span>
+                    {hasCustomRemnantRects
+                      ? 'Đang dùng khung tôn thừa đã kéo chỉnh tay'
+                      : 'Kéo 4 cạnh khung xanh trên bản vẽ 2D để chỉnh'}
+                  </span>
+                  {hasCustomRemnantRects && (
+                    <button
+                      type="button"
+                      className="btn-link-inline"
+                      onClick={onResetCustomRemnantRects}
+                    >
+                      Khôi phục tự động
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -407,10 +411,10 @@ export function ParametersPanel({
           <div className="workshop-digest-grid">
             <span>Khổ chuẩn Y: <strong>{params.maxY} mm</strong></span>
             <span>Khổ thực: <strong>{params.actualSheetWidthMm} mm</strong></span>
-            <span>Lùi mép / Lố: <strong>{params.edgeSeekOffsetY} / {params.overcutMm} mm</strong></span>
-            <span>Ngưỡng tôn thừa: <strong>Y≥{params.remnantMinYMm} · X≥{params.remnantMinXMm}</strong></span>
+            <span>Lùi mép Y / X: <strong>{params.edgeSeekOffsetY} / {params.edgeSeekOffsetX} mm</strong></span>
+            <span>Ngưỡng tôn thừa: <strong>≥ {params.remnantMinShortMm} × {params.remnantMinLongMm}</strong></span>
+            <span>Nhịp khung trên: <strong>{params.topFramePitchMm} mm</strong></span>
             <span>Khe an toàn: <strong>≥ {params.remnantClearanceMm} mm</strong></span>
-            <span>Xẻ nửa cột Y: <strong>≥ {params.splitHalfMinSavingPerPierceMm} mm/điểm</strong></span>
           </div>
         </div>
 

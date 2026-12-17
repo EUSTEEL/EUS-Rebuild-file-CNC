@@ -1,13 +1,12 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { REMNANT_MODES } from '../core/index.js';
 
 const SAMPLE_FILES = ['197.CNC', '16617.CNC'];
 
 const REMNANT_BADGE_MAP = {
   [REMNANT_MODES.OFF]: 'Tắt',
-  [REMNANT_MODES.RECTANGLE]: 'Khoanh chữ nhật + Băm',
-  [REMNANT_MODES.CONTOUR_FOLLOW]: 'Bám biên thực + Băm',
-  [REMNANT_MODES.SKELETON_CHOP]: 'Chỉ băm xương 500mm',
+  [REMNANT_MODES.SMART]: 'Tự động thông minh',
+  [REMNANT_MODES.REMNANT_ONLY]: 'Chỉ khoanh tôn thừa',
 };
 
 export function SheetListPanel({
@@ -27,6 +26,15 @@ export function SheetListPanel({
 }) {
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef(null);
+  const itemRefs = useRef(new Map());
+
+  useEffect(() => {
+    if (!selectedId) return;
+    const el = itemRefs.current.get(selectedId);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, [selectedId]);
 
   const handleDragOver = (e) => {
     e.preventDefault();
@@ -60,7 +68,12 @@ export function SheetListPanel({
     <aside className="panel panel-left" aria-label="Danh sách tấm">
       <div className="panel-header">
         <h2>Danh sách tấm</h2>
-        <span className="badge">{sheets.length} tấm</span>
+        <span
+          className="badge"
+          title="Dùng phím mũi tên ↑ ↓ ← → để chuyển nhanh giữa các tấm"
+        >
+          {sheets.length} tấm
+        </span>
       </div>
 
       <div className="panel-body sheet-list-body">
@@ -88,7 +101,7 @@ export function SheetListPanel({
             onChange={handleFileChange}
           />
           <p className="dropzone-title">Kéo thả hoặc chọn tệp .CNC</p>
-          <p className="dropzone-hint">Hỗ trợ nạp nhiều tấm cắt tôn cùng lúc</p>
+          <p className="dropzone-hint">Hỗ trợ nạp nhiều tấm · Phím ↑↓←→ đổi tấm nhanh</p>
         </div>
 
         <div className="sample-bar">
@@ -143,6 +156,10 @@ export function SheetListPanel({
                 return (
                   <li
                     key={item.id}
+                    ref={(node) => {
+                      if (node) itemRefs.current.set(item.id, node);
+                      else itemRefs.current.delete(item.id);
+                    }}
                     className={`sheet-card ${isSelected ? 'sheet-card-active' : 'sheet-card-compact'}`}
                     onClick={() => onSelectSheet(item.id)}
                   >

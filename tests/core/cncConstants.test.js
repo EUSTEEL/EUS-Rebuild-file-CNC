@@ -5,7 +5,10 @@ describe('CNC_GUARDRAILS (Đợt 0 — Rào chắn bất biến)', () => {
   it('khóa đúng các hằng số kỹ thuật cốt lõi', () => {
     expect(CNC_GUARDRAILS.SEYOUNG_DECIMALS).toBe(1);
     expect(CNC_GUARDRAILS.MIN_REMNANT_GAP_MM).toBeGreaterThanOrEqual(4);
-    expect(CNC_GUARDRAILS.SKELETON_CHOP_MM).toBe(500);
+    expect(CNC_GUARDRAILS.REMNANT_MODES.map((m) => m.id)).toEqual(['off', 'smart', 'remnant_only']);
+    expect(CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_SHORT_EDGE_MM).toBe(100);
+    expect(CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_LONG_EDGE_MM).toBe(500);
+    expect(CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_DEFAULT_MM).toBe(1500);
     expect(CNC_GUARDRAILS.CUT_MODES).toHaveLength(1);
     expect(CNC_GUARDRAILS.CUT_MODES[0].id).toBe('optimal');
     expect(CNC_GUARDRAILS.HOLE_CUT_MODES).toHaveLength(3);

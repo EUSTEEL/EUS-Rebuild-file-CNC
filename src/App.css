@@ -1089,11 +1089,11 @@ body,
   color: var(--text-muted);
 }
 
-/* --- Đợt 3: Tôn thừa & Băm xương, Hộp thoại Đúp chuột & Xuất hàng loạt --- */
+/* --- Tôn thừa & Bảo toàn Khung chữ L, Hộp thoại Đúp chuột & Xuất hàng loạt --- */
 
 .remnant-mode-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: auto 1fr 1fr;
   gap: 6px;
 }
 
@@ -1105,7 +1105,7 @@ body,
   color: var(--text-muted);
   font-size: 11px;
   font-weight: 500;
-  text-align: left;
+  text-align: center;
   cursor: pointer;
   transition: background 0.14s, border-color 0.14s, color 0.14s;
 }

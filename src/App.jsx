@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CNC_GUARDRAILS,
   OPTIMIZE_MODES,
@@ -44,10 +44,31 @@ function createInitialParams() {
 
 let sheetSeq = 1;
 
+function buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects) {
+  return {
+    remnantMode: sheetRemnantMode,
+    maxY: params.maxY,
+    actualSheetWidthMm: params.actualSheetWidthMm,
+    edgeSeekOffsetY: params.edgeSeekOffsetY,
+    edgeSeekOffsetX: params.edgeSeekOffsetX,
+    overcutMm: params.overcutMm,
+    clampYToZero: params.clampYToZero,
+    clampXToZero: params.clampXToZero,
+    clearanceMm: params.remnantClearanceMm,
+    minShortMm: params.remnantMinShortMm,
+    minLongMm: params.remnantMinLongMm,
+    maxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
+    topFramePitchMm: params.topFramePitchMm,
+    smallPartMaxXMm: params.smallPartMaxXMm,
+    smallPartBothMaxMm: params.smallPartBothLtMm,
+    customRects: sheetCustomRects,
+  };
+}
+
 /**
  * Tính chương trình xuất thực tế cho 1 tấm và xác định có thay đổi so với Tệp gốc hay không.
  * - Khi đang ở 'original': chỉ áp dụng bù cắt đứt cuối tấm nếu người dùng đã chủ động chỉnh tay
- *   thông số cắt đứt trong Cài đặt xưởng khác với giá trị gốc của tệp (điểm #4).
+ *   thông số cắt đứt trong Cài đặt xưởng khác với giá trị gốc của tệp.
  * - Nút Tải chỉ sáng khi nội dung .CNC xuất ra thực sự khác Tệp gốc (đã lọc G00 lặp).
  */
 function resolveSheetExportState(sheetItem, ctx) {
@@ -92,20 +113,10 @@ function resolveSheetExportState(sheetItem, ctx) {
   if (selectedMode === OPTIMIZE_MODES.OPTIMAL || hasSheetOverrides) {
     const sheetRemnantPlan =
       sheetRemnantMode !== REMNANT_MODES.OFF
-        ? computeRemnantPlan(adj.program, {
-            remnantMode: sheetRemnantMode,
-            maxY: params.maxY,
-            actualSheetWidthMm: params.actualSheetWidthMm,
-            edgeSeekOffsetY: params.edgeSeekOffsetY,
-            overcutMm: params.overcutMm,
-            clampYToZero: params.clampYToZero,
-            clearanceMm: params.remnantClearanceMm,
-            minRectXMm: params.remnantMinXMm,
-            minRectYMm: params.remnantMinYMm,
-            maxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
-            chopStepMm: params.skeletonChopStepMm,
-            customRects: sheetCustomRects,
-          })
+        ? computeRemnantPlan(
+            adj.program,
+            buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects),
+          )
         : null;
 
     const opt = optimizeCuttingPath(adj.program, {
@@ -125,28 +136,16 @@ function resolveSheetExportState(sheetItem, ctx) {
     });
     finalProgram = opt.program;
   } else {
-    // Đang ở Tệp gốc không bật Gap/Bridge/CustomStart:
-    // Nếu người dùng chủ động chỉnh tay thông số cắt đứt (hoặc bật Tôn thừa) -> áp dụng ngay
     const baseProgram =
       (hasManualRipCutEdit && ripDiffersFromOriginal) || sheetRemnantMode !== REMNANT_MODES.OFF
         ? adj.program
         : sheetItem.parsed;
 
     if (sheetRemnantMode !== REMNANT_MODES.OFF) {
-      const sheetRemnantPlan = computeRemnantPlan(baseProgram, {
-        remnantMode: sheetRemnantMode,
-        maxY: params.maxY,
-        actualSheetWidthMm: params.actualSheetWidthMm,
-        edgeSeekOffsetY: params.edgeSeekOffsetY,
-        overcutMm: params.overcutMm,
-        clampYToZero: params.clampYToZero,
-        clearanceMm: params.remnantClearanceMm,
-        minRectXMm: params.remnantMinXMm,
-        minRectYMm: params.remnantMinYMm,
-        maxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
-        chopStepMm: params.skeletonChopStepMm,
-        customRects: sheetCustomRects,
-      });
+      const sheetRemnantPlan = computeRemnantPlan(
+        baseProgram,
+        buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects),
+      );
       if (sheetRemnantPlan?.cutContours?.length > 0) {
         const val = validateSheet(baseProgram, { excludeRipCutFromYCheck: true });
         const body = val.classifiedContours
@@ -291,8 +290,11 @@ export function App() {
     const ripChanged =
       saved.actualSheetWidthMm !== params.actualSheetWidthMm ||
       saved.edgeSeekOffsetY !== params.edgeSeekOffsetY ||
+      saved.edgeSeekOffsetX !== params.edgeSeekOffsetX ||
       saved.overcutMm !== params.overcutMm ||
-      saved.clampYToZero !== params.clampYToZero;
+      saved.clampYToZero !== params.clampYToZero ||
+      saved.clampXToZero !== params.clampXToZero ||
+      saved.topFramePitchMm !== params.topFramePitchMm;
     if (ripChanged) {
       setHasManualRipCutEdit(true);
     }
@@ -314,6 +316,42 @@ export function App() {
       })),
     [rawSheets, params.maxY],
   );
+
+  // Điều hướng phím mũi tên Danh sách tấm (↓/→ tấm kế, ↑/← tấm trước)
+  useEffect(() => {
+    if (isSettingsOpen || sheetsWithValidation.length <= 1) return undefined;
+    const onKeyDown = (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      const isNext = e.key === 'ArrowDown' || e.key === 'ArrowRight';
+      const isPrev = e.key === 'ArrowUp' || e.key === 'ArrowLeft';
+      if (!isNext && !isPrev) return;
+
+      const curIdx = sheetsWithValidation.findIndex((s) => s.id === selectedId);
+      if (curIdx === -1) return;
+
+      const nextIdx = isNext
+        ? Math.min(sheetsWithValidation.length - 1, curIdx + 1)
+        : Math.max(0, curIdx - 1);
+      if (nextIdx !== curIdx) {
+        e.preventDefault();
+        setSelectedId(sheetsWithValidation[nextIdx].id);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isSettingsOpen, sheetsWithValidation, selectedId]);
 
   const selectedSheet = useMemo(
     () => sheetsWithValidation.find((s) => s.id === selectedId) ?? null,
@@ -377,33 +415,14 @@ export function App() {
 
   const remnantPlan = useMemo(() => {
     if (!adjustedResult) return null;
-    return computeRemnantPlan(adjustedResult.program, {
-      remnantMode: currentRemnantMode,
-      maxY: params.maxY,
-      actualSheetWidthMm: params.actualSheetWidthMm,
-      edgeSeekOffsetY: params.edgeSeekOffsetY,
-      overcutMm: params.overcutMm,
-      clampYToZero: params.clampYToZero,
-      clearanceMm: params.remnantClearanceMm,
-      minRectXMm: params.remnantMinXMm,
-      minRectYMm: params.remnantMinYMm,
-      maxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
-      chopStepMm: params.skeletonChopStepMm,
-      customRects: currentCustomRemnantRects,
-    });
+    return computeRemnantPlan(
+      adjustedResult.program,
+      buildRemnantOptions(params, currentRemnantMode, currentCustomRemnantRects),
+    );
   }, [
     adjustedResult,
     currentRemnantMode,
-    params.maxY,
-    params.actualSheetWidthMm,
-    params.edgeSeekOffsetY,
-    params.overcutMm,
-    params.clampYToZero,
-    params.remnantClearanceMm,
-    params.remnantMinXMm,
-    params.remnantMinYMm,
-    params.remnantMaxSegmentLengthMm,
-    params.skeletonChopStepMm,
+    params,
     currentCustomRemnantRects,
   ]);
 
@@ -608,7 +627,7 @@ export function App() {
       <header className="app-header">
         <div className="app-brand">
           <h1>Tối ưu đường cắt CNC</h1>
-          <span className="phase-tag">Tối ưu tổng hợp · Tôn thừa 2 tầng · Soi lỗi CAMduct</span>
+          <span className="phase-tag">Tối ưu tổng hợp · Tôn thừa &amp; Khung chữ L · Soi lỗi CAMduct</span>
           {errorMsg && <span className="header-error">{errorMsg}</span>}
         </div>
         <div className="header-actions">
@@ -629,7 +648,7 @@ export function App() {
             type="button"
             className="btn-ghost"
             onClick={() => setIsSettingsOpen(true)}
-            title="Cài đặt tập trung khổ tôn, ngưỡng tôn thừa, khe an toàn, băm xương và Gap giữ phôi"
+            title="Cài đặt tập trung khổ tôn, ngưỡng tôn thừa, khe an toàn, khung chữ L và Gap giữ phôi"
           >
             Cài đặt xưởng
           </button>

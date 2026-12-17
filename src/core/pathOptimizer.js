@@ -2535,6 +2535,9 @@ function orderReadyExtraTasks(tasks, cursor, nextTarget) {
   if (!tasks.length) return { ordered: [], endPos: cursor };
   if (tasks.length === 1) {
     const t = cloneRemnantTask(tasks[0]);
+    if (t.preserveDirection) {
+      return { ordered: [t], endPos: t.endPoint };
+    }
     const rev = reverseRemnantTask(tasks[0]);
     const costFwd =
       dist2D(cursor, t.startPoint) + (nextTarget ? dist2D(t.endPoint, nextTarget) : 0);
@@ -2557,24 +2560,25 @@ function orderReadyExtraTasks(tasks, cursor, nextTarget) {
     for (let i = 0; i < remaining.length; i += 1) {
       const c = remaining[i];
       const lookaheadFwd = isLast && nextTarget ? dist2D(c.endPoint, nextTarget) : 0;
-      const lookaheadRev = isLast && nextTarget ? dist2D(c.startPoint, nextTarget) : 0;
-
       const scoreFwd = dist2D(pos, c.startPoint) + lookaheadFwd;
-      const scoreRev = dist2D(pos, c.endPoint) + lookaheadRev;
       if (scoreFwd < bestScore) {
         bestScore = scoreFwd;
         bestIdx = i;
         bestRev = false;
       }
-      if (scoreRev < bestScore) {
-        bestScore = scoreRev;
-        bestIdx = i;
-        bestRev = true;
+      if (!c.preserveDirection) {
+        const lookaheadRev = isLast && nextTarget ? dist2D(c.startPoint, nextTarget) : 0;
+        const scoreRev = dist2D(pos, c.endPoint) + lookaheadRev;
+        if (scoreRev < bestScore) {
+          bestScore = scoreRev;
+          bestIdx = i;
+          bestRev = true;
+        }
       }
     }
 
     const picked = remaining.splice(bestIdx, 1)[0];
-    const finalTask = bestRev ? reverseRemnantTask(picked) : picked;
+    const finalTask = bestRev && !picked.preserveDirection ? reverseRemnantTask(picked) : picked;
     ordered.push(finalTask);
     pos = finalTask.endPoint;
   }
@@ -2584,7 +2588,8 @@ function orderReadyExtraTasks(tasks, cursor, nextTarget) {
 
 /**
  * BỘ LẬP LỊCH ĐỒNG BỘ CHU TRÌNH CẮT (CUỐN CHIẾU THEO TIẾN ĐỘ TRỤC X):
- * - Chèn cắt đường băm xương & khoanh tôn thừa cuốn chiếu ngay sau chi tiết/khoang X liên quan.
+ * - Chèn cắt đường khoanh tôn thừa & xẻ bảo toàn Khung chữ L cuốn chiếu ngay sau chi tiết/khoang X liên quan.
+ * - Khóa cứng chiều cắt (preserveDirection) từ trong ra biên ngoài để tuyệt đối không đục mồi ngoài khổ tôn.
  * - Bảo toàn 100% thứ tự tương đối của mọi chi tiết (khóa Cắt An Toàn X_min không giảm).
  * - Đường cắt đứt cuối tấm luôn cắt trọn vẹn ở sau cùng.
  */
@@ -2644,7 +2649,7 @@ export function scheduleSynchronizedCycle(bodyContours, ripCutEntry, remnantPlan
       if (releaseIdx === -1) releaseIdx = 0;
     }
 
-    if (task.role === 'skeleton_chop' && releaseIdx >= 0 && base.length > 0) {
+    if (task.role === 'frame_relief' && releaseIdx >= 0 && base.length > 0) {
       const cx = task.chopX ?? task.startPoint.x;
       for (let i = releaseIdx + 1; i < base.length; i += 1) {
         const cMinX = base[i].partMinX ?? base[i].startPoint.x;
@@ -2709,12 +2714,13 @@ export function scheduleSynchronizedCycle(bodyContours, ripCutEntry, remnantPlan
           dist2D(cursor, task.startPoint) +
           (nextTarget ? dist2D(task.endPoint, nextTarget) : 0) -
           directDist;
-        const costRev =
-          dist2D(cursor, task.endPoint) +
-          (nextTarget ? dist2D(task.startPoint, nextTarget) : 0) -
-          directDist;
+        const costRev = task.preserveDirection
+          ? Number.POSITIVE_INFINITY
+          : dist2D(cursor, task.endPoint) +
+            (nextTarget ? dist2D(task.startPoint, nextTarget) : 0) -
+            directDist;
         const minDetour = Math.min(costFwd, costRev);
-        const rev = costRev < costFwd;
+        const rev = !task.preserveDirection && costRev < costFwd;
 
         if (!isForced && minDetour > MAX_OPPORTUNISTIC_DETOUR_MM) continue;
 
@@ -2732,7 +2738,10 @@ export function scheduleSynchronizedCycle(bodyContours, ripCutEntry, remnantPlan
 
       if (bestIdx !== -1) {
         const picked = pendingReady.splice(bestIdx, 1)[0];
-        const finalTask = bestRev ? reverseRemnantTask(picked) : cloneRemnantTask(picked);
+        const finalTask =
+          bestRev && !picked.preserveDirection
+            ? reverseRemnantTask(picked)
+            : cloneRemnantTask(picked);
         scheduled.push(finalTask);
         cursor = finalTask.endPoint;
         pickedAny = true;
@@ -2769,7 +2778,7 @@ function buildRemnantTravelMetrics(fullMetrics, baseMetrics, remnantPlan) {
   return {
     cutDistance,
     remnantCutDistance: round1(remnantPlan.remnantCutLengthMm || 0),
-    chopCutDistance: round1(remnantPlan.chopCutLengthMm || 0),
+    reliefCutDistance: round1(remnantPlan.reliefCutLengthMm || 0),
     addedRapidDistance,
     totalAddedDistance,
     pierceCount: remnantPlan.cutContours.length,
@@ -2860,20 +2869,26 @@ export function optimizeCuttingPath(program, options = {}) {
   };
   const baseMetrics = computeProgramMetrics(baseProgram);
 
-  // Tính hoặc dùng lại phương án Tôn thừa & Băm xương 2 tầng (nếu đang bật)
+  // Tính hoặc dùng lại phương án Tôn thừa & Bảo toàn Khung chữ L (nếu đang bật)
   const remnantMode = options.remnantMode ?? REMNANT_MODES.OFF;
   let remnantPlan = options.remnantPlan ?? null;
   if (!remnantPlan && remnantMode && remnantMode !== REMNANT_MODES.OFF) {
     remnantPlan = computeRemnantPlan(validation, {
       remnantMode,
       maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      actualSheetWidthMm: options.actualSheetWidthMm,
+      edgeSeekOffsetY: options.edgeSeekOffsetY,
+      edgeSeekOffsetX: options.edgeSeekOffsetX,
+      overcutMm: options.overcutMm,
+      clampYToZero: options.clampYToZero,
+      clampXToZero: options.clampXToZero,
       clearanceMm: options.remnantClearanceMm,
-      minRectXMm: options.remnantMinXMm ?? options.remnantMinWidthMm,
-      minRectYMm: options.remnantMinYMm ?? options.remnantMinHeightMm,
+      minShortMm: options.remnantMinShortMm ?? options.remnantMinYMm,
+      minLongMm: options.remnantMinLongMm ?? options.remnantMinXMm,
       maxSegmentLengthMm: options.remnantMaxSegmentLengthMm,
-      chopStepMm: options.skeletonChopStepMm,
-      roundCorners: options.remnantRoundCorners,
-      roundRadiusMm: options.remnantRoundRadiusMm,
+      topFramePitchMm: options.topFramePitchMm,
+      smallPartMaxXMm: options.smallPartMaxXMm,
+      smallPartBothMaxMm: options.smallPartBothMaxMm ?? options.smallPartBothLtMm,
       customRects: options.customRemnantRects,
     });
   }
@@ -2923,7 +2938,7 @@ export function optimizeCuttingPath(program, options = {}) {
 
 /**
  * So sánh 2 dòng duy nhất: Tệp gốc vs Tối Ưu.
- * Khi bật Tôn thừa/Băm xương: áp dụng cùng logic chèn cuốn chiếu vào CẢ Tệp gốc lẫn Tối Ưu
+ * Khi bật Tôn thừa / Bảo toàn Khung chữ L: áp dụng cùng logic chèn cuốn chiếu vào CẢ Tệp gốc lẫn Tối Ưu
  * để tính % So Sánh công bằng ở cả Tổng Không Tải và Tổng quãng đường, đồng thời tách riêng
  * dòng hiển thị Hành trình cắt tôn thừa (remnantTravelMetrics).
  */
@@ -2940,13 +2955,19 @@ export function compareCuttingModes(program, options = {}) {
     sharedRemnantPlan = computeRemnantPlan(origValidation, {
       remnantMode,
       maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      actualSheetWidthMm: options.actualSheetWidthMm,
+      edgeSeekOffsetY: options.edgeSeekOffsetY,
+      edgeSeekOffsetX: options.edgeSeekOffsetX,
+      overcutMm: options.overcutMm,
+      clampYToZero: options.clampYToZero,
+      clampXToZero: options.clampXToZero,
       clearanceMm: options.remnantClearanceMm,
-      minRectXMm: options.remnantMinXMm ?? options.remnantMinWidthMm,
-      minRectYMm: options.remnantMinYMm ?? options.remnantMinHeightMm,
+      minShortMm: options.remnantMinShortMm ?? options.remnantMinYMm,
+      minLongMm: options.remnantMinLongMm ?? options.remnantMinXMm,
       maxSegmentLengthMm: options.remnantMaxSegmentLengthMm,
-      chopStepMm: options.skeletonChopStepMm,
-      roundCorners: options.remnantRoundCorners,
-      roundRadiusMm: options.remnantRoundRadiusMm,
+      topFramePitchMm: options.topFramePitchMm,
+      smallPartMaxXMm: options.smallPartMaxXMm,
+      smallPartBothMaxMm: options.smallPartBothMaxMm ?? options.smallPartBothLtMm,
       customRects: options.customRemnantRects,
     });
   }

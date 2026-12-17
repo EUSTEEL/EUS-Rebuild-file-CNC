@@ -44,6 +44,7 @@ export {
 } from './pathOptimizer.js';
 export {
   REMNANT_MODES,
+  normalizeRemnantMode,
   resolveScanBounds,
   measureMinClearanceToParts,
   checkContoursIntrudeParts,
