@@ -35,7 +35,7 @@
 
 ## 4. Trạng thái các Đợt
 - **Đợt 0–3B (Hoàn thành):** Khung 3 lớp, Parser/Generator SeYoung, bù cắt đứt trọn vẹn, Bộ soi 4 lỗi CAMduct, Tôn thừa & Băm xương 2 tầng, lập lịch cuốn chiếu, `Cài đặt xưởng`, xuất `.ZIP` hàng loạt.
-- **Lát 3C-1 (Hoàn thành — đang push lên `main`):**
+- **Lát 3C-1 (Hoàn thành — `96d500f` trên `main`):**
   - Lọc `G00` trùng tọa độ liền nhau trong `cncParser.js` (xác nhận trên 7/7 tệp mẫu mới).
   - Thiết kế lại `sheetValidator.js` theo TDD (Red→Green): cây lồng phôi chẵn-lẻ đa tầng (`290.CNC` đủ `8` parts gồm `#5`, `#8` Cấp 2, `13/13` contours không rớt), ngoại lệ đường chia dấu ngã chạm 2 đầu `<= 1 mm` mọi hướng (`292.CNC`: 18 đường chia → 0 lỗi; `572.CNC`: 54 đường chia ngang+dọc → 0 lỗi) và ép cắt trước khung ngoài.
   - Đại tu `pathOptimizer.js`: gộp về 1 chế độ `Tối Ưu` duy nhất, chia cung `G02/G03` chuẩn `R < 180°` (sai số biên dạng `<= 0.03 mm` trên `R2278.9` và `R707`), chống va chạm tuyệt đối `Cắt nối cầu` (**0 va chạm** trên cả 7 tệp × 2 chế độ), 2-opt O(1) delta, xẻ nửa cột `Y` theo ngưỡng `Cài đặt xưởng` (`150 mm`/điểm), 3 chế độ cắt lỗ trổ (`Trước`/`Sau`/`Thông minh`), so sánh công bằng 2 dòng khi bật tôn thừa.
