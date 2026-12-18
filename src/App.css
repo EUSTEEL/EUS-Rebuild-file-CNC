@@ -260,6 +260,21 @@ body,
   background: rgba(59, 130, 246, 0.14);
 }
 
+.sheet-card-unsafe {
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.11);
+}
+
+.sheet-card-unsafe:hover {
+  border-color: #f59e0b;
+}
+
+.sheet-card-active.sheet-card-unsafe {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.20);
+  box-shadow: inset 3px 0 0 #f59e0b;
+}
+
 .sheet-card-compact {
   padding: 7px 10px;
 }
@@ -286,7 +301,7 @@ body,
 
 .hole-mode-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 6px;
 }
 
@@ -353,6 +368,25 @@ body,
   color: #fca5a5;
   background: rgba(239, 68, 68, 0.18);
   border: 1px solid rgba(239, 68, 68, 0.5);
+}
+
+.status-unsafe {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.22);
+  border: 1px solid rgba(245, 158, 11, 0.65);
+  white-space: nowrap;
+}
+
+.status-pending {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.16);
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  white-space: nowrap;
+}
+
+.text-unsafe-inline {
+  color: #fbbf24;
+  font-weight: 600;
 }
 
 .btn-icon-remove {
@@ -1093,8 +1127,25 @@ body,
 
 .remnant-mode-grid {
   display: grid;
-  grid-template-columns: auto 1fr 1fr;
+  grid-template-columns: 1fr 1fr;
   gap: 6px;
+}
+
+.autopilot-note-box {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #bfdbfe;
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+.autopilot-note-unsafe {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.6);
 }
 
 .btn-remnant-mode {

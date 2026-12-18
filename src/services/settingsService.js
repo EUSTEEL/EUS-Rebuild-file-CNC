@@ -25,6 +25,7 @@ export const DEFAULT_WORKSHOP_SETTINGS = Object.freeze({
   smallPartBothLtMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_MAX_MM,
   bridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
   splitHalfMinSavingPerPierceMm: CNC_GUARDRAILS.SPLIT_HALF_MIN_SAVING_PER_PIERCE_MM,
+  autoPilotUnsafeMinGainPct: CNC_GUARDRAILS.AUTO_PILOT_DEFAULTS.UNSAFE_MIN_EXTRA_GAIN_PCT,
 });
 
 function toSafeNumber(value, fallback, minVal, maxVal) {
@@ -128,6 +129,12 @@ export function sanitizeWorkshopSettings(raw = {}) {
       DEFAULT_WORKSHOP_SETTINGS.splitHalfMinSavingPerPierceMm,
       0,
       1000,
+    ),
+    autoPilotUnsafeMinGainPct: toSafeNumber(
+      src.autoPilotUnsafeMinGainPct,
+      DEFAULT_WORKSHOP_SETTINGS.autoPilotUnsafeMinGainPct,
+      0,
+      30,
     ),
   };
 }

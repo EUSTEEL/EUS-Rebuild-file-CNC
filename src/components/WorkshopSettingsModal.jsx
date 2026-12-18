@@ -234,14 +234,28 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                 </div>
               </div>
               <p className="field-note">
-                Tự giữ tôn thừa đạt ngưỡng Cạnh ngắn × Cạnh dài (chữ nhật, đường chéo sạch, trong lỗ 0 mm cắt) và bảo toàn khung chữ L (giữ liền viền Trái &amp; Dưới, mở khung Trên).
+                Tự giữ tôn thừa đạt ngưỡng Cạnh ngắn × Cạnh dài (chữ nhật, bám biên hình thang/chéo sạch, trong lỗ 0 mm cắt) và bảo toàn khung chữ L (giữ liền viền Trái &amp; Dưới, mở khung Trên, chặn xẻ khe hẹp &lt; 30 mm).
               </p>
             </fieldset>
 
-            {/* Nhóm 3: Gap giữ phôi & Cắt nối cầu */}
+            {/* Nhóm 3: Tự động tối ưu, Gap giữ phôi & Cắt nối cầu */}
             <fieldset className="modal-group">
-              <legend>3. Điều kiện Gap giữ phôi &amp; Cắt nối cầu</legend>
+              <legend>3. Tự động tối ưu, Gap giữ phôi &amp; Cắt nối cầu</legend>
               <div className="modal-grid-2">
+                <div className="param-field">
+                  <label htmlFor="ws-autopilot-unsafe">
+                    Ngưỡng giảm thêm để tự tắt Cắt An Toàn (%)
+                  </label>
+                  <input
+                    id="ws-autopilot-unsafe"
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    max="30"
+                    value={draft.autoPilotUnsafeMinGainPct}
+                    onChange={updateNum('autoPilotUnsafeMinGainPct')}
+                  />
+                </div>
                 <div className="param-field">
                   <label htmlFor="ws-gap-mm">Độ rộng Gap giữ phôi (0.5–1.0 mm)</label>
                   <input
@@ -305,6 +319,9 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                   />
                 </div>
               </div>
+              <p className="field-note">
+                Khi nạp tệp, phần mềm tự đánh giá 8 tổ hợp cắt và chỉ tự bỏ tích Cắt An Toàn nếu tổng quãng đường giảm thêm từ ngưỡng % trên trở lên.
+              </p>
             </fieldset>
           </div>
 

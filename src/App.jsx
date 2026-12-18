@@ -4,8 +4,10 @@ import {
   OPTIMIZE_MODES,
   REMNANT_MODES,
   adjustRipCut,
+  autoPilotOptimizeSheet,
   compareCuttingModes,
   computeRemnantPlan,
+  detectSmallPartIds,
   generateSeYoungCnc,
   optimizeCuttingPath,
   parseSeYoungCnc,
@@ -42,6 +44,26 @@ function createInitialParams() {
   };
 }
 
+function createInitialSheetConfig(params, validation) {
+  const smallIds = validation
+    ? detectSmallPartIds(validation.parts, {
+        maxXMm: params.smallPartMaxXMm,
+        bothMaxMm: params.smallPartBothLtMm,
+      })
+    : new Set();
+
+  return {
+    selectedMode: OPTIMIZE_MODES.OPTIMAL,
+    safeCutEnabled: CNC_GUARDRAILS.SAFE_CUT_DEFAULT,
+    holeCutMode: CNC_GUARDRAILS.HOLE_CUT_DEFAULTS.MODE,
+    bridgeCutEnabled: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.ENABLED,
+    microJointEnabled: smallIds.size > 0,
+    remnantMode: REMNANT_MODES.SMART,
+    autoPilotStatus: 'pending',
+    autoPilotSummary: null,
+  };
+}
+
 let sheetSeq = 1;
 
 function buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects) {
@@ -65,30 +87,76 @@ function buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects) {
   };
 }
 
+function runAutoPilotForSheet(sheetItem, params, sheetMicroJointOverrides, sheetCustomStarts) {
+  const adj = adjustRipCut(sheetItem.parsed, {
+    actualSheetWidthMm: params.actualSheetWidthMm,
+    edgeSeekOffsetY: params.edgeSeekOffsetY,
+    overcutMm: params.overcutMm,
+    clampYToZero: params.clampYToZero,
+  });
+
+  const res = autoPilotOptimizeSheet(adj.program, {
+    unsafeMinExtraGainPct: params.autoPilotUnsafeMinGainPct,
+    splitHalfMinSavingPerPierceMm: params.splitHalfMinSavingPerPierceMm,
+    microJointMm: params.microJointMm,
+    smallPartMaxXMm: params.smallPartMaxXMm,
+    smallPartBothMaxMm: params.smallPartBothLtMm,
+    bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
+    microJointOverrides: sheetMicroJointOverrides,
+    customStartPoints: sheetCustomStarts,
+  });
+
+  return {
+    safeCutEnabled: res.config.safeCutEnabled,
+    holeCutMode: res.config.holeCutMode,
+    bridgeCutEnabled: res.config.bridgeCutEnabled,
+    microJointEnabled: res.config.microJointEnabled,
+    autoPilotStatus: 'done',
+    autoPilotSummary: res.summary,
+  };
+}
+
 /**
- * Tính chương trình xuất thực tế cho 1 tấm và xác định có thay đổi so với Tệp gốc hay không.
- * - Khi đang ở 'original': chỉ áp dụng bù cắt đứt cuối tấm nếu người dùng đã chủ động chỉnh tay
- *   thông số cắt đứt trong Cài đặt xưởng khác với giá trị gốc của tệp.
- * - Nút Tải chỉ sáng khi nội dung .CNC xuất ra thực sự khác Tệp gốc (đã lọc G00 lặp).
+ * Tính chương trình xuất thực tế cho 1 tấm theo cấu hình riêng của tấm đó
+ * và xác định có thay đổi so với Tệp gốc hay không.
+ * - Nếu người dùng tự chỉnh tay 1 tấm về lại Tệp gốc + tắt tôn thừa/Gap/nối cầu
+ *   (và không chỉnh tay cắt đứt cuối tấm) thì hasChanges trả về false (nút Tải tự mờ).
  */
-function resolveSheetExportState(sheetItem, ctx) {
+function resolveSheetExportState(sheetItem, ctx, options = {}) {
   const {
-    selectedMode,
     params,
     hasManualRipCutEdit,
-    microJointEnabledBySheet,
+    sheetConfigsById,
     microJointOverridesBySheet,
     customStartPointsBySheet,
-    remnantModeBySheet,
     customRemnantRectsBySheet,
   } = ctx;
 
   const originalCnc = generateSeYoungCnc(sheetItem.parsed);
-  const sheetRemnantMode = remnantModeBySheet[sheetItem.id] ?? params.remnantMode;
-  const sheetMicroJointEnabled = Boolean(microJointEnabledBySheet[sheetItem.id]);
   const sheetMicroJointOverrides = microJointOverridesBySheet[sheetItem.id] ?? {};
   const sheetCustomStarts = customStartPointsBySheet[sheetItem.id] ?? {};
   const sheetCustomRects = customRemnantRectsBySheet[sheetItem.id] ?? null;
+
+  let sheetCfg =
+    sheetConfigsById[sheetItem.id] ??
+    createInitialSheetConfig(params, sheetItem.validation);
+
+  if (options.finishPendingAutoPilot && sheetCfg.autoPilotStatus === 'pending') {
+    const resolvedAuto = runAutoPilotForSheet(
+      sheetItem,
+      params,
+      sheetMicroJointOverrides,
+      sheetCustomStarts,
+    );
+    sheetCfg = { ...sheetCfg, ...resolvedAuto };
+  }
+
+  const sheetMode = sheetCfg.selectedMode ?? OPTIMIZE_MODES.OPTIMAL;
+  const sheetRemnantMode = sheetCfg.remnantMode ?? params.remnantMode;
+  const sheetMicroJointEnabled = Boolean(sheetCfg.microJointEnabled);
+  const sheetBridgeCutEnabled = Boolean(sheetCfg.bridgeCutEnabled);
+  const sheetSafeCutEnabled = sheetCfg.safeCutEnabled ?? params.safeCutEnabled;
+  const sheetHoleCutMode = sheetCfg.holeCutMode ?? params.holeCutMode;
 
   const adj = adjustRipCut(sheetItem.parsed, {
     actualSheetWidthMm: params.actualSheetWidthMm,
@@ -107,10 +175,10 @@ function resolveSheetExportState(sheetItem, ctx) {
     sheetMicroJointEnabled ||
     Object.values(sheetMicroJointOverrides).some(Boolean) ||
     Object.keys(sheetCustomStarts).length > 0 ||
-    params.bridgeCutEnabled;
+    sheetBridgeCutEnabled;
 
   let finalProgram;
-  if (selectedMode === OPTIMIZE_MODES.OPTIMAL || hasSheetOverrides) {
+  if (sheetMode === OPTIMIZE_MODES.OPTIMAL || hasSheetOverrides) {
     const sheetRemnantPlan =
       sheetRemnantMode !== REMNANT_MODES.OFF
         ? computeRemnantPlan(
@@ -121,15 +189,15 @@ function resolveSheetExportState(sheetItem, ctx) {
 
     const opt = optimizeCuttingPath(adj.program, {
       mode: OPTIMIZE_MODES.OPTIMAL,
-      safeCutEnabled: params.safeCutEnabled,
-      holeCutMode: params.holeCutMode,
+      safeCutEnabled: sheetSafeCutEnabled,
+      holeCutMode: sheetHoleCutMode,
       splitHalfMinSavingPerPierceMm: params.splitHalfMinSavingPerPierceMm,
       microJointEnabled: sheetMicroJointEnabled,
       microJointMm: params.microJointMm,
       smallPartMaxXMm: params.smallPartMaxXMm,
       smallPartBothMaxMm: params.smallPartBothLtMm,
       microJointOverrides: sheetMicroJointOverrides,
-      bridgeCutEnabled: params.bridgeCutEnabled,
+      bridgeCutEnabled: sheetBridgeCutEnabled,
       bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
       customStartPoints: sheetCustomStarts,
       remnantPlan: sheetRemnantPlan,
@@ -173,22 +241,20 @@ function resolveSheetExportState(sheetItem, ctx) {
     finalProgram,
     outputCnc,
     hasChanges: outputCnc !== originalCnc,
+    resolvedConfig: sheetCfg,
   };
 }
 
 export function App() {
   const [rawSheets, setRawSheets] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
-  // Mặc định đứng ở Tệp gốc khi mới nạp tệp (nút Tải chỉ sáng khi có thay đổi so với Tệp gốc)
-  const [selectedMode, setSelectedMode] = useState('original');
   const [params, setParams] = useState(() => createInitialParams());
   const [hasManualRipCutEdit, setHasManualRipCutEdit] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  // Công tắc Gap giữ phôi riêng theo từng file (mặc định Tắt)
-  const [microJointEnabledBySheet, setMicroJointEnabledBySheet] = useState({});
+  // Cấu hình độc lập theo từng tệp (Auto-Pilot khi nạp + cho phép chỉnh tay từng tệp)
+  const [sheetConfigsById, setSheetConfigsById] = useState({});
   const [microJointOverridesBySheet, setMicroJointOverridesBySheet] = useState({});
   const [customStartPointsBySheet, setCustomStartPointsBySheet] = useState({});
-  const [remnantModeBySheet, setRemnantModeBySheet] = useState({});
   const [customRemnantRectsBySheet, setCustomRemnantRectsBySheet] = useState({});
   const [loadingSample, setLoadingSample] = useState(null);
   const [isExportingBatch, setIsExportingBatch] = useState(false);
@@ -204,11 +270,18 @@ export function App() {
     const prepared = filesData.map((file) => {
       const key = (file.name || '').trim().toLowerCase();
       const existing = existingMap.get(key);
+      const parsed = parseSeYoungCnc(file.rawText);
+      const val = validateSheet(parsed, {
+        maxY: params.maxY,
+        maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+        excludeRipCutFromYCheck: true,
+      });
       return {
         id: existing ? existing.id : `sheet-${sheetSeq++}`,
         name: file.name,
         rawText: file.rawText,
-        parsed: parseSeYoungCnc(file.rawText),
+        parsed,
+        initialConfig: createInitialSheetConfig(params, val),
       };
     });
 
@@ -228,6 +301,14 @@ export function App() {
         } else {
           next.push(entry);
         }
+      }
+      return next;
+    });
+
+    setSheetConfigsById((prev) => {
+      const next = { ...prev };
+      for (const item of prepared) {
+        next[item.id] = item.initialConfig;
       }
       return next;
     });
@@ -278,10 +359,9 @@ export function App() {
         return copy;
       });
     };
-    cleanupSheetMap(setMicroJointEnabledBySheet);
+    cleanupSheetMap(setSheetConfigsById);
     cleanupSheetMap(setMicroJointOverridesBySheet);
     cleanupSheetMap(setCustomStartPointsBySheet);
-    cleanupSheetMap(setRemnantModeBySheet);
     cleanupSheetMap(setCustomRemnantRectsBySheet);
   };
 
@@ -298,10 +378,33 @@ export function App() {
     if (ripChanged) {
       setHasManualRipCutEdit(true);
     }
+
+    const autoPilotParamsChanged =
+      saved.autoPilotUnsafeMinGainPct !== params.autoPilotUnsafeMinGainPct ||
+      saved.smallPartMaxXMm !== params.smallPartMaxXMm ||
+      saved.smallPartBothLtMm !== params.smallPartBothLtMm ||
+      saved.bridgeMaxDistanceMm !== params.bridgeMaxDistanceMm ||
+      saved.splitHalfMinSavingPerPierceMm !== params.splitHalfMinSavingPerPierceMm;
+
     setParams((prev) => ({
       ...prev,
       ...saved,
     }));
+
+    // Nếu thay đổi ngưỡng tự động tối ưu trong Cài đặt xưởng, chạy lại Auto-Pilot cho các tấm chưa chỉnh tay
+    if (autoPilotParamsChanged) {
+      setSheetConfigsById((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const [id, cfg] of Object.entries(next)) {
+          if (cfg && cfg.autoPilotStatus === 'done') {
+            next[id] = { ...cfg, autoPilotStatus: 'pending' };
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
   };
 
   const sheetsWithValidation = useMemo(
@@ -316,6 +419,50 @@ export function App() {
       })),
     [rawSheets, params.maxY],
   );
+
+  // Hàng đợi Auto-Pilot cuốn chiếu không chặn giao diện (ưu tiên tấm đang chọn trước)
+  useEffect(() => {
+    if (!sheetsWithValidation.length) return undefined;
+
+    const selectedPending = sheetsWithValidation.find(
+      (s) => s.id === selectedId && sheetConfigsById[s.id]?.autoPilotStatus === 'pending',
+    );
+    const nextPending =
+      selectedPending ??
+      sheetsWithValidation.find(
+        (s) => sheetConfigsById[s.id]?.autoPilotStatus === 'pending',
+      );
+    if (!nextPending) return undefined;
+
+    const timer = window.setTimeout(() => {
+      const resolved = runAutoPilotForSheet(
+        nextPending,
+        params,
+        microJointOverridesBySheet[nextPending.id] ?? {},
+        customStartPointsBySheet[nextPending.id] ?? {},
+      );
+      setSheetConfigsById((prev) => {
+        const cur = prev[nextPending.id];
+        if (!cur || cur.autoPilotStatus !== 'pending') return prev;
+        return {
+          ...prev,
+          [nextPending.id]: {
+            ...cur,
+            ...resolved,
+          },
+        };
+      });
+    }, 0);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    sheetsWithValidation,
+    selectedId,
+    sheetConfigsById,
+    params,
+    microJointOverridesBySheet,
+    customStartPointsBySheet,
+  ]);
 
   // Điều hướng phím mũi tên Danh sách tấm (↓/→ tấm kế, ↑/← tấm trước)
   useEffect(() => {
@@ -358,9 +505,24 @@ export function App() {
     [sheetsWithValidation, selectedId],
   );
 
-  const currentMicroJointEnabled = selectedSheet
-    ? Boolean(microJointEnabledBySheet[selectedSheet.id])
-    : false;
+  const activeConfig = useMemo(() => {
+    if (!selectedSheet) {
+      return {
+        selectedMode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: params.safeCutEnabled,
+        holeCutMode: params.holeCutMode,
+        bridgeCutEnabled: params.bridgeCutEnabled,
+        microJointEnabled: false,
+        remnantMode: params.remnantMode,
+        autoPilotStatus: null,
+        autoPilotSummary: null,
+      };
+    }
+    return (
+      sheetConfigsById[selectedSheet.id] ??
+      createInitialSheetConfig(params, selectedSheet.validation)
+    );
+  }, [selectedSheet, sheetConfigsById, params]);
 
   const currentSheetOverrides = useMemo(
     () => (selectedSheet ? microJointOverridesBySheet[selectedSheet.id] ?? {} : {}),
@@ -371,10 +533,6 @@ export function App() {
     () => (selectedSheet ? customStartPointsBySheet[selectedSheet.id] ?? {} : {}),
     [selectedSheet, customStartPointsBySheet],
   );
-
-  const currentRemnantMode = selectedSheet
-    ? remnantModeBySheet[selectedSheet.id] ?? params.remnantMode
-    : params.remnantMode;
 
   const currentCustomRemnantRects = useMemo(
     () => (selectedSheet ? customRemnantRectsBySheet[selectedSheet.id] ?? null : null),
@@ -400,14 +558,14 @@ export function App() {
   const activeMicroJointIds = useMemo(() => {
     if (!selectedSheet) return new Set();
     return resolveActiveMicroJointIds(selectedSheet.validation, {
-      microJointEnabled: currentMicroJointEnabled,
+      microJointEnabled: activeConfig.microJointEnabled,
       smallPartMaxXMm: params.smallPartMaxXMm,
       smallPartBothMaxMm: params.smallPartBothLtMm,
       microJointOverrides: currentSheetOverrides,
     });
   }, [
     selectedSheet,
-    currentMicroJointEnabled,
+    activeConfig.microJointEnabled,
     params.smallPartMaxXMm,
     params.smallPartBothLtMm,
     currentSheetOverrides,
@@ -417,11 +575,11 @@ export function App() {
     if (!adjustedResult) return null;
     return computeRemnantPlan(
       adjustedResult.program,
-      buildRemnantOptions(params, currentRemnantMode, currentCustomRemnantRects),
+      buildRemnantOptions(params, activeConfig.remnantMode, currentCustomRemnantRects),
     );
   }, [
     adjustedResult,
-    currentRemnantMode,
+    activeConfig.remnantMode,
     params,
     currentCustomRemnantRects,
   ]);
@@ -429,30 +587,30 @@ export function App() {
   const comparison = useMemo(() => {
     if (!adjustedResult) return null;
     return compareCuttingModes(adjustedResult.program, {
-      safeCutEnabled: params.safeCutEnabled,
-      holeCutMode: params.holeCutMode,
+      safeCutEnabled: activeConfig.safeCutEnabled,
+      holeCutMode: activeConfig.holeCutMode,
       splitHalfMinSavingPerPierceMm: params.splitHalfMinSavingPerPierceMm,
-      microJointEnabled: currentMicroJointEnabled,
+      microJointEnabled: activeConfig.microJointEnabled,
       microJointMm: params.microJointMm,
       smallPartMaxXMm: params.smallPartMaxXMm,
       smallPartBothMaxMm: params.smallPartBothLtMm,
       microJointOverrides: currentSheetOverrides,
-      bridgeCutEnabled: params.bridgeCutEnabled,
+      bridgeCutEnabled: activeConfig.bridgeCutEnabled,
       bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
       customStartPoints: currentCustomStarts,
       remnantPlan,
     });
   }, [
     adjustedResult,
-    params.safeCutEnabled,
-    params.holeCutMode,
+    activeConfig.safeCutEnabled,
+    activeConfig.holeCutMode,
+    activeConfig.microJointEnabled,
+    activeConfig.bridgeCutEnabled,
     params.splitHalfMinSavingPerPierceMm,
-    currentMicroJointEnabled,
     params.microJointMm,
     params.smallPartMaxXMm,
     params.smallPartBothLtMm,
     currentSheetOverrides,
-    params.bridgeCutEnabled,
     params.bridgeMaxDistanceMm,
     currentCustomStarts,
     remnantPlan,
@@ -460,36 +618,32 @@ export function App() {
 
   const activePlan = useMemo(() => {
     if (!comparison) return null;
-    if (selectedMode === OPTIMIZE_MODES.OPTIMAL) {
+    if (activeConfig.selectedMode === OPTIMIZE_MODES.OPTIMAL) {
       return comparison.optimized;
     }
     return comparison.original;
-  }, [comparison, selectedMode]);
+  }, [comparison, activeConfig.selectedMode]);
 
   const activeModeLabel = useMemo(() => {
     if (!comparison) return null;
-    return selectedMode === OPTIMIZE_MODES.OPTIMAL ? 'Tối Ưu' : 'Tệp gốc';
-  }, [comparison, selectedMode]);
+    return activeConfig.selectedMode === OPTIMIZE_MODES.OPTIMAL ? 'Tối Ưu' : 'Tệp gốc';
+  }, [comparison, activeConfig.selectedMode]);
 
   const exportCtx = useMemo(
     () => ({
-      selectedMode,
       params,
       hasManualRipCutEdit,
-      microJointEnabledBySheet,
+      sheetConfigsById,
       microJointOverridesBySheet,
       customStartPointsBySheet,
-      remnantModeBySheet,
       customRemnantRectsBySheet,
     }),
     [
-      selectedMode,
       params,
       hasManualRipCutEdit,
-      microJointEnabledBySheet,
+      sheetConfigsById,
       microJointOverridesBySheet,
       customStartPointsBySheet,
-      remnantModeBySheet,
       customRemnantRectsBySheet,
     ],
   );
@@ -503,16 +657,54 @@ export function App() {
 
   const canDownloadBatch = useMemo(() => {
     if (!sheetsWithValidation.length) return false;
-    if (selectedMode === OPTIMIZE_MODES.OPTIMAL) return true;
-    return sheetsWithValidation.some((s) => resolveSheetExportState(s, exportCtx).hasChanges);
-  }, [sheetsWithValidation, selectedMode, exportCtx]);
+    if (selectedExportState?.hasChanges) return true;
+    for (const s of sheetsWithValidation) {
+      if (s.id === selectedSheet?.id) continue;
+      const cfg = sheetConfigsById[s.id];
+      const hasOv =
+        Object.values(microJointOverridesBySheet[s.id] ?? {}).some(Boolean) ||
+        Object.keys(customStartPointsBySheet[s.id] ?? {}).length > 0;
+      if (
+        !cfg ||
+        cfg.selectedMode === OPTIMIZE_MODES.OPTIMAL ||
+        cfg.remnantMode !== REMNANT_MODES.OFF ||
+        cfg.microJointEnabled ||
+        cfg.bridgeCutEnabled ||
+        hasOv
+      ) {
+        return true;
+      }
+      if (hasManualRipCutEdit && resolveSheetExportState(s, exportCtx).hasChanges) {
+        return true;
+      }
+    }
+    return false;
+  }, [
+    sheetsWithValidation,
+    selectedSheet,
+    selectedExportState,
+    sheetConfigsById,
+    microJointOverridesBySheet,
+    customStartPointsBySheet,
+    hasManualRipCutEdit,
+    exportCtx,
+  ]);
 
-  const handleToggleSheetMicroJoint = (nextEnabled) => {
+  const handleUpdateActiveSheetConfig = (patch) => {
     if (!selectedSheet) return;
-    setMicroJointEnabledBySheet((prev) => ({
-      ...prev,
-      [selectedSheet.id]: Boolean(nextEnabled),
-    }));
+    setSheetConfigsById((prev) => {
+      const cur =
+        prev[selectedSheet.id] ??
+        createInitialSheetConfig(params, selectedSheet.validation);
+      return {
+        ...prev,
+        [selectedSheet.id]: {
+          ...cur,
+          ...patch,
+          autoPilotStatus: 'manual',
+        },
+      };
+    });
   };
 
   const handleTogglePartMicroJoint = (partId) => {
@@ -563,10 +755,7 @@ export function App() {
 
   const handleSelectRemnantMode = (modeId) => {
     if (selectedSheet) {
-      setRemnantModeBySheet((prev) => ({
-        ...prev,
-        [selectedSheet.id]: modeId,
-      }));
+      handleUpdateActiveSheetConfig({ remnantMode: modeId });
       setCustomRemnantRectsBySheet((prev) => {
         if (!prev[selectedSheet.id]) return prev;
         const copy = { ...prev };
@@ -606,13 +795,23 @@ export function App() {
     setIsExportingBatch(true);
     setErrorMsg(null);
     try {
+      const resolvedUpdates = {};
       const entries = sheetsWithValidation.map((sheetItem) => {
-        const res = resolveSheetExportState(sheetItem, exportCtx);
+        const res = resolveSheetExportState(sheetItem, exportCtx, {
+          finishPendingAutoPilot: true,
+        });
+        if (sheetConfigsById[sheetItem.id]?.autoPilotStatus === 'pending') {
+          resolvedUpdates[sheetItem.id] = res.resolvedConfig;
+        }
         return {
           filename: buildRebuiltFilename(sheetItem.name),
           content: res.outputCnc,
         };
       });
+
+      if (Object.keys(resolvedUpdates).length > 0) {
+        setSheetConfigsById((prev) => ({ ...prev, ...resolvedUpdates }));
+      }
 
       await exportBatchCncZip(entries, buildBatchZipFilename(entries.length));
     } catch (err) {
@@ -627,7 +826,7 @@ export function App() {
       <header className="app-header">
         <div className="app-brand">
           <h1>Tối ưu đường cắt CNC</h1>
-          <span className="phase-tag">Tối ưu tổng hợp · Tôn thừa &amp; Khung chữ L · Soi lỗi CAMduct</span>
+          <span className="phase-tag">Tự động tối ưu · Tôn thừa &amp; Khung chữ L · Soi lỗi CAMduct</span>
           {errorMsg && <span className="header-error">{errorMsg}</span>}
         </div>
         <div className="header-actions">
@@ -648,7 +847,7 @@ export function App() {
             type="button"
             className="btn-ghost"
             onClick={() => setIsSettingsOpen(true)}
-            title="Cài đặt tập trung khổ tôn, ngưỡng tôn thừa, khe an toàn, khung chữ L và Gap giữ phôi"
+            title="Cài đặt tập trung khổ tôn, ngưỡng tôn thừa, khe an toàn, khung chữ L, ngưỡng tắt An Toàn và Gap giữ phôi"
           >
             Cài đặt xưởng
           </button>
@@ -685,8 +884,7 @@ export function App() {
         <SheetListPanel
           sheets={sheetsWithValidation}
           selectedId={selectedId}
-          remnantModeBySheet={remnantModeBySheet}
-          microJointEnabledBySheet={microJointEnabledBySheet}
+          sheetConfigsById={sheetConfigsById}
           defaultRemnantMode={params.remnantMode}
           canDownloadBatch={canDownloadBatch}
           isExportingBatch={isExportingBatch}
@@ -725,19 +923,15 @@ export function App() {
             comparison?.optimized?.remnantTravelMetrics ??
             null
           }
-          currentRemnantMode={currentRemnantMode}
+          activeConfig={activeConfig}
+          onUpdateSheetConfig={handleUpdateActiveSheetConfig}
           hasCustomRemnantRects={Boolean(currentCustomRemnantRects?.length)}
           onSelectRemnantMode={handleSelectRemnantMode}
           onResetCustomRemnantRects={handleResetCustomRemnantRects}
-          selectedMode={selectedMode}
-          onSelectMode={setSelectedMode}
-          currentMicroJointEnabled={currentMicroJointEnabled}
-          onToggleSheetMicroJoint={handleToggleSheetMicroJoint}
           activeMicroJointCount={activeMicroJointIds.size}
           hasMicroJointOverrides={Object.keys(currentSheetOverrides).length > 0}
           onResetMicroJointOverrides={handleResetMicroJointOverrides}
           params={params}
-          onChangeParams={setParams}
           onOpenWorkshopSettings={() => setIsSettingsOpen(true)}
           sheetCount={sheetsWithValidation.length}
           canDownloadSingle={canDownloadSingle}

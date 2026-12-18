@@ -25,19 +25,20 @@ import {
 
 export const REMNANT_MODES = Object.freeze({
   OFF: 'off',
+  RECT_ONLY: 'rect_only',
+  CONTOUR_EXTEND: 'contour_extend',
   SMART: 'smart',
-  REMNANT_ONLY: 'remnant_only',
 });
 
 export function normalizeRemnantMode(mode) {
   if (mode === REMNANT_MODES.OFF || !mode) return REMNANT_MODES.OFF;
-  if (mode === REMNANT_MODES.REMNANT_ONLY) return REMNANT_MODES.REMNANT_ONLY;
-  if (
-    mode === REMNANT_MODES.SMART ||
-    mode === 'rectangle' ||
-    mode === 'contour_follow' ||
-    mode === 'skeleton_chop'
-  ) {
+  if (mode === REMNANT_MODES.RECT_ONLY || mode === 'remnant_only' || mode === 'rectangle') {
+    return REMNANT_MODES.RECT_ONLY;
+  }
+  if (mode === REMNANT_MODES.CONTOUR_EXTEND || mode === 'contour_follow') {
+    return REMNANT_MODES.CONTOUR_EXTEND;
+  }
+  if (mode === REMNANT_MODES.SMART || mode === 'skeleton_chop') {
     return REMNANT_MODES.SMART;
   }
   return REMNANT_MODES.OFF;
@@ -48,8 +49,11 @@ const GRID_CELL_MM = 5;
 const SAFETY_ROUND_BUFFER_MM = 0.08;
 const RELIEF_STANDOFF_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.RELIEF_PART_STANDOFF_MM;
 const MIN_RELIEF_CUT_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RELIEF_CUT_MM;
+const MIN_RELIEF_CORRIDOR_WIDTH_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RELIEF_CORRIDOR_WIDTH_MM;
+const MIN_TOP_MEAT_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_TOP_MEAT_MM;
 const HEAVY_POCKET_MIN_AREA_MM2 = CNC_GUARDRAILS.REMNANT_DEFAULTS.HEAVY_POCKET_MIN_AREA_MM2;
 const SMALL_GRID_PART_RATIO = CNC_GUARDRAILS.REMNANT_DEFAULTS.SMALL_GRID_PART_RATIO;
+const BEVEL_EXTEND_MIN_GAIN_MM2 = CNC_GUARDRAILS.REMNANT_DEFAULTS.BEVEL_EXTEND_MIN_GAIN_MM2;
 
 function round1(value) {
   const r = Math.round(value * 10) / 10;
@@ -1832,7 +1836,812 @@ function detectRectangleRemnants(
 }
 
 // ============================================================================
-// TẦNG 2: BẢO TOÀN KHUNG CHỮ L (MẢNG ĐẶC NẶNG + MỞ KHUNG TRÊN THEO NHỊP)
+// KHOANH BÁM BIÊN SẠCH (HÌNH THANG VUÔNG / ĐA GIÁC LỒI 1-2 ĐOẠN, KHÔNG RĂNG CƯA)
+// VÀ KHỬ TRÙNG BIÊN CHUNG GIỮ NGUYÊN ĐOẠN NỐI THỪA
+// ============================================================================
+
+function computePointsBounds(points) {
+  let x1 = Number.POSITIVE_INFINITY;
+  let x2 = Number.NEGATIVE_INFINITY;
+  let y1 = Number.POSITIVE_INFINITY;
+  let y2 = Number.NEGATIVE_INFINITY;
+  for (const p of points) {
+    if (p.x < x1) x1 = p.x;
+    if (p.x > x2) x2 = p.x;
+    if (p.y < y1) y1 = p.y;
+    if (p.y > y2) y2 = p.y;
+  }
+  return { x1: round1(x1), x2: round1(x2), y1: round1(y1), y2: round1(y2) };
+}
+
+function polygonsRoughOverlap(ptsA, boundsA, ptsB, boundsB) {
+  if (
+    boundsA.x2 <= boundsB.x1 + 0.5 ||
+    boundsB.x2 <= boundsA.x1 + 0.5 ||
+    boundsA.y2 <= boundsB.y1 + 0.5 ||
+    boundsB.y2 <= boundsA.y1 + 0.5
+  ) {
+    return false;
+  }
+  // Lấy mẫu các đỉnh & điểm giữa cạnh của A trong B và ngược lại (thu vào 1.5 mm tránh chạm biên hợp lệ)
+  const checkInside = (poly1, poly2) => {
+    const cx = poly1.reduce((s, p) => s + p.x, 0) / poly1.length;
+    const cy = poly1.reduce((s, p) => s + p.y, 0) / poly1.length;
+    if (isPointInPolygon({ x: cx, y: cy }, poly2)) return true;
+    for (let i = 0; i < poly1.length; i += 1) {
+      const p = poly1[i];
+      const q = poly1[(i + 1) % poly1.length];
+      const mid = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
+      for (const probe of [p, mid]) {
+        const dx = cx - probe.x;
+        const dy = cy - probe.y;
+        const l = Math.hypot(dx, dy);
+        if (l < 1) continue;
+        const shrunk = { x: probe.x + (dx / l) * 2, y: probe.y + (dy / l) * 2 };
+        if (isPointInPolygon(shrunk, poly2)) return true;
+      }
+    }
+    return false;
+  };
+  return checkInside(ptsA, ptsB) || checkInside(ptsB, ptsA);
+}
+
+function isExtendedPolygonClean(polyPoints, polyBounds, allPartGeos, otherPolygons, clearanceMm) {
+  // 1. Mọi đoạn biên của đa giác phải cách mọi chi tiết >= clearanceMm
+  let minD = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < polyPoints.length; i += 1) {
+    const a = polyPoints[i];
+    const b = polyPoints[(i + 1) % polyPoints.length];
+    const d = minDistanceSegmentToParts(a, b, allPartGeos);
+    if (d < clearanceMm - 1e-4) return { ok: false, minClearanceMm: d };
+    if (d < minD) minD = d;
+  }
+
+  // 2. Không bao chứa bất kỳ chi tiết nào bên trong
+  for (const pg of allPartGeos) {
+    if (
+      pg.bounds.maxX < polyBounds.x1 ||
+      pg.bounds.minX > polyBounds.x2 ||
+      pg.bounds.maxY < polyBounds.y1 ||
+      pg.bounds.minY > polyBounds.y2
+    ) {
+      continue;
+    }
+    const center = {
+      x: (pg.bounds.minX + pg.bounds.maxX) / 2,
+      y: (pg.bounds.minY + pg.bounds.maxY) / 2,
+    };
+    if (isPointInPolygon(center, polyPoints)) return { ok: false, minClearanceMm: 0 };
+    for (const v of pg.polygon) {
+      if (isPointInPolygon(v, polyPoints)) return { ok: false, minClearanceMm: 0 };
+    }
+  }
+
+  // 3. Không chồng lấn mảng tôn thừa khác
+  for (const other of otherPolygons) {
+    if (polygonsRoughOverlap(polyPoints, polyBounds, other.points, other.bounds)) {
+      return { ok: false, minClearanceMm: 0 };
+    }
+  }
+
+  return { ok: true, minClearanceMm: Number(minD.toFixed(2)) };
+}
+
+/**
+ * Thử mở rộng 1 cạnh ('left' | 'right') của hình chữ nhật thành hình thang vuông sạch
+ * khi tiếp giáp cạnh vát/nghiêng của phôi (ví dụ #1 áp Part #7 và #3 áp Part #5 trên 641.CNC).
+ */
+function tryExtendRectHorizontally(
+  rect,
+  side,
+  level0PartGeos,
+  allPartGeos,
+  otherPolygons,
+  scanBounds,
+  clearanceMm,
+) {
+  const isLeft = side === 'left';
+  if (isLeft && rect.touchesLeft) return null;
+  if (!isLeft && rect.touchesRight) return null;
+
+  const y1 = rect.y1;
+  const y2 = rect.y2;
+  const height = y2 - y1;
+  if (height < 120) return null;
+
+  const edgeX = isLeft ? rect.x1 : rect.x2;
+  const searchMinX = isLeft ? Math.max(scanBounds.minX, edgeX - 700) : edgeX - 15;
+  const searchMaxX = isLeft ? edgeX + 15 : Math.min(scanBounds.maxX, edgeX + 700);
+
+  // Tìm các đoạn G01 vát nghiêng (>= 180 mm, góc 12°-78°) của phôi Cấp 0 nằm kề cạnh mở
+  const bevelSegs = [];
+  for (const pg of level0PartGeos) {
+    if (
+      pg.bounds.maxX < searchMinX - 20 ||
+      pg.bounds.minX > searchMaxX + 20 ||
+      pg.bounds.maxY < y1 - 40 ||
+      pg.bounds.minY > y2 + 40
+    ) {
+      continue;
+    }
+    for (const seg of pg.contour?.segments || []) {
+      if (seg.type !== 'G01') continue;
+      const dx = seg.to.x - seg.from.x;
+      const dy = seg.to.y - seg.from.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 180) continue;
+      const angleDeg = (Math.atan2(Math.abs(dy), Math.abs(dx)) * 180) / Math.PI;
+      if (angleDeg < 12 || angleDeg > 78) continue;
+
+      const sMinY = Math.min(seg.from.y, seg.to.y);
+      const sMaxY = Math.max(seg.from.y, seg.to.y);
+      const overlapY = Math.min(y2, sMaxY) - Math.max(y1, sMinY);
+      if (overlapY < Math.min(140, height * 0.45)) continue;
+
+      const midX = (seg.from.x + seg.to.x) / 2;
+      if (isLeft && midX > edgeX + 12) continue;
+      if (!isLeft && midX < edgeX - 12) continue;
+      bevelSegs.push({ seg, partGeo: pg, dx, dy, len });
+    }
+  }
+
+  if (bevelSegs.length === 0) return null;
+
+  // Nếu ngay phía trên/dưới hình chữ nhật có 1 mảng tôn thừa kề sát (khe hở dải mỏng <= 12 mm),
+  // thử mở rộng luôn cạnh trên/dưới chạm đúng biên mảng kề đó để triệt tiêu dải rác mỏng & khử trùng biên chung
+  const yBandCandidates = [{ yBot: y1, yTop: y2 }];
+  if (!rect.touchesTop) {
+    for (const op of otherPolygons) {
+      const ob = op.bounds;
+      if (!ob) continue;
+      const gap = ob.y1 - y2;
+      if (gap > 0.05 && gap <= 12) {
+        const xOv = Math.min(rect.x2, ob.x2) - Math.max(rect.x1, ob.x1);
+        if (xOv >= 100) {
+          yBandCandidates.push({ yBot: y1, yTop: round1(ob.y1) });
+          break;
+        }
+      }
+    }
+  }
+  if (!rect.touchesBottom) {
+    for (const op of otherPolygons) {
+      const ob = op.bounds;
+      if (!ob) continue;
+      const gap = y1 - ob.y2;
+      if (gap > 0.05 && gap <= 12) {
+        const xOv = Math.min(rect.x2, ob.x2) - Math.max(rect.x1, ob.x1);
+        if (xOv >= 100) {
+          yBandCandidates.push({ yBot: round1(ob.y2), yTop: y2 });
+          break;
+        }
+      }
+    }
+  }
+
+  let best = null;
+
+  for (const { yBot, yTop } of yBandCandidates) {
+    const yTopExt = rect.touchesTop ? scanBounds.actualYMax : yTop;
+    const yBotExt = rect.touchesBottom ? scanBounds.actualYMin : yBot;
+    const isVertSnapped = yBot !== y1 || yTop !== y2;
+    const candidates = [];
+
+    for (const { seg, partGeo, dx, dy, len } of bevelSegs) {
+      // 1. Ứng viên A: Đường thẳng song song đoạn vát dịch ra ngoài clearance + 0.12 mm
+      const ux = dx / len;
+      const uy = dy / len;
+      let nx = -uy;
+      let ny = ux;
+      if ((isLeft && nx < 0) || (!isLeft && nx > 0)) {
+        nx = -nx;
+        ny = -ny;
+      }
+
+      const offset = clearanceMm + 0.12;
+      const q = { x: seg.from.x + nx * offset, y: seg.from.y + ny * offset };
+      if (Math.abs(dy) > 1e-6) {
+        const xBot = round1(q.x + ((yBot - q.y) / dy) * dx);
+        const xTop = round1(q.x + ((yTop - q.y) / dy) * dx);
+        candidates.push({ xBot, xTop, partGeo });
+      }
+
+      // 2. Ứng viên B: Tiếp tuyến bao lồi ngoài 1 đoạn (tránh chạm góc bẻ đứng ở đầu phôi như Part #7 trên 641.CNC)
+      const calcExtremeXInBand = (bandY1, bandY2) => {
+        let ext = isLeft ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
+        for (const v of partGeo.polygon) {
+          if (v.y >= bandY1 && v.y <= bandY2) {
+            if (isLeft ? v.x > ext : v.x < ext) ext = v.x;
+          }
+        }
+        for (const yProbe of [bandY1, bandY2]) {
+          const ivs = horizontalLinePolygonXIntervals(yProbe, partGeo.polygon, partGeo.bounds);
+          for (const [a, b] of ivs) {
+            if (isLeft) ext = Math.max(ext, b);
+            else ext = Math.min(ext, a);
+          }
+        }
+        return Number.isFinite(ext) ? ext : null;
+      };
+
+      const extBot = calcExtremeXInBand(yBot - 8, yBot + 40);
+      const extTop = calcExtremeXInBand(yTop - 70, yTop + 12);
+      if (extBot !== null && extTop !== null) {
+        const pad = clearanceMm + 0.3;
+        const xBot = round1(isLeft ? extBot + pad : extBot - pad);
+        const xTop = round1(isLeft ? extTop + pad : extTop - pad);
+        candidates.push({ xBot, xTop, partGeo });
+      }
+    }
+
+    // Cho phép đỉnh chạm mép đã khép dải mỏng lùi nhẹ vào trong tối đa 25 mm theo đúng đường vát
+    const backAllowance = isVertSnapped ? 25 : 0;
+    for (const cand of candidates) {
+      let xBot = isLeft
+        ? Math.max(scanBounds.minX, Math.min(edgeX + backAllowance, cand.xBot))
+        : Math.min(scanBounds.maxX, Math.max(edgeX - backAllowance, cand.xBot));
+      let xTop = isLeft
+        ? Math.max(scanBounds.minX, Math.min(edgeX + backAllowance, cand.xTop))
+        : Math.min(scanBounds.maxX, Math.max(edgeX - backAllowance, cand.xTop));
+
+      // Phải thực sự mở rộng dạng vát (1 đầu lệch >= 40 mm so với edgeX)
+      const maxShift = isLeft ? Math.max(edgeX - xBot, edgeX - xTop) : Math.max(xBot - edgeX, xTop - edgeX);
+      if (maxShift < 40) continue;
+
+      const testAndAdjust = (xb, xt) => {
+        for (let shift = 0; shift <= 25; shift += 1) {
+          const s = isLeft ? shift : -shift;
+          const tBot = round1(isLeft ? Math.min(edgeX + backAllowance, xb + s) : Math.max(edgeX - backAllowance, xb + s));
+          const tTop = round1(isLeft ? Math.min(edgeX + backAllowance, xt + s) : Math.max(edgeX - backAllowance, xt + s));
+
+          const minW = isLeft
+            ? Math.min(rect.x2 - tBot, rect.x2 - tTop)
+            : Math.min(tBot - rect.x1, tTop - rect.x1);
+          if (minW < 100) continue;
+
+          // Kéo đầu đoạn chéo tới yBotExt / yTopExt theo đúng phương chéo để kiểm tra khi cắt lố biên thực
+          const slopeX = (tTop - tBot) / Math.max(1, yTop - yBot);
+          const xBotExt = round1(tBot + slopeX * (yBotExt - yBot));
+          const xTopExt = round1(tTop + slopeX * (yTopExt - yTop));
+
+          if (xBotExt < scanBounds.actualXMin - 0.1 || xTopExt < scanBounds.actualXMin - 0.1) continue;
+          if (xBotExt > scanBounds.maxX + 0.1 || xTopExt > scanBounds.maxX + 0.1) continue;
+
+          const cutClear = minDistanceSegmentToParts(
+            { x: xBotExt, y: yBotExt },
+            { x: xTopExt, y: yTopExt },
+            allPartGeos,
+          );
+          if (cutClear < clearanceMm) continue;
+
+          // Nếu có mở rộng dọc (snap biên chung), kiểm tra luôn cạnh ngang mới cách phôi >= clearanceMm
+          if (yTop !== y2) {
+            const topEdgeClear = minDistanceSegmentToParts(
+              { x: isLeft ? tTop : rect.x1, y: yTop },
+              { x: isLeft ? rect.x2 : tTop, y: yTop },
+              allPartGeos,
+            );
+            if (topEdgeClear < clearanceMm) continue;
+          }
+          if (yBot !== y1) {
+            const botEdgeClear = minDistanceSegmentToParts(
+              { x: isLeft ? tBot : rect.x1, y: yBot },
+              { x: isLeft ? rect.x2 : tBot, y: yBot },
+              allPartGeos,
+            );
+            if (botEdgeClear < clearanceMm) continue;
+          }
+
+          const polyPoints = isLeft
+            ? [
+                { x: tBot, y: yBot },
+                { x: rect.x2, y: yBot },
+                { x: rect.x2, y: yTop },
+                { x: tTop, y: yTop },
+              ]
+            : [
+                { x: rect.x1, y: yBot },
+                { x: tBot, y: yBot },
+                { x: tTop, y: yTop },
+                { x: rect.x1, y: yTop },
+              ];
+          const polyBounds = computePointsBounds(polyPoints);
+          const areaMm2 = polygonAreaAbs(polyPoints);
+          const gainMm2 = areaMm2 - rect.areaMm2;
+          if (gainMm2 < BEVEL_EXTEND_MIN_GAIN_MM2) return null;
+
+          const cleanCheck = isExtendedPolygonClean(
+            polyPoints,
+            polyBounds,
+            allPartGeos,
+            otherPolygons,
+            clearanceMm,
+          );
+          if (cleanCheck.ok) {
+            return {
+              side,
+              points: polyPoints,
+              bounds: polyBounds,
+              areaMm2,
+              areaM2: Number((areaMm2 / 1e6).toFixed(3)),
+              gainMm2,
+              snappedSharedEdge: isVertSnapped,
+              minClearanceMm: Math.min(cleanCheck.minClearanceMm, Number(cutClear.toFixed(2))),
+              bevelEdge: {
+                from: { x: xBotExt, y: yBotExt },
+                to: { x: xTopExt, y: yTopExt },
+              },
+              xBot: tBot,
+              xTop: tTop,
+            };
+          }
+        }
+        return null;
+      };
+
+      const ok = testAndAdjust(xBot, xTop);
+      if (
+        ok &&
+        (!best ||
+          (ok.snappedSharedEdge && !best.snappedSharedEdge) ||
+          (ok.snappedSharedEdge === best.snappedSharedEdge && ok.gainMm2 > best.gainMm2))
+      ) {
+        best = ok;
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Thu thập tập đoạn thẳng ngăn bên trong cho 1 mảng tôn thừa (chữ nhật hoặc hình thang mở rộng),
+ * tuyệt đối cấm cắt đè 4 biên ngoài.
+ */
+function buildRawBoundarySegmentsForKeepItem(item, scanBounds, maxSegmentLengthMm) {
+  const rawSegs = [];
+  const splitLines = [];
+  const segmentedRects = [];
+
+  if (item.kind === 'extended') {
+    const r = item.baseRect;
+    const yTopExt = r.touchesTop ? scanBounds.actualYMax : item.y2;
+    const yBotExt = r.touchesBottom ? scanBounds.actualYMin : item.y1;
+    const xLeftExt = r.touchesLeft ? scanBounds.actualXMin : item.x1;
+
+    const pBL = item.points[0];
+    const pBR = item.points[1];
+    const pTR = item.points[2];
+    const pTL = item.points[3];
+
+    // Cạnh dưới
+    if (!r.touchesBottom) {
+      rawSegs.push({
+        ownerId: item.id,
+        from: { x: r.touchesLeft ? xLeftExt : pBL.x, y: item.y1 },
+        to: { x: pBR.x, y: item.y1 },
+      });
+    }
+    // Cạnh trên
+    if (!r.touchesTop) {
+      rawSegs.push({
+        ownerId: item.id,
+        from: { x: r.touchesLeft ? xLeftExt : pTL.x, y: item.y2 },
+        to: { x: pTR.x, y: item.y2 },
+      });
+    }
+    // Cạnh trái (vát hoặc đứng)
+    if (!r.touchesLeft) {
+      if (item.extendedSide === 'left') {
+        rawSegs.push({
+          ownerId: item.id,
+          from: { ...item.bevelEdge.from },
+          to: { ...item.bevelEdge.to },
+        });
+      } else {
+        rawSegs.push({
+          ownerId: item.id,
+          from: { x: r.x1, y: yBotExt },
+          to: { x: r.x1, y: yTopExt },
+        });
+      }
+    }
+    // Cạnh phải (vát hoặc đứng)
+    if (!r.touchesRight) {
+      if (item.extendedSide === 'right') {
+        rawSegs.push({
+          ownerId: item.id,
+          from: { ...item.bevelEdge.from },
+          to: { ...item.bevelEdge.to },
+        });
+      } else {
+        rawSegs.push({
+          ownerId: item.id,
+          from: { x: r.x2, y: yBotExt },
+          to: { x: r.x2, y: yTopExt },
+        });
+      }
+    }
+
+    segmentedRects.push({ ...item.bounds });
+    return { rawSegs, splitLines, segmentedRects };
+  }
+
+  // Hình chữ nhật tiêu chuẩn
+  const rect = item;
+  const yTopExt = rect.touchesTop ? scanBounds.actualYMax : rect.y2;
+  const yBotExt = rect.touchesBottom ? scanBounds.actualYMin : rect.y1;
+  const xLeftExt = rect.touchesLeft ? scanBounds.actualXMin : rect.x1;
+
+  if (!rect.touchesLeft) {
+    rawSegs.push({
+      ownerId: rect.id,
+      from: { x: rect.x1, y: yBotExt },
+      to: { x: rect.x1, y: yTopExt },
+    });
+  }
+  if (!rect.touchesBottom) {
+    rawSegs.push({
+      ownerId: rect.id,
+      from: { x: xLeftExt, y: rect.y1 },
+      to: { x: rect.x2, y: rect.y1 },
+    });
+  }
+  if (!rect.touchesRight) {
+    rawSegs.push({
+      ownerId: rect.id,
+      from: { x: rect.x2, y: yBotExt },
+      to: { x: rect.x2, y: yTopExt },
+    });
+  }
+  if (!rect.touchesTop) {
+    rawSegs.push({
+      ownerId: rect.id,
+      from: { x: xLeftExt, y: rect.y2 },
+      to: { x: rect.x2, y: rect.y2 },
+    });
+  }
+
+  const xPieces = rect.width > maxSegmentLengthMm ? Math.ceil(rect.width / maxSegmentLengthMm) : 1;
+  const yPieces = rect.height > maxSegmentLengthMm ? Math.ceil(rect.height / maxSegmentLengthMm) : 1;
+  const xStops = [];
+  for (let i = 0; i <= xPieces; i += 1) xStops.push(round1(rect.x1 + (rect.width * i) / xPieces));
+  const yStops = [];
+  for (let j = 0; j <= yPieces; j += 1) yStops.push(round1(rect.y1 + (rect.height * j) / yPieces));
+
+  for (let i = 1; i < xPieces; i += 1) {
+    const sx = xStops[i];
+    splitLines.push({ from: { x: sx, y: yBotExt, z: 0 }, to: { x: sx, y: yTopExt, z: 0 } });
+  }
+  for (let j = 1; j < yPieces; j += 1) {
+    const sy = yStops[j];
+    splitLines.push({ from: { x: xLeftExt, y: sy, z: 0 }, to: { x: rect.x2, y: sy, z: 0 } });
+  }
+  for (let i = 0; i < xPieces; i += 1) {
+    for (let j = 0; j < yPieces; j += 1) {
+      segmentedRects.push({ x1: xStops[i], x2: xStops[i + 1], y1: yStops[j], y2: yStops[j + 1] });
+    }
+  }
+
+  return { rawSegs, splitLines, segmentedRects };
+}
+
+/**
+ * Khử trùng chính xác phần giao nhau của các đoạn cắt ngăn cùng phương (ngang hoặc đứng)
+ * trên biên chung giữa 2 mảng tôn thừa kề nhau:
+ * - Giữ đúng 1 đường cắt duy nhất cho phần giao nhau (ví dụ [1622.1 .. 2430.6] tại Y=1065.7 trên 641.CNC).
+ * - TUYỆT ĐỐI giữ nguyên 100% các phần thừa nằm ngoài khoảng giao (ví dụ đoạn nối [2430.6 .. 2497.2])
+ *   để mọi mảng tôn thừa đều đứt rời hoàn toàn!
+ */
+function deduplicateSharedBoundarySegments(rawSegments) {
+  const accepted = [];
+
+  const subtractInterval = (a, b, cutA, cutB) => {
+    const lo = Math.max(a, cutA);
+    const hi = Math.min(b, cutB);
+    if (hi - lo <= 0.25) return [[a, b]];
+    const parts = [];
+    if (lo - a > 0.35) parts.push([a, lo]);
+    if (b - hi > 0.35) parts.push([hi, b]);
+    return parts;
+  };
+
+  for (const seg of rawSegments) {
+    const isHoriz = Math.abs(seg.from.y - seg.to.y) <= 0.25;
+    const isVert = Math.abs(seg.from.x - seg.to.x) <= 0.25;
+
+    if (!isHoriz && !isVert) {
+      accepted.push(seg);
+      continue;
+    }
+
+    if (isHoriz) {
+      const y = round1((seg.from.y + seg.to.y) / 2);
+      let intervals = [[Math.min(seg.from.x, seg.to.x), Math.max(seg.from.x, seg.to.x)]];
+      for (const prev of accepted) {
+        if (Math.abs(prev.from.y - prev.to.y) > 0.25) continue;
+        const prevY = (prev.from.y + prev.to.y) / 2;
+        if (Math.abs(prevY - y) > 0.4) continue;
+        const pMin = Math.min(prev.from.x, prev.to.x);
+        const pMax = Math.max(prev.from.x, prev.to.x);
+        const nextIntervals = [];
+        for (const [a, b] of intervals) {
+          nextIntervals.push(...subtractInterval(a, b, pMin, pMax));
+        }
+        intervals = nextIntervals;
+        if (!intervals.length) break;
+      }
+      for (const [a, b] of intervals) {
+        if (b - a > 0.4) {
+          accepted.push({
+            ownerId: seg.ownerId,
+            from: { x: round1(a), y },
+            to: { x: round1(b), y },
+          });
+        }
+      }
+    } else {
+      const x = round1((seg.from.x + seg.to.x) / 2);
+      let intervals = [[Math.min(seg.from.y, seg.to.y), Math.max(seg.from.y, seg.to.y)]];
+      for (const prev of accepted) {
+        if (Math.abs(prev.from.x - prev.to.x) > 0.25) continue;
+        const prevX = (prev.from.x + prev.to.x) / 2;
+        if (Math.abs(prevX - x) > 0.4) continue;
+        const pMin = Math.min(prev.from.y, prev.to.y);
+        const pMax = Math.max(prev.from.y, prev.to.y);
+        const nextIntervals = [];
+        for (const [a, b] of intervals) {
+          nextIntervals.push(...subtractInterval(a, b, pMin, pMax));
+        }
+        intervals = nextIntervals;
+        if (!intervals.length) break;
+      }
+      for (const [a, b] of intervals) {
+        if (b - a > 0.4) {
+          accepted.push({
+            ownerId: seg.ownerId,
+            from: { x, y: round1(a) },
+            to: { x, y: round1(b) },
+          });
+        }
+      }
+    }
+  }
+
+  return accepted;
+}
+
+/**
+ * Ghép các đoạn ngăn đã khử trùng thành chuỗi polyline liền mạch, khóa preserveDirection
+ * từ trong tấm ra biên ngoài (tách đôi chuỗi chữ U nếu cả 2 đầu chạm biên ngoài Y > maxY).
+ */
+function chainSegmentsIntoSafeContours(segments, scanBounds, remnantKind = 'rectangle') {
+  const remaining = segments.map((s) => ({
+    ownerId: s.ownerId,
+    a: { x: round1(s.from.x), y: round1(s.from.y) },
+    b: { x: round1(s.to.x), y: round1(s.to.y) },
+  }));
+
+  const chains = [];
+  while (remaining.length > 0) {
+    const first = remaining.shift();
+    const pts = [first.a, first.b];
+    const ownerId = first.ownerId;
+    let extended = true;
+    while (extended) {
+      extended = false;
+      for (let i = 0; i < remaining.length; i += 1) {
+        const e = remaining[i];
+        if (e.ownerId !== ownerId) continue;
+        const head = pts[0];
+        const tail = pts[pts.length - 1];
+        if (dist2D(tail, e.a) < 0.6) {
+          pts.push(e.b);
+          remaining.splice(i, 1);
+          extended = true;
+          break;
+        }
+        if (dist2D(tail, e.b) < 0.6) {
+          pts.push(e.a);
+          remaining.splice(i, 1);
+          extended = true;
+          break;
+        }
+        if (dist2D(head, e.b) < 0.6) {
+          pts.unshift(e.a);
+          remaining.splice(i, 1);
+          extended = true;
+          break;
+        }
+        if (dist2D(head, e.a) < 0.6) {
+          pts.unshift(e.b);
+          remaining.splice(i, 1);
+          extended = true;
+          break;
+        }
+      }
+    }
+    chains.push({ ownerId, pts });
+  }
+
+  const contours = [];
+  for (const { ownerId, pts: rawPts } of chains) {
+    const firstOut = isPointOutsideNominalBounds(rawPts[0], scanBounds);
+    const lastOut = isPointOutsideNominalBounds(rawPts[rawPts.length - 1], scanBounds);
+
+    if (firstOut && lastOut && rawPts.length >= 3) {
+      const splitIdx = 1;
+      const leg1 = [...rawPts.slice(0, splitIdx + 1)].reverse();
+      const leg2 = rawPts.slice(splitIdx);
+      for (const leg of [leg1, leg2]) {
+        const c = makeContourFromPoints(leg, 'remnant_cut', {
+          remnantId: ownerId,
+          remnantKind,
+          preserveDirection: true,
+        });
+        if (c) contours.push(c);
+      }
+      continue;
+    }
+
+    let pts = rawPts;
+    let preserveDirection = false;
+    if (firstOut && !lastOut) {
+      pts = [...pts].reverse();
+      preserveDirection = true;
+    } else if (!firstOut && lastOut) {
+      preserveDirection = true;
+    } else if (firstOut && lastOut) {
+      if (pts[0].y > pts[pts.length - 1].y) pts = [...pts].reverse();
+      preserveDirection = true;
+    }
+
+    const c = makeContourFromPoints(pts, 'remnant_cut', {
+      remnantId: ownerId,
+      remnantKind,
+      preserveDirection,
+    });
+    if (c) contours.push(c);
+  }
+
+  return contours;
+}
+
+/**
+ * Nâng cấp tập hình chữ nhật cơ sở sang Khoanh bám biên (hình thang vuông / đa giác lồi sạch)
+ * cho chế độ CONTOUR_EXTEND và SMART, kèm khử trùng cạnh dùng chung.
+ */
+function extendRectanglesAlongBevels(
+  baseRects,
+  outerMap,
+  usedMask,
+  level0PartGeos,
+  allPartGeos,
+  diagonalPolygons,
+  scanBounds,
+  options,
+) {
+  const { clearanceMm, maxSegmentLengthMm, allowBevelExtension } = options;
+
+  const workingItems = baseRects.map((r) => ({
+    ...r,
+    kind: 'rectangle',
+    bounds: { x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2 },
+    points: [
+      { x: r.x1, y: r.y1 },
+      { x: r.x2, y: r.y1 },
+      { x: r.x2, y: r.y2 },
+      { x: r.x1, y: r.y2 },
+    ],
+  }));
+
+  if (allowBevelExtension) {
+    for (let i = 0; i < workingItems.length; i += 1) {
+      const rect = workingItems[i];
+      const otherPolys = [
+        ...diagonalPolygons,
+        ...workingItems.filter((_, idx) => idx !== i),
+      ];
+
+      let bestExt = null;
+      for (const side of ['left', 'right']) {
+        const ext = tryExtendRectHorizontally(
+          rect,
+          side,
+          level0PartGeos,
+          allPartGeos,
+          otherPolys,
+          scanBounds,
+          clearanceMm,
+        );
+        if (ext && (!bestExt || ext.gainMm2 > bestExt.gainMm2)) {
+          bestExt = ext;
+        }
+      }
+
+      if (bestExt) {
+        workingItems[i] = {
+          id: rect.id,
+          kind: 'extended',
+          baseRect: rect,
+          extendedSide: bestExt.side,
+          bevelEdge: bestExt.bevelEdge,
+          points: bestExt.points,
+          bounds: bestExt.bounds,
+          x1: bestExt.bounds.x1,
+          y1: bestExt.bounds.y1,
+          x2: bestExt.bounds.x2,
+          y2: bestExt.bounds.y2,
+          width: round1(bestExt.bounds.x2 - bestExt.bounds.x1),
+          height: round1(bestExt.bounds.y2 - bestExt.bounds.y1),
+          areaMm2: bestExt.areaMm2,
+          areaM2: bestExt.areaM2,
+          minClearanceMm: bestExt.minClearanceMm,
+          touchesLeft: rect.touchesLeft,
+          touchesRight: rect.touchesRight,
+          touchesBottom: rect.touchesBottom,
+          touchesTop: rect.touchesTop,
+        };
+
+        // Đánh dấu phần tam giác mở rộng thêm lên usedMask để Tầng 2 né 100%
+        const { cols, rows, cellMm } = outerMap;
+        const b = bestExt.bounds;
+        for (let r = 0; r < rows; r += 1) {
+          const cy = scanBounds.minY + (r + 0.5) * cellMm;
+          if (cy < b.y1 - 5 || cy > b.y2 + 5) continue;
+          for (let c = 0; c < cols; c += 1) {
+            const cx = scanBounds.minX + (c + 0.5) * cellMm;
+            if (cx < b.x1 - 5 || cx > b.x2 + 5) continue;
+            if (isPointInPolygon({ x: cx, y: cy }, bestExt.points)) {
+              usedMask[r * cols + c] = 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Tập hợp đoạn cắt từ tất cả mảng (hình chữ nhật + hình thang bám biên), khử trùng biên chung
+  const allRawSegs = [];
+  const allSplitLines = [];
+  const allSegmentedRects = [];
+
+  for (const item of workingItems) {
+    const built = buildRawBoundarySegmentsForKeepItem(item, scanBounds, maxSegmentLengthMm);
+    allRawSegs.push(...built.rawSegs);
+    allSplitLines.push(...built.splitLines);
+    allSegmentedRects.push(...built.segmentedRects);
+  }
+
+  const dedupedSegs = deduplicateSharedBoundarySegments(allRawSegs);
+  const boundaryContours = chainSegmentsIntoSafeContours(dedupedSegs, scanBounds, 'rectangle');
+
+  const splitContours = [];
+  for (const sl of allSplitLines) {
+    const firstOut = isPointOutsideNominalBounds(sl.from, scanBounds);
+    const lastOut = isPointOutsideNominalBounds(sl.to, scanBounds);
+    const pts = firstOut && !lastOut ? [sl.to, sl.from] : [sl.from, sl.to];
+    const sc = makeContourFromPoints(pts, 'remnant_split', {
+      preserveDirection: firstOut || lastOut,
+    });
+    if (sc) splitContours.push(sc);
+  }
+
+  const rects = workingItems.filter((it) => it.kind === 'rectangle');
+  const extendedPolygons = workingItems.filter((it) => it.kind === 'extended');
+
+  return {
+    rects,
+    extendedPolygons,
+    workingItems,
+    splitLines: allSplitLines,
+    segmentedRects: allSegmentedRects,
+    contours: [...boundaryContours, ...splitContours],
+  };
+}
+
+// ============================================================================
+// TẦNG 2: BẢO TOÀN KHUNG CHỮ L (MẢNG ĐẶC NẶNG + MỞ KHUNG TRÊN CHỐNG KHE HẸP)
 // ============================================================================
 
 function mergeIntervals(intervals, touchTol = 0.2) {
@@ -1961,16 +2770,111 @@ function getBlockedXIntervalsAtY(y, allPartGeos, keepPolygons, scanBounds, stand
   return mergeIntervals(blocked, 0.2);
 }
 
-function isReliefSegmentSafe(p1, p2, allPartGeos, keepPolygons) {
+/**
+ * Chống xẻ chui khe hẹp (< 30 mm giữa 2 phôi) và chống cắt khi thịt tôn nối mép trên mỏng (< 30 mm).
+ * Triệt tiêu triệt để lỗi xẻ khe hẹp 6.2 mm tại X ≈ 3648.4 trên 641.CNC và khe 4 mm trên 16617.CNC / 292.CNC.
+ */
+function isCorridorClearForRelief(p1, p2, allPartGeos, scanBounds, isTopFrameSplit = false) {
+  const isVertical = Math.abs(p1.x - p2.x) <= 0.25;
+  const isHorizontal = Math.abs(p1.y - p2.y) <= 0.25;
+
+  if (isVertical) {
+    const rx = (p1.x + p2.x) / 2;
+    const yLo = Math.min(p1.y, p2.y);
+    const yHi = Math.min(scanBounds.maxY, Math.max(p1.y, p2.y));
+
+    // Khóa 2 (chỉ cho top_frame_split): phần thịt tôn nối mép trên tại vùng rx ± 15 mm phải >= 30 mm
+    if (isTopFrameSplit) {
+      const halfWin = MIN_TOP_MEAT_MM * 0.5;
+      let localMaxPartY = 0;
+      for (const pg of allPartGeos) {
+        if (pg.bounds.maxX < rx - halfWin || pg.bounds.minX > rx + halfWin) continue;
+        // Kiểm tra giao thực tế của các cạnh phôi với dải [rx - halfWin, rx + halfWin]
+        for (const edge of pg.edges) {
+          const eMinX = Math.min(edge.a.x, edge.b.x);
+          const eMaxX = Math.max(edge.a.x, edge.b.x);
+          if (eMaxX < rx - halfWin || eMinX > rx + halfWin) continue;
+          const eMaxY = Math.max(edge.a.y, edge.b.y);
+          if (eMaxY > localMaxPartY) localMaxPartY = eMaxY;
+        }
+      }
+      if (scanBounds.maxY - localMaxPartY < MIN_TOP_MEAT_MM - 0.1) {
+        return false;
+      }
+    }
+
+    // Khóa 1: Cấm đi dọc trong khe hẹp < 30 mm giữa 2 phôi (kiểm tra dọc thân đoạn)
+    const span = yHi - yLo;
+    const steps = Math.max(3, Math.ceil(span / 10));
+    for (let i = 1; i < steps; i += 1) {
+      const y = yLo + (span * i) / steps;
+      let dLeft = Number.POSITIVE_INFINITY;
+      let dRight = Number.POSITIVE_INFINITY;
+      for (const pg of allPartGeos) {
+        if (y < pg.bounds.minY - 0.5 || y > pg.bounds.maxY + 0.5) continue;
+        const ivs = horizontalLinePolygonXIntervals(y, pg.polygon, pg.bounds);
+        for (const [a, b] of ivs) {
+          if (b <= rx + 0.2) {
+            const d = rx - b;
+            if (d < dLeft) dLeft = d;
+          } else if (a >= rx - 0.2) {
+            const d = a - rx;
+            if (d < dRight) dRight = d;
+          } else {
+            return false;
+          }
+        }
+      }
+      if (dLeft < 500 && dRight < 500 && dLeft + dRight < MIN_RELIEF_CORRIDOR_WIDTH_MM) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (isHorizontal) {
+    const ry = (p1.y + p2.y) / 2;
+    const xLo = Math.max(scanBounds.minX, Math.min(p1.x, p2.x));
+    const xHi = Math.max(p1.x, p2.x);
+    const span = xHi - xLo;
+    const steps = Math.max(3, Math.ceil(span / 10));
+    for (let i = 1; i < steps; i += 1) {
+      const x = xLo + (span * i) / steps;
+      let dBot = Number.POSITIVE_INFINITY;
+      let dTop = Number.POSITIVE_INFINITY;
+      for (const pg of allPartGeos) {
+        if (x < pg.bounds.minX - 0.5 || x > pg.bounds.maxX + 0.5) continue;
+        const ivs = verticalLinePolygonYIntervals(x, pg.polygon, pg.bounds);
+        for (const [a, b] of ivs) {
+          if (b <= ry + 0.2) {
+            const d = ry - b;
+            if (d < dBot) dBot = d;
+          } else if (a >= ry - 0.2) {
+            const d = a - ry;
+            if (d < dTop) dTop = d;
+          } else {
+            return false;
+          }
+        }
+      }
+      if (dBot < 500 && dTop < 500 && dBot + dTop < MIN_RELIEF_CORRIDOR_WIDTH_MM) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return true;
+}
+
+function isReliefSegmentSafe(p1, p2, allPartGeos, keepPolygons, scanBounds, isTopFrameSplit = false) {
   if (dist2D(p1, p2) < MIN_RELIEF_CUT_MM) return false;
-  // Kiểm tra 0 va chạm vào lòng mọi chi tiết và giữ khoảng cách tối thiểu 0.35 mm ở đầu trong
   for (const pg of allPartGeos) {
     if (doesSegmentIntrudePart(p1, p2, pg, 0.2)) return false;
   }
   const minD = minDistanceSegmentToParts(p1, p2, allPartGeos);
   if (minD < 0.3) return false;
 
-  // Không cắt vào bất kỳ mảng tôn thừa giữ lại nào
   const samples = Math.max(5, Math.ceil(dist2D(p1, p2) / 10));
   for (let i = 1; i < samples; i += 1) {
     const t = i / samples;
@@ -1979,7 +2883,8 @@ function isReliefSegmentSafe(p1, p2, allPartGeos, keepPolygons) {
       if (kp.points?.length >= 3 && isPointInPolygon(pt, kp.points)) return false;
     }
   }
-  return true;
+
+  return isCorridorClearForRelief(p1, p2, allPartGeos, scanBounds, isTopFrameSplit);
 }
 
 function buildLFrameReliefContours(
@@ -1995,7 +2900,6 @@ function buildLFrameReliefContours(
   const { topFramePitchMm, smallPartMaxXMm, smallPartBothMaxMm } = options;
   const { cols, rows, cellMm, opened } = outerMap;
 
-  // 1. Tách các túi trống còn dư sau khi đã trừ mọi vùng tôn thừa Tầng 1
   const remMask = new Uint8Array(cols * rows);
   for (let i = 0; i < remMask.length; i += 1) {
     if (opened[i] && !usedMask[i]) remMask[i] = 1;
@@ -2012,7 +2916,6 @@ function buildLFrameReliefContours(
   const reliefContours = [];
   let heavyPocketCount = 0;
 
-  // 2. Xẻ đôi các mảng tam giác/vát đặc nặng không đạt ngưỡng tôn thừa
   for (const pocket of residualPockets) {
     const pb = pocket.bounds;
     const shortDim = Math.min(pb.width, pb.height);
@@ -2023,19 +2926,16 @@ function buildLFrameReliefContours(
     heavyPocketCount += 1;
 
     if (pocket.touchesTop) {
-      // Phía Trên: xẻ đứt đôi hoàn toàn từ trong ra biên thực actualYMax (1204.0)
       let best = null;
       const xStart = Math.max(scanBounds.minX + 10, pb.x1 + 20);
       const xEnd = Math.min(scanBounds.maxX - 10, pb.x2 - 20);
       for (let x = xStart; x <= xEnd; x += 5) {
         const rx = round1(x);
         const blocked = getBlockedYIntervalsAtX(rx, allPartGeos, keepOuterPolygons, scanBounds, RELIEF_STANDOFF_MM);
-        // Tìm khoảng trống chạm actualYMax
         let yStart = scanBounds.actualYMin;
         for (const [, b] of blocked) {
           if (b < scanBounds.actualYMax - 1 && b > yStart) yStart = b;
         }
-        // Đảm bảo actualYMax không nằm trong khoảng blocked
         const topBlocked = blocked.some(([a, b]) => scanBounds.actualYMax >= a && scanBounds.actualYMax <= b);
         if (topBlocked) continue;
 
@@ -2044,7 +2944,7 @@ function buildLFrameReliefContours(
         const p2 = { x: rx, y: scanBounds.actualYMax, z: 0 };
         const len = p2.y - p1.y;
         if (len < MIN_RELIEF_CUT_MM) continue;
-        if (!isReliefSegmentSafe(p1, p2, allPartGeos, keepOuterPolygons)) continue;
+        if (!isReliefSegmentSafe(p1, p2, allPartGeos, keepOuterPolygons, scanBounds, false)) continue;
 
         const score = len - Math.abs(rx - pocket.centroid.x) * 1.1;
         if (!best || score > best.score) {
@@ -2061,7 +2961,6 @@ function buildLFrameReliefContours(
         if (c) reliefContours.push(c);
       }
     } else if (pocket.touchesBottom) {
-      // Phía Dưới: xẻ đôi giảm cứng từ trong xuống và DỪNG ĐÚNG biên xếp chi tiết partsMinY (giữ liền thanh viền Y=0)
       let best = null;
       const xStart = Math.max(scanBounds.minX + 10, pb.x1 + 20);
       const xEnd = Math.min(scanBounds.maxX - 10, pb.x2 - 20);
@@ -2082,7 +2981,7 @@ function buildLFrameReliefContours(
         const p2 = { x: rx, y: stopY, z: 0 };
         const len = p1.y - p2.y;
         if (len < MIN_RELIEF_CUT_MM) continue;
-        if (!isReliefSegmentSafe(p1, p2, allPartGeos, keepOuterPolygons)) continue;
+        if (!isReliefSegmentSafe(p1, p2, allPartGeos, keepOuterPolygons, scanBounds, false)) continue;
 
         const score = len - Math.abs(rx - pocket.centroid.x) * 1.1;
         if (!best || score > best.score) {
@@ -2099,7 +2998,6 @@ function buildLFrameReliefContours(
         if (c) reliefContours.push(c);
       }
     } else if (pocket.touchesLeft) {
-      // Phía Trái: xẻ đôi giảm cứng từ trong sang trái và DỪNG ĐÚNG biên xếp chi tiết partsMinX (giữ liền thanh viền X=0)
       let best = null;
       const yStartLim = Math.max(scanBounds.minY + 10, pb.y1 + 20);
       const yEndLim = Math.min(scanBounds.maxY - 10, pb.y2 - 20);
@@ -2120,7 +3018,7 @@ function buildLFrameReliefContours(
         const p2 = { x: stopX, y: ry, z: 0 };
         const len = p1.x - p2.x;
         if (len < MIN_RELIEF_CUT_MM) continue;
-        if (!isReliefSegmentSafe(p1, p2, allPartGeos, keepOuterPolygons)) continue;
+        if (!isReliefSegmentSafe(p1, p2, allPartGeos, keepOuterPolygons, scanBounds, false)) continue;
 
         const score = len - Math.abs(ry - pocket.centroid.y) * 1.1;
         if (!best || score > best.score) {
@@ -2139,8 +3037,6 @@ function buildLFrameReliefContours(
     }
   }
 
-  // 3. Khóa kỹ thuật #2: Bảo vệ tấm lưới phôi nhỏ (dài 5-6m hoặc ngắn)
-  // Nếu >= 70% chi tiết thuộc diện phôi nhỏ và không có mảng đặc nặng >= 0.08 m² -> giữ nguyên khung lưới ngoài
   const totalParts = validation?.parts?.length || 0;
   let smallPartCount = 0;
   for (const p of validation?.parts || []) {
@@ -2153,7 +3049,6 @@ function buildLFrameReliefContours(
   const smallPartRatio = totalParts > 0 ? smallPartCount / totalParts : 0;
   const isDenseSmallPartGrid = totalParts >= 10 && smallPartRatio >= SMALL_GRID_PART_RATIO && heavyPocketCount === 0;
 
-  // 4. Mở bung biên Trên theo nhịp chia khung trên (1200-1500 mm) nếu tấm dài > topFramePitchMm
   if (!isDenseSmallPartGrid && scanBounds.maxX > topFramePitchMm + 50) {
     const rawBreaks = [0, scanBounds.maxX];
     for (const c of [...remnantContours, ...reliefContours]) {
@@ -2194,16 +3089,14 @@ function buildLFrameReliefContours(
             if (b < scanBounds.actualYMax - 1 && b > yObstacle) yObstacle = b;
           }
 
-          // Nếu không có phôi chắn gần biên trên, chỉ cần xẻ sâu tối đa 220 mm để mở bung thanh viền trên
           const yStart = round1(Math.max(yObstacle, scanBounds.maxY - 220));
           const len = scanBounds.actualYMax - yStart;
           if (len < MIN_RELIEF_CUT_MM) continue;
 
           const p1 = { x: rx, y: yStart, z: 0 };
           const p2 = { x: rx, y: scanBounds.actualYMax, z: 0 };
-          if (!isReliefSegmentSafe(p1, p2, allPartGeos, keepOuterPolygons)) continue;
+          if (!isReliefSegmentSafe(p1, p2, allPartGeos, keepOuterPolygons, scanBounds, true)) continue;
 
-          // Đo độ thoáng ngang tới chi tiết hai bên để ưu tiên nằm giữa khe trống
           const sideClearance = minDistanceSegmentToParts(p1, p2, allPartGeos);
           const score = Math.min(sideClearance, 40) * 6 - Math.abs(rx - xTarget) * 0.45;
           if (!best || score > best.score) {
@@ -2228,7 +3121,7 @@ function buildLFrameReliefContours(
 }
 
 // ============================================================================
-// HÀM CHÍNH: computeRemnantPlan
+// HÀM CHÍNH: computeRemnantPlan (4 CHẾ ĐỘ: OFF / RECT_ONLY / CONTOUR_EXTEND / SMART)
 // ============================================================================
 
 function computeContourXSpan(contour) {
@@ -2274,9 +3167,6 @@ function attachSchedulingMetadata(contours, allPartGeos) {
   });
 }
 
-/**
- * Hàm chính tính phương án Tôn thừa & Bảo toàn Khung chữ L cho 1 tấm CNC.
- */
 export function computeRemnantPlan(programOrValidation, options = {}) {
   const defaults = CNC_GUARDRAILS.REMNANT_DEFAULTS;
   const validation =
@@ -2332,6 +3222,7 @@ export function computeRemnantPlan(programOrValidation, options = {}) {
       maxSegmentLengthMm,
       scanBounds,
       rects: [],
+      extendedPolygons: [],
       diagonalRemnants: [],
       inHoleRemnants: [],
       segmentedRects: [],
@@ -2356,7 +3247,7 @@ export function computeRemnantPlan(programOrValidation, options = {}) {
   const allPartGeos = buildPartGeometries(validation.parts);
   const level0PartGeos = allPartGeos.filter((p) => p.nestingLevel === 0);
 
-  // 1. Dạng (3): Tôn thừa trong lỗ (0 mm cắt thêm)
+  // 1. Dạng (3): Tôn thừa trong lỗ (0 mm cắt thêm — luôn bật ở cả 3 chế độ khoanh)
   const inHoleRemnants = detectInHoleRemnants(validation, minShortMm, minLongMm);
 
   // 2. Bản đồ vùng trống Lớp Ngoài + Làm sạch hình học (Opening R = minShortMm / 2)
@@ -2377,18 +3268,20 @@ export function computeRemnantPlan(programOrValidation, options = {}) {
   );
 
   const usedMask = new Uint8Array(outerMap.cols * outerMap.rows);
-
-  // 3. Dạng (2): Cắt 1 đường chéo sạch (chỉ chạy khi không kéo chỉnh tay customRects)
   const hasCustomRects = Array.isArray(options.customRects) && options.customRects.length > 0;
-  const diagRes = hasCustomRects
-    ? { diagonalRemnants: [], diagonalContours: [], usedPocketIds: new Set() }
-    : detectDiagonalRemnants(outerPockets, outerMap, level0PartGeos, allPartGeos, scanBounds, {
+  const allowBevelAndDiag =
+    !hasCustomRects &&
+    (requestedMode === REMNANT_MODES.CONTOUR_EXTEND || requestedMode === REMNANT_MODES.SMART);
+
+  // 3. Dạng (2): Cắt 1 đường chéo sạch (chỉ chạy ở Khoanh bám biên & Thông minh)
+  const diagRes = allowBevelAndDiag
+    ? detectDiagonalRemnants(outerPockets, outerMap, level0PartGeos, allPartGeos, scanBounds, {
         clearanceMm,
         minShortMm,
         minLongMm,
-      });
+      })
+    : { diagonalRemnants: [], diagonalContours: [], usedPocketIds: new Set() };
 
-  // Đánh dấu vùng đường chéo lên usedMask
   for (const diag of diagRes.diagonalRemnants) {
     const { cols, rows, cellMm } = outerMap;
     for (let r = 0; r < rows; r += 1) {
@@ -2404,7 +3297,7 @@ export function computeRemnantPlan(programOrValidation, options = {}) {
     }
   }
 
-  // 4. Dạng (1): Khoanh chữ nhật (không phân biệt trục X/Y, chống chui góc lõm mí)
+  // 4. Dạng (1): Khoanh chữ nhật cơ sở (không phân biệt trục X/Y, chống chui góc lõm mí)
   const rectRes = detectRectangleRemnants(
     outerMap,
     outerPockets,
@@ -2420,37 +3313,37 @@ export function computeRemnantPlan(programOrValidation, options = {}) {
     },
   );
 
-  // Tổng hợp các đa giác tôn thừa ngoài để Tầng 2 né 100%
-  const keepOuterPolygons = [
-    ...rectRes.rects.map((r) => ({
-      id: r.id,
-      kind: 'rectangle',
-      areaMm2: r.areaMm2,
-      areaM2: r.areaM2,
-      width: r.width,
-      height: r.height,
-      bounds: { x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2 },
-      points: [
-        { x: r.x1, y: r.y1 },
-        { x: r.x2, y: r.y1 },
-        { x: r.x2, y: r.y2 },
-        { x: r.x1, y: r.y2 },
-      ],
-    })),
-    ...diagRes.diagonalRemnants.map((d) => ({
-      id: d.id,
-      kind: 'diagonal',
-      areaMm2: d.areaMm2,
-      areaM2: d.areaM2,
-      width: d.width,
-      height: d.height,
-      bounds: d.bounds,
-      points: d.points,
-    })),
-  ];
+  // 4b. Mở rộng bám biên sạch (hình thang vuông / đa giác lồi) + Khử trùng biên chung giữ nguyên đoạn nối thừa
+  const diagPolys = diagRes.diagonalRemnants.map((d) => ({
+    id: d.id,
+    kind: 'diagonal',
+    areaMm2: d.areaMm2,
+    areaM2: d.areaM2,
+    width: d.width,
+    height: d.height,
+    bounds: d.bounds,
+    points: d.points,
+  }));
+
+  const extRes = extendRectanglesAlongBevels(
+    rectRes.rects,
+    outerMap,
+    usedMask,
+    level0PartGeos,
+    allPartGeos,
+    diagPolys,
+    scanBounds,
+    {
+      clearanceMm,
+      maxSegmentLengthMm,
+      allowBevelExtension: allowBevelAndDiag,
+    },
+  );
+
+  const keepOuterPolygons = [...extRes.workingItems, ...diagPolys];
 
   const remnantContours = attachSchedulingMetadata(
-    [...diagRes.diagonalContours, ...rectRes.rectContours],
+    [...diagRes.diagonalContours, ...extRes.contours],
     allPartGeos,
   );
 
@@ -2501,11 +3394,12 @@ export function computeRemnantPlan(programOrValidation, options = {}) {
     topFramePitchMm,
     maxSegmentLengthMm,
     scanBounds,
-    rects: rectRes.rects,
+    rects: extRes.rects,
+    extendedPolygons: extRes.extendedPolygons,
     diagonalRemnants: diagRes.diagonalRemnants,
     inHoleRemnants,
-    segmentedRects: rectRes.segmentedRects,
-    splitLines: rectRes.splitLines,
+    segmentedRects: extRes.segmentedRects,
+    splitLines: extRes.splitLines,
     polygons,
     remnantContours,
     reliefContours,

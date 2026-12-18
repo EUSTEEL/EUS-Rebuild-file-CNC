@@ -37,6 +37,7 @@ export {
   computeProgramMetrics,
   scheduleSynchronizedCycle,
   optimizeCuttingPath,
+  autoPilotOptimizeSheet,
   compareCuttingModes,
   buildSimulationTimeline,
   sampleStepPoint,

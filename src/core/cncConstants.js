@@ -17,7 +17,7 @@ export const CNC_GUARDRAILS = Object.freeze({
         'Tối ưu đường cắt tổng hợp — Quy hoạch động toàn cục, mở khóa chia cung tròn, xẻ nửa theo cột Y khi tiết kiệm ≥ 150 mm/điểm bắt đầu',
     },
   ]),
-  /** 3 chế độ cắt cổ trổ & lỗ tyren (đường chia dấu ngã vẫn luôn cắt trước khung ngoài; phôi Cấp 2 luôn trước lỗ Cấp 1). */
+  /** 2 chế độ cắt cổ trổ & lỗ tyren (đường chia dấu ngã vẫn luôn cắt trước khung ngoài; phôi Cấp 2 luôn trước lỗ Cấp 1). */
   HOLE_CUT_MODES: Object.freeze([
     {
       id: 'before',
@@ -27,18 +27,21 @@ export const CNC_GUARDRAILS = Object.freeze({
     {
       id: 'after',
       shortLabel: 'Sau',
-      label: 'Cắt biên ngoài chi tiết trước, cắt lỗ trổ sau (đường chia dấu ngã vẫn luôn cắt trước khung ngoài)',
-    },
-    {
-      id: 'smart',
-      shortLabel: 'Thông minh',
-      label: 'Chỉ ép cắt trước với lỗ hẹp trục X ≤ 50 mm; lỗ lớn tối ưu đường đi ngắn nhất',
+      label: 'Cắt biên ngoài chi tiết trước, cắt lỗ trổ sau (đường chia dấu ngã & phôi Cấp 2 vẫn luôn cắt trước)',
     },
   ]),
   /** Thông số mặc định cho chế độ cắt lỗ trổ. */
   HOLE_CUT_DEFAULTS: Object.freeze({
-    MODE: 'smart',
-    SMART_FORCE_BEFORE_MAX_X_MM: 50,
+    MODE: 'before',
+  }),
+  /** Thông số mặc định cho Auto-Pilot tự động chọn 8 tổ hợp khi nạp tệp. */
+  AUTO_PILOT_DEFAULTS: Object.freeze({
+    /** CHỈ tự bỏ tích Cắt An Toàn nếu phương án tắt giúp giảm thêm >= 3% tổng quãng đường so với phương án bật. */
+    UNSAFE_MIN_EXTRA_GAIN_PCT: 3,
+    /** Khoảng hòa quãng đường (mm) để ưu tiên tổ hợp ít điểm đục mồi hơn. */
+    TIE_BREAK_MM: 10,
+    /** Tỷ lệ hòa quãng đường (0.05%) để ưu tiên tổ hợp ít điểm đục mồi hơn. */
+    TIE_BREAK_RATIO: 0.0005,
   }),
   /** Độ dài tối thiểu của đoạn thẳng sạch để đặt điểm mở cắt (mm). */
   MIN_CLEAN_STRAIGHT_MM: 15,
@@ -46,7 +49,7 @@ export const CNC_GUARDRAILS = Object.freeze({
   SPLIT_HALF_MIN_SAVING_PER_PIERCE_MM: 150,
   /** Cắt An Toàn (khóa X_min chi tiết không giảm) mặc định Bật. */
   SAFE_CUT_DEFAULT: true,
-  /** Thông số mặc định cho Gap giữ phôi (mm) — công tắc riêng từng file mặc định Tắt. */
+  /** Thông số mặc định cho Gap giữ phôi (mm) — Auto-Pilot tự bật khi tấm có >= 1 phôi nhỏ. */
   MICRO_JOINT_DEFAULTS: Object.freeze({
     ENABLED: false,
     MIN_MM: 0.5,
@@ -79,29 +82,35 @@ export const CNC_GUARDRAILS = Object.freeze({
     CLAMP_X_TO_ZERO: true,
     ALWAYS_FULL_CUT: true,
   }),
-  /** 3 chế độ xử lý tôn thừa & bảo toàn khung chữ L (Lát 3C-2). */
+  /** 4 chế độ xử lý tôn thừa & bảo toàn khung chữ L (Lát 3C-3). */
   REMNANT_MODES: Object.freeze([
     {
       id: 'off',
-      shortLabel: 'Tắt',
+      shortLabel: '1. Tắt',
       label: 'Chỉ cắt phôi, không khoanh tôn thừa hay xẻ khung',
     },
     {
-      id: 'smart',
-      shortLabel: 'Tự động thông minh',
+      id: 'rect_only',
+      shortLabel: '2. Chỉ khoanh chữ nhật',
       label:
-        'Tự nhận diện 3 dạng tôn thừa (chữ nhật, đường chéo sạch, trong lỗ 0 mm) & bảo toàn khung chữ L (giữ liền Trái/Dưới, mở khung Trên)',
+        'Chỉ khoanh hình chữ nhật đạt ngưỡng cạnh ngắn × cạnh dài + tôn thừa trong lỗ (0 mm cắt), không khoanh bám biên hay xẻ khung',
     },
     {
-      id: 'remnant_only',
-      shortLabel: 'Chỉ khoanh tôn thừa',
+      id: 'contour_extend',
+      shortLabel: '3. Khoanh bám biên',
       label:
-        'Chỉ giữ tôn thừa đạt ngưỡng cạnh ngắn × cạnh dài (chữ nhật, đường chéo sạch, trong lỗ), không xẻ khung phế liệu',
+        'Mở rộng chữ nhật giáp cạnh vát/cong thành hình thang vuông hoặc đa giác lồi sạch (1–2 đoạn trơn ≥ 4 mm) + tôn thừa trong lỗ, không xẻ khung',
+    },
+    {
+      id: 'smart',
+      shortLabel: '4. Thông minh',
+      label:
+        'Tự phối hợp Khoanh chữ nhật, Khoanh bám biên, Tôn thừa trong lỗ (0 mm cắt) & Bảo toàn Khung chữ L (giữ liền Trái/Dưới, mở khung Trên an toàn)',
     },
   ]),
-  /** Thông số mặc định cho xử lý Tôn thừa & Bảo toàn Khung chữ L (mặc định Tắt khi mới nạp tệp). */
+  /** Thông số mặc định cho xử lý Tôn thừa & Bảo toàn Khung chữ L (mặc định Thông minh khi nạp tệp). */
   REMNANT_DEFAULTS: Object.freeze({
-    MODE: 'off',
+    MODE: 'smart',
     CLEARANCE_MM: 4,
     MIN_SHORT_EDGE_MM: 100,
     MIN_LONG_EDGE_MM: 500,
@@ -110,9 +119,12 @@ export const CNC_GUARDRAILS = Object.freeze({
     TOP_FRAME_PITCH_MAX_MM: 1500,
     TOP_FRAME_PITCH_DEFAULT_MM: 1500,
     MIN_RELIEF_CUT_MM: 30,
+    MIN_RELIEF_CORRIDOR_WIDTH_MM: 30,
+    MIN_TOP_MEAT_MM: 30,
     RELIEF_PART_STANDOFF_MM: 0.4,
     HEAVY_POCKET_MIN_AREA_MM2: 80000,
     SMALL_GRID_PART_RATIO: 0.7,
+    BEVEL_EXTEND_MIN_GAIN_MM2: 25000,
   }),
 });
 

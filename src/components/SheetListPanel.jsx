@@ -5,15 +5,15 @@ const SAMPLE_FILES = ['197.CNC', '16617.CNC'];
 
 const REMNANT_BADGE_MAP = {
   [REMNANT_MODES.OFF]: 'Tắt',
-  [REMNANT_MODES.SMART]: 'Tự động thông minh',
-  [REMNANT_MODES.REMNANT_ONLY]: 'Chỉ khoanh tôn thừa',
+  [REMNANT_MODES.RECT_ONLY]: 'Chỉ khoanh chữ nhật',
+  [REMNANT_MODES.CONTOUR_EXTEND]: 'Khoanh bám biên',
+  [REMNANT_MODES.SMART]: 'Thông minh',
 };
 
 export function SheetListPanel({
   sheets,
   selectedId,
-  remnantModeBySheet,
-  microJointEnabledBySheet,
+  sheetConfigsById,
   defaultRemnantMode,
   canDownloadBatch,
   isExportingBatch,
@@ -101,7 +101,7 @@ export function SheetListPanel({
             onChange={handleFileChange}
           />
           <p className="dropzone-title">Kéo thả hoặc chọn tệp .CNC</p>
-          <p className="dropzone-hint">Hỗ trợ nạp nhiều tấm · Phím ↑↓←→ đổi tấm nhanh</p>
+          <p className="dropzone-hint">Tự động tối ưu khi nạp · Phím ↑↓←→ đổi tấm nhanh</p>
         </div>
 
         <div className="sample-bar">
@@ -146,12 +146,24 @@ export function SheetListPanel({
                 const ripLabel = item.validation.ripCut
                   ? `Cắt đứt X${item.validation.ripCut.contour.startPoint.x.toFixed(1)}`
                   : 'Không có cắt đứt';
-                const sheetRemnantMode =
-                  remnantModeBySheet?.[item.id] ?? defaultRemnantMode;
+                const cfg = sheetConfigsById?.[item.id];
+                const sheetRemnantMode = cfg?.remnantMode ?? defaultRemnantMode;
                 const remnantLabel = REMNANT_BADGE_MAP[sheetRemnantMode] || 'Tắt';
-                const hasGapOnSheet = Boolean(microJointEnabledBySheet?.[item.id]);
+                const hasGapOnSheet = Boolean(cfg?.microJointEnabled);
+                const isUnsafe = cfg ? cfg.safeCutEnabled === false : false;
+                const isPendingAuto = cfg?.autoPilotStatus === 'pending';
+                const holeLabel = cfg?.holeCutMode === 'after' ? 'Sau' : 'Trước';
+                const hasBridge = Boolean(cfg?.bridgeCutEnabled);
                 const dividerCount = item.validation.dividers?.length ?? 0;
                 const nestedCount = item.validation.nestedParts?.length ?? 0;
+
+                const cardClasses = [
+                  'sheet-card',
+                  isSelected ? 'sheet-card-active' : 'sheet-card-compact',
+                  isUnsafe ? 'sheet-card-unsafe' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
 
                 return (
                   <li
@@ -160,7 +172,7 @@ export function SheetListPanel({
                       if (node) itemRefs.current.set(item.id, node);
                       else itemRefs.current.delete(item.id);
                     }}
-                    className={`sheet-card ${isSelected ? 'sheet-card-active' : 'sheet-card-compact'}`}
+                    className={cardClasses}
                     onClick={() => onSelectSheet(item.id)}
                   >
                     <div className="sheet-card-top">
@@ -169,6 +181,23 @@ export function SheetListPanel({
                       </span>
                       <div className="sheet-card-actions">
                         <span className={`status-pill ${statusClass}`}>{statusText}</span>
+                        {isPendingAuto ? (
+                          <span
+                            className="status-pill status-pending"
+                            title="Đang tự động đánh giá 8 tổ hợp cắt"
+                          >
+                            Đang tối ưu
+                          </span>
+                        ) : (
+                          isUnsafe && (
+                            <span
+                              className="status-pill status-unsafe"
+                              title="Tấm này đang bỏ tích Cắt An Toàn (chú ý kiểm tra va chạm đầu cắt)"
+                            >
+                              ⚠ Không AT
+                            </span>
+                          )
+                        )}
                         <button
                           type="button"
                           className="btn-icon-remove"
@@ -213,6 +242,15 @@ export function SheetListPanel({
                           <span>{ripLabel}</span>
                           <span>·</span>
                           <span>Gap: {hasGapOnSheet ? 'Bật' : 'Tắt'}</span>
+                        </div>
+                        <div className="sheet-meta">
+                          <span>Lỗ: {holeLabel}</span>
+                          <span>·</span>
+                          <span>Nối cầu: {hasBridge ? 'Bật' : 'Tắt'}</span>
+                          <span>·</span>
+                          <span className={isUnsafe ? 'text-unsafe-inline' : undefined}>
+                            AT: {isUnsafe ? 'Tắt' : 'Bật'}
+                          </span>
                         </div>
                         <div className="sheet-meta sheet-meta-remnant">
                           <span>Tôn thừa: {remnantLabel}</span>

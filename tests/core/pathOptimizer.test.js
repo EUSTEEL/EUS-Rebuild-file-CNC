@@ -6,6 +6,7 @@ import {
   HOLE_CUT_MODES,
   OPTIMIZE_MODES,
   adjustRipCut,
+  autoPilotOptimizeSheet,
   buildSimulationTimeline,
   compareCuttingModes,
   computeArcGeometry,
@@ -59,7 +60,7 @@ function assertNonDecreasingPartMinX(contours) {
   }
 }
 
-describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung tròn, chống va chạm nối cầu, 3 chế độ lỗ, Golden Test 7 tệp mẫu)', () => {
+describe('pathOptimizer Lát 3C-3 (Chế độ Tối Ưu, 2 chế độ lỗ Trước/Sau, Auto-Pilot 8 tổ hợp & Golden Test 10 tệp mẫu)', () => {
   it('Golden Test 197.CNC & 16617.CNC: bảng so sánh 2 dòng (Tệp gốc vs Tối Ưu), khóa Cắt An Toàn và xuất chuẩn SeYoung', () => {
     for (const filename of ['197.CNC', '16617.CNC']) {
       const parsed = parseSeYoungCnc(loadFixture(filename));
@@ -141,11 +142,11 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
     }
   });
 
-  it('Golden Test 290.CNC: không bỏ sót 2 chi tiết Cấp 2 (#5, #8), luôn cắt #5 trước #6 và #8 trước #9 ở cả 3 chế độ lỗ', () => {
+  it('Golden Test 290.CNC: không bỏ sót 2 chi tiết Cấp 2 (#5, #8), luôn cắt #5 trước #6 và #8 trước #9 ở cả 2 chế độ lỗ Trước/Sau', () => {
     const parsed = parseSeYoungCnc(loadFixture('290.CNC'));
     const { program } = adjustRipCut(parsed);
 
-    for (const holeCutMode of [HOLE_CUT_MODES.BEFORE, HOLE_CUT_MODES.AFTER, HOLE_CUT_MODES.SMART]) {
+    for (const holeCutMode of [HOLE_CUT_MODES.BEFORE, HOLE_CUT_MODES.AFTER]) {
       const opt = optimizeCuttingPath(program, {
         safeCutEnabled: true,
         holeCutMode,
@@ -171,14 +172,9 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
       assertValidSeYoungFormatNoReturnHome(cnc);
       expect(parseSeYoungCnc(cnc).contours).toHaveLength(13);
     }
-
-    // Chế độ Thông minh trên 290.CNC (4 lỗ 1055x700 > 50mm) phải có tổng không tải <= chế độ Trước
-    const optBefore = optimizeCuttingPath(program, { safeCutEnabled: true, holeCutMode: HOLE_CUT_MODES.BEFORE });
-    const optSmart = optimizeCuttingPath(program, { safeCutEnabled: true, holeCutMode: HOLE_CUT_MODES.SMART });
-    expect(optSmart.metrics.rapidDistance).toBeLessThanOrEqual(optBefore.metrics.rapidDistance + 0.5);
   });
 
-  it('Golden Test 292.CNC & 572.CNC: ép cắt toàn bộ đường chia dấu ngã trước khung ngoài ở cả 3 chế độ lỗ và giảm mạnh không tải', () => {
+  it('Golden Test 292.CNC & 572.CNC: ép cắt toàn bộ đường chia dấu ngã trước khung ngoài ở cả 2 chế độ lỗ và giảm mạnh không tải', () => {
     for (const [filename, expectedDividers] of [
       ['292.CNC', 18],
       ['572.CNC', 54],
@@ -189,7 +185,7 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
       expect(val.camductErrors).toHaveLength(0);
       expect(val.dividers).toHaveLength(expectedDividers);
 
-      for (const holeCutMode of [HOLE_CUT_MODES.BEFORE, HOLE_CUT_MODES.AFTER, HOLE_CUT_MODES.SMART]) {
+      for (const holeCutMode of [HOLE_CUT_MODES.BEFORE, HOLE_CUT_MODES.AFTER]) {
         const cmp = compareCuttingModes(program, {
           safeCutEnabled: true,
           holeCutMode,
@@ -214,15 +210,14 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
     }
   });
 
-  it('Golden Test 252.CNC & 304.CNC: chia cung tròn lớn (R2278.9 / R707), 3 chế độ lỗ (<= 50 mm ép cắt trước) và Cắt nối cầu sạch qua khe cung', () => {
-    // 252.CNC: 6 lỗ tyren 12.9 mm <= 50 mm -> SMART & BEFORE đều ép cắt trước; AFTER cắt sau và nối được cầu qua khe cung #3 <-> #6
+  it('Golden Test 252.CNC & 304.CNC: chia cung tròn lớn (R2278.9 / R707), 2 chế độ lỗ Trước/Sau và Cắt nối cầu sạch qua khe cung', () => {
     const p252 = adjustRipCut(parseSeYoungCnc(loadFixture('252.CNC'))).program;
     const v252 = validateSheet(p252, { excludeRipCutFromYCheck: true });
-    const opt252Smart = optimizeCuttingPath(p252, { safeCutEnabled: true, holeCutMode: HOLE_CUT_MODES.SMART });
-    for (let i = 0; i < opt252Smart.program.contours.length; i += 1) {
-      const c = opt252Smart.program.contours[i];
+    const opt252Before = optimizeCuttingPath(p252, { safeCutEnabled: true, holeCutMode: HOLE_CUT_MODES.BEFORE });
+    for (let i = 0; i < opt252Before.program.contours.length; i += 1) {
+      const c = opt252Before.program.contours[i];
       if (c.role !== 'hole') continue;
-      const pIdx = opt252Smart.program.contours.findIndex((o) => o.role === 'part' && o.partId === c.parentId);
+      const pIdx = opt252Before.program.contours.findIndex((o) => o.role === 'part' && o.partId === c.parentId);
       expect(pIdx).toBeGreaterThan(i);
     }
 
@@ -239,7 +234,7 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
     ).toBe(true);
     const cmp252 = compareCuttingModes(p252, {
       safeCutEnabled: true,
-      holeCutMode: HOLE_CUT_MODES.SMART,
+      holeCutMode: HOLE_CUT_MODES.BEFORE,
       bridgeCutEnabled: true,
     });
     expect(cmp252.optimized.metrics.rapidDistance).toBeLessThan(
@@ -252,7 +247,7 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
     const v304 = validateSheet(p304, { excludeRipCutFromYCheck: true });
     const cmp304 = compareCuttingModes(p304, {
       safeCutEnabled: true,
-      holeCutMode: HOLE_CUT_MODES.SMART,
+      holeCutMode: HOLE_CUT_MODES.BEFORE,
       bridgeCutEnabled: true,
     });
     expect(cmp304.optimized.bridges.length).toBeGreaterThanOrEqual(2);
@@ -263,8 +258,9 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
     assertValidSeYoungFormatNoReturnHome(generateSeYoungCnc(cmp304.optimized.program));
   });
 
-  it('Golden Test chống va chạm tuyệt đối Cắt nối cầu (0 va chạm kể cả cung tròn) trên cả 7 tệp mẫu thật', () => {
-    const sevenFiles = [
+  it('Golden Test chống va chạm tuyệt đối Cắt nối cầu (0 va chạm kể cả cung tròn) trên 8 tệp mẫu xưởng', () => {
+    const eightFiles = [
+      '641.CNC',
       '252.CNC',
       '290.CNC',
       '292.CNC',
@@ -273,7 +269,7 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
       '391.CNC',
       '392.CNC',
     ];
-    for (const filename of sevenFiles) {
+    for (const filename of eightFiles) {
       const parsed = parseSeYoungCnc(loadFixture(filename));
       const { program } = adjustRipCut(parsed);
       const val = validateSheet(program, { excludeRipCutFromYCheck: true });
@@ -281,7 +277,7 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
       for (const safeCutEnabled of [true, false]) {
         const opt = optimizeCuttingPath(program, {
           safeCutEnabled,
-          holeCutMode: HOLE_CUT_MODES.SMART,
+          holeCutMode: HOLE_CUT_MODES.BEFORE,
           bridgeCutEnabled: true,
         });
         for (const br of opt.bridges) {
@@ -294,7 +290,82 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
     }
   }, 15000);
 
-  it('Gap giữ phôi: mặc định Tắt, ngưỡng X <= 50 hoặc 2 chiều <= 200 bắt đúng 38/38 trên 392.CNC, 84/191 trên 391.CNC và 0/5 tấm lớn', () => {
+  it('Auto-Pilot Lát 3C-3: đánh giá đủ 8 tổ hợp, luật hòa ưu tiên ít đục mồi hơn, ngưỡng tắt An Toàn 3%, tự bật Gap và tốc độ xử lý 10 tệp', () => {
+    const allTenFiles = [
+      '641.CNC',
+      '252.CNC',
+      '290.CNC',
+      '292.CNC',
+      '304.CNC',
+      '572.CNC',
+      '391.CNC',
+      '392.CNC',
+      '197.CNC',
+      '16617.CNC',
+    ];
+
+    const t0 = performance.now();
+    const results = {};
+    for (const filename of allTenFiles) {
+      const { program } = adjustRipCut(parseSeYoungCnc(loadFixture(filename)));
+      const res = autoPilotOptimizeSheet(program, { unsafeMinExtraGainPct: 3 });
+      results[filename] = res;
+
+      expect(res.summary.evaluatedCount).toBe(8);
+      expect(res.summary.bestSafe).toBeDefined();
+      expect(res.summary.bestUnsafe).toBeDefined();
+      expect([HOLE_CUT_MODES.BEFORE, HOLE_CUT_MODES.AFTER]).toContain(res.config.holeCutMode);
+
+      // Luật ngưỡng 3%: chỉ tự tắt Cắt An Toàn khi unsafeExtraGainPct >= 3%
+      if (res.summary.unsafeExtraGainPct >= 3) {
+        expect(res.config.safeCutEnabled).toBe(false);
+      } else {
+        expect(res.config.safeCutEnabled).toBe(true);
+      }
+    }
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(8000);
+
+    // Tự động bật Gap chỉ trên tấm có phôi nhỏ (391, 392); 641 & 5 tấm lớn giữ Tắt
+    expect(results['391.CNC'].config.microJointEnabled).toBe(true);
+    expect(results['392.CNC'].config.microJointEnabled).toBe(true);
+    for (const f of ['641.CNC', '252.CNC', '290.CNC', '292.CNC', '304.CNC', '572.CNC']) {
+      expect(results[f].config.microJointEnabled).toBe(false);
+    }
+
+    // Kiểm chứng quyết định An Toàn thực tế với ngưỡng 3%
+    expect(results['641.CNC'].config.safeCutEnabled).toBe(true);
+    expect(results['252.CNC'].config.safeCutEnabled).toBe(true);
+    expect(results['290.CNC'].config.safeCutEnabled).toBe(true);
+    expect(results['304.CNC'].config.safeCutEnabled).toBe(true);
+    expect(results['292.CNC'].config.safeCutEnabled).toBe(false);
+    expect(results['572.CNC'].config.safeCutEnabled).toBe(false);
+    expect(results['391.CNC'].config.safeCutEnabled).toBe(false);
+    expect(results['392.CNC'].config.safeCutEnabled).toBe(false);
+
+    // Kiểm chứng quy tắc hòa (tie-break): chênh <= 10 mm / 0.05% ưu tiên pierceCount ít hơn (bật Cắt nối cầu trên 304 & 290)
+    expect(results['304.CNC'].config.bridgeCutEnabled).toBe(true);
+    expect(results['290.CNC'].config.bridgeCutEnabled).toBe(true);
+
+    // Kiểm chứng ngưỡng tùy chỉnh cao hơn (10%): 292 (~3.1%) & 572 (~5.7%) giữ An Toàn, còn 391 (~14%) & 392 (~21.6%) vẫn tắt An Toàn
+    const r292Strict = autoPilotOptimizeSheet(
+      adjustRipCut(parseSeYoungCnc(loadFixture('292.CNC'))).program,
+      { unsafeMinExtraGainPct: 10 },
+    );
+    expect(r292Strict.config.safeCutEnabled).toBe(true);
+    const r572Strict = autoPilotOptimizeSheet(
+      adjustRipCut(parseSeYoungCnc(loadFixture('572.CNC'))).program,
+      { unsafeMinExtraGainPct: 10 },
+    );
+    expect(r572Strict.config.safeCutEnabled).toBe(true);
+    const r392Strict = autoPilotOptimizeSheet(
+      adjustRipCut(parseSeYoungCnc(loadFixture('392.CNC'))).program,
+      { unsafeMinExtraGainPct: 10 },
+    );
+    expect(r392Strict.config.safeCutEnabled).toBe(false);
+  }, 15000);
+
+  it('Gap giữ phôi: mặc định Tắt, ngưỡng X <= 50 hoặc 2 chiều <= 200 bắt đúng 38/38 trên 392.CNC, 84/191 trên 391.CNC và 0/6 tấm lớn (gồm 641.CNC)', () => {
     expect(CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.ENABLED).toBe(false);
     expect(CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_MAX_X_MM).toBe(50);
     expect(CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_MAX_MM).toBe(200);
@@ -309,7 +380,7 @@ describe('pathOptimizer Lát 3C-1 (Chế độ Tối Ưu duy nhất, chia cung t
     expect(gap391.size).toBe(84);
     expect(v391.parts).toHaveLength(191);
 
-    for (const largeFile of ['252.CNC', '290.CNC', '292.CNC', '304.CNC', '572.CNC']) {
+    for (const largeFile of ['641.CNC', '252.CNC', '290.CNC', '292.CNC', '304.CNC', '572.CNC']) {
       const vLarge = validateSheet(parseSeYoungCnc(loadFixture(largeFile)));
       expect(detectSmallPartIds(vLarge.classifiedContours).size).toBe(0);
     }

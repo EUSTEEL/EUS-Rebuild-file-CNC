@@ -300,6 +300,78 @@ function drawRemnantOverlayLayer(
     });
   }
 
+  // 1a-ext. Mảng tôn thừa mở rộng bám biên sạch (hình thang vuông / đa giác lồi)
+  if (remnantPlan.extendedPolygons?.length > 0) {
+    remnantPlan.extendedPolygons.forEach((ext, idx) => {
+      if (!ext.points?.length) return;
+      ctx.beginPath();
+      const p0 = worldToScreen(ext.points[0].x, ext.points[0].y);
+      ctx.moveTo(p0.sx, p0.sy);
+      let sumX = p0.sx;
+      let sumY = p0.sy;
+      let minSx = p0.sx;
+      let maxSx = p0.sx;
+      let minSy = p0.sy;
+      let maxSy = p0.sy;
+      for (let i = 1; i < ext.points.length; i += 1) {
+        const pi = worldToScreen(ext.points[i].x, ext.points[i].y);
+        ctx.lineTo(pi.sx, pi.sy);
+        sumX += pi.sx;
+        sumY += pi.sy;
+        if (pi.sx < minSx) minSx = pi.sx;
+        if (pi.sx > maxSx) maxSx = pi.sx;
+        if (pi.sy < minSy) minSy = pi.sy;
+        if (pi.sy > maxSy) maxSy = pi.sy;
+      }
+      ctx.closePath();
+      ctx.fillStyle = isRemnantView
+        ? 'rgba(16, 185, 129, 0.34)'
+        : 'rgba(16, 185, 129, 0.17)';
+      ctx.fill();
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      const w = maxSx - minSx;
+      const h = maxSy - minSy;
+      if (w > 56 && h > 26) {
+        const cx = sumX / ext.points.length;
+        const cy = sumY / ext.points.length;
+        const label = `Bám biên #${idx + 1}: ${ext.areaM2.toFixed(2)} m²`;
+        const sub = `${ext.width.toFixed(0)} × ${ext.height.toFixed(0)} mm · khe ${ext.minClearanceMm.toFixed(1)} mm`;
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        const tw1 = ctx.measureText(label).width;
+        ctx.font = '10px system-ui, sans-serif';
+        const tw2 = ctx.measureText(sub).width;
+        const boxW = Math.min(w - 8, Math.max(tw1, tw2) + 14);
+        const boxH = h > 44 ? 34 : 20;
+        const bx = cx - boxW / 2;
+        const by = cy - boxH / 2;
+
+        ctx.fillStyle = 'rgba(6, 28, 24, 0.88)';
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.8)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, boxW, boxH, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#a7f3d0';
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        if (boxH >= 32) {
+          ctx.fillText(label, cx, by + 11, boxW - 8);
+          ctx.fillStyle = '#6ee7b7';
+          ctx.font = '10px system-ui, sans-serif';
+          ctx.fillText(sub, cx, by + 24, boxW - 8);
+        } else {
+          ctx.fillText(`${ext.areaM2.toFixed(2)} m²`, cx, by + 10, boxW - 6);
+        }
+      }
+    });
+  }
+
   // 1b. Dạng (2): Cắt 1 đường chéo sạch (mảng tam giác/vát lớn giáp biên)
   if (remnantPlan.diagonalRemnants?.length > 0) {
     remnantPlan.diagonalRemnants.forEach((diag, idx) => {
@@ -1677,8 +1749,10 @@ export function CadCanvasPanel({
     }
     const parts = [];
     if (remnantPlan.polygons?.length > 0) {
+      const extCount = remnantPlan.extendedPolygons?.length ?? 0;
+      const extLabel = extCount > 0 ? `, gồm ${extCount} mảng bám biên` : '';
       parts.push(
-        `Tôn thừa: ${remnantPlan.polygons.length} mảng (${remnantPlan.totalRemnantAreaM2.toFixed(2)} m²)`,
+        `Tôn thừa: ${remnantPlan.polygons.length} mảng (${remnantPlan.totalRemnantAreaM2.toFixed(2)} m²${extLabel})`,
       );
     }
     if (remnantPlan.effectiveMode === REMNANT_MODES.SMART) {
@@ -1687,6 +1761,10 @@ export function CadCanvasPanel({
           ? `Khung chữ L: ${remnantPlan.reliefCount} nhát xẻ (giữ liền Trái/Dưới)`
           : 'Khung chữ L: giữ nguyên 0 nhát xẻ',
       );
+    } else if (remnantPlan.effectiveMode === REMNANT_MODES.CONTOUR_EXTEND) {
+      parts.push('Khoanh bám biên sạch');
+    } else if (remnantPlan.effectiveMode === REMNANT_MODES.RECT_ONLY) {
+      parts.push('Chỉ khoanh chữ nhật');
     }
     if (remnantPlan.rects?.length > 0) {
       parts.push('kéo 4 cạnh xanh để chỉnh');

@@ -20,7 +20,7 @@ import {
  * - Chia cung tròn G02/G03 theo chuẩn R (< 180°, giữ đúng tâm & chiều cung) khi mở khóa điểm bắt đầu / Cắt nối cầu.
  * - Kiểm tra giao cắt hình học tuyệt đối (kể cả cung tròn) cho Cắt nối cầu và tận dụng khe 4 mm.
  * - Xẻ nửa chi tiết theo cột Y khi tiết kiệm >= ngưỡng (mặc định 150 mm) / điểm bắt đầu tăng thêm.
- * - 3 chế độ cắt lỗ trổ: 'before' (Trước), 'after' (Sau), 'smart' (Thông minh — ép cắt trước khi X <= 50 mm).
+ * - 2 chế độ cắt lỗ trổ: 'before' (Trước), 'after' (Sau) — đường chia dấu ngã & phôi Cấp 2 luôn cắt trước.
  *
  * Lớp lõi thuần JS — tuyệt đối không phụ thuộc DOM hay React.
  */
@@ -41,7 +41,6 @@ export const OPTIMIZE_MODES = Object.freeze({
 export const HOLE_CUT_MODES = Object.freeze({
   BEFORE: 'before',
   AFTER: 'after',
-  SMART: 'smart',
 });
 
 function round1(value) {
@@ -1021,14 +1020,13 @@ export function computeProgramMetrics(programOrContours) {
 }
 
 // ============================================================================
-// CÂY SẢN XUẤT ĐA TẦNG (CẤP 0 -> 1 -> 2 -> 3), ĐƯỜNG CHIA & 3 CHẾ ĐỘ LỖ TRỔ
+// CÂY SẢN XUẤT ĐA TẦNG (CẤP 0 -> 1 -> 2 -> 3), ĐƯỜNG CHIA & 2 CHẾ ĐỘ LỖ TRỔ
 // ============================================================================
 
 function normalizeHoleCutMode(options = {}) {
   if (
     options.holeCutMode === HOLE_CUT_MODES.BEFORE ||
-    options.holeCutMode === HOLE_CUT_MODES.AFTER ||
-    options.holeCutMode === HOLE_CUT_MODES.SMART
+    options.holeCutMode === HOLE_CUT_MODES.AFTER
   ) {
     return options.holeCutMode;
   }
@@ -1279,88 +1277,50 @@ function measureSequenceRapid(contours, startPos, nextTarget = null) {
 
 /**
  * Phát chuỗi contour hoàn chỉnh cho 1 nút chi tiết (gồm dividers + holes + biên ngoài part)
- * theo đúng 3 chế độ cắt lỗ trổ ('before' | 'after' | 'smart'):
- * - Đường chia dấu ngã (dividers) LUÔN cắt trước biên ngoài ở cả 3 chế độ.
+ * theo đúng 2 chế độ cắt lỗ trổ ('before' | 'after'):
+ * - Đường chia dấu ngã (dividers) LUÔN cắt trước biên ngoài ở cả 2 chế độ.
  * - Phôi Cấp 2 lồng trong lỗ LUÔN cắt trước lỗ Cấp 1 bao quanh nó.
  */
 function emitPartNode(node, startPos, nextTarget, ctx, forcedPartContour = null) {
-  const { holeCutMode, smartHoleMaxXMm, customStartPoints } = ctx;
+  const { holeCutMode, customStartPoints } = ctx;
+  const cutHolesBefore = holeCutMode !== HOLE_CUT_MODES.AFTER;
+  const emitted = [];
+  let pos = startPos;
 
-  // Tách lỗ thành nhóm bắt buộc cắt trước và nhóm được phép cắt sau
-  const forcedBeforeHoles = [];
-  const flexibleHoles = [];
-
-  for (const hNode of node.holes) {
-    if (holeCutMode === HOLE_CUT_MODES.BEFORE) {
-      forcedBeforeHoles.push(hNode);
-    } else if (holeCutMode === HOLE_CUT_MODES.AFTER) {
-      flexibleHoles.push(hNode);
-    } else {
-      // SMART: chỉ ép cắt trước với lỗ có bề rộng trục X <= 50 mm
-      if (hNode.item.bounds.width <= smartHoleMaxXMm + EPS) {
-        forcedBeforeHoles.push(hNode);
-      } else {
-        flexibleHoles.push(hNode);
-      }
-    }
+  // 1. Đường chia dấu ngã LUÔN cắt trước biên ngoài khung cha
+  if (node.dividers.length > 0) {
+    const divRes = emitDividersForPart(
+      node.dividers,
+      pos,
+      forcedPartContour ? forcedPartContour.startPoint : nextTarget,
+      node.rootMinX,
+    );
+    emitted.push(...divRes.emitted);
+    pos = divRes.endPos;
   }
 
-  const buildVariant = (putFlexibleBefore) => {
-    const emitted = [];
-    let pos = startPos;
-
-    // 1. Đường chia dấu ngã LUÔN cắt trước biên ngoài khung cha
-    if (node.dividers.length > 0) {
-      const divRes = emitDividersForPart(
-        node.dividers,
-        pos,
-        forcedPartContour ? forcedPartContour.startPoint : nextTarget,
-        node.rootMinX,
-      );
-      emitted.push(...divRes.emitted);
-      pos = divRes.endPos;
-    }
-
-    // 2. Các lỗ cắt trước biên ngoài
-    const beforeHoles = putFlexibleBefore
-      ? [...forcedBeforeHoles, ...flexibleHoles]
-      : forcedBeforeHoles;
-    if (beforeHoles.length > 0) {
-      const hRes = emitHoleNodes(beforeHoles, pos, ctx);
-      emitted.push(...hRes.emitted);
-      pos = hRes.endPos;
-    }
-
-    // 3. Biên ngoài chi tiết
-    const partContour =
-      forcedPartContour ??
-      anchorItemWithCustom(node.item, pos, customStartPoints, node.rootMinX);
-    emitted.push(partContour);
-    pos = partContour.endPoint;
-
-    // 4. Các lỗ cắt sau biên ngoài (nếu có)
-    if (!putFlexibleBefore && flexibleHoles.length > 0) {
-      const hRes = emitHoleNodes(flexibleHoles, pos, ctx);
-      emitted.push(...hRes.emitted);
-      pos = hRes.endPos;
-    }
-
-    return { emitted, endPos: pos };
-  };
-
-  if (flexibleHoles.length === 0) {
-    return buildVariant(true);
-  }
-  if (holeCutMode === HOLE_CUT_MODES.AFTER) {
-    return buildVariant(false);
+  // 2. Các lỗ cắt trước biên ngoài (chế độ Trước)
+  if (cutHolesBefore && node.holes.length > 0) {
+    const hRes = emitHoleNodes(node.holes, pos, ctx);
+    emitted.push(...hRes.emitted);
+    pos = hRes.endPos;
   }
 
-  // SMART với lỗ lớn (> 50 mm): so sánh cả 2 phương án trước/sau và chọn ngắn hơn
-  const vBefore = buildVariant(true);
-  const vAfter = buildVariant(false);
-  const costBefore = measureSequenceRapid(vBefore.emitted, startPos, nextTarget);
-  const costAfter = measureSequenceRapid(vAfter.emitted, startPos, nextTarget);
-  return costAfter < costBefore - 0.1 ? vAfter : vBefore;
+  // 3. Biên ngoài chi tiết
+  const partContour =
+    forcedPartContour ??
+    anchorItemWithCustom(node.item, pos, customStartPoints, node.rootMinX);
+  emitted.push(partContour);
+  pos = partContour.endPoint;
+
+  // 4. Các lỗ cắt sau biên ngoài (chế độ Sau)
+  if (!cutHolesBefore && node.holes.length > 0) {
+    const hRes = emitHoleNodes(node.holes, pos, ctx);
+    emitted.push(...hRes.emitted);
+    pos = hRes.endPos;
+  }
+
+  return { emitted, endPos: pos };
 }
 
 /**
@@ -1536,20 +1496,9 @@ function buildStageSplitOptions(sortedY, ctx) {
           continue;
         }
 
-        // Lỗ bắt buộc cắt trước cho chi tiết bị xẻ nửa
-        const beforeHoles = [];
-        const afterHoles = [];
-        for (const hNode of node.holes) {
-          if (
-            ctx.holeCutMode === HOLE_CUT_MODES.BEFORE ||
-            (ctx.holeCutMode === HOLE_CUT_MODES.SMART &&
-              hNode.item.bounds.width <= ctx.smartHoleMaxXMm + EPS)
-          ) {
-            beforeHoles.push(hNode);
-          } else {
-            afterHoles.push(hNode);
-          }
-        }
+        // Lỗ cắt trước hoặc sau cho chi tiết bị xẻ nửa
+        const beforeHoles = ctx.holeCutMode !== HOLE_CUT_MODES.AFTER ? node.holes : [];
+        const afterHoles = ctx.holeCutMode === HOLE_CUT_MODES.AFTER ? node.holes : [];
         if (beforeHoles.length > 0) {
           const hRes = emitHoleNodes(beforeHoles, pos ?? ORIGIN_POINT, ctx);
           contours.push(...hRes.emitted);
@@ -1852,7 +1801,14 @@ function optimizeSafeCutDP(rootNodes, ripCutItem, startPos, endTarget, ctx) {
  * Tối ưu đường cắt khi TẮT "Cắt An Toàn":
  * So sánh lân cận gần nhất + 2-opt (trọn vòng) với chiến lược cột dải X có xẻ nửa (có phạt 150 mm/pierce).
  */
-function optimizeFreeOrder(rootNodes, ripCutItem, startPos, endTarget, ctx) {
+function optimizeFreeOrder(
+  rootNodes,
+  ripCutItem,
+  startPos,
+  endTarget,
+  ctx,
+  precomputedSafeContours = null,
+) {
   if (rootNodes.length === 0) return [];
 
   // Ứng viên 1: Lân cận gần nhất + tinh chỉnh 2-opt (không xẻ nửa)
@@ -1926,8 +1882,9 @@ function optimizeFreeOrder(rootNodes, ripCutItem, startPos, endTarget, ctx) {
   }
   const candNN = refineClosedAnchors(nnContoursRaw, startPos, endTarget, ctx.customStartPoints);
 
-  // Ứng viên 2: Safe-Cut DP (đôi khi cột X_min zíc-zắc + xẻ nửa lại ngắn hơn cả NN)
-  const candDP = optimizeSafeCutDP(rootNodes, ripCutItem, startPos, endTarget, ctx);
+  // Ứng viên 2: Safe-Cut DP (tái sử dụng nếu đã tính từ nhánh Cắt An Toàn)
+  const candDP =
+    precomputedSafeContours ?? optimizeSafeCutDP(rootNodes, ripCutItem, startPos, endTarget, ctx);
 
   const scoreCandidate = (contours) => {
     const splitChains = contours.filter((c) => c.isSplitChain).length;
@@ -2357,11 +2314,18 @@ function findBestSafeBridgePair(prevContour, currContour, maxBridgeDistMm, scene
  * - Tận dụng khe 4 mm bằng cách tái neo cặp (prev, curr) kể cả trên thân cung tròn,
  *   có đánh giá delta không tải trên cả đoạn vào prev lẫn đoạn thoát curr -> next.
  */
-function applyBridgeCuts(contours, validation, activeGapPartIds, maxBridgeDistMm, ripCutEntry = null) {
+function applyBridgeCuts(
+  contours,
+  validation,
+  activeGapPartIds,
+  maxBridgeDistMm,
+  ripCutEntry = null,
+  precomputedScene = null,
+) {
   const bridges = [];
   if (contours.length < 2) return { contours, bridges };
 
-  const scene = buildBridgeSceneGeometry(validation);
+  const scene = precomputedScene ?? buildBridgeSceneGeometry(validation);
   const boundsByPartId = new Map((validation.parts || []).map((p) => [p.id, p.bounds]));
   const merged = [];
 
@@ -2796,8 +2760,6 @@ export function optimizeCuttingPath(program, options = {}) {
   }
 
   const holeCutMode = normalizeHoleCutMode(options);
-  const smartHoleMaxXMm =
-    options.smartHoleMaxXMm ?? CNC_GUARDRAILS.HOLE_CUT_DEFAULTS.SMART_FORCE_BEFORE_MAX_X_MM;
   const safeCutEnabled = options.safeCutEnabled ?? CNC_GUARDRAILS.SAFE_CUT_DEFAULT;
   const splitHalfMinSavingPerPierceMm =
     options.splitHalfMinSavingPerPierceMm ?? CNC_GUARDRAILS.SPLIT_HALF_MIN_SAVING_PER_PIERCE_MM;
@@ -2810,7 +2772,8 @@ export function optimizeCuttingPath(program, options = {}) {
     options.bridgeMaxDistanceMm ?? CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM;
   const customStartPoints = options.customStartPoints || {};
 
-  const validation = validateSheet(program, { excludeRipCutFromYCheck: true });
+  const validation =
+    options.precomputedValidation ?? validateSheet(program, { excludeRipCutFromYCheck: true });
   const sheetBounds = computeSheetBounds(program.contours);
   const activeMicroJointPartIds = resolveActiveMicroJointIds(validation, {
     microJointEnabled,
@@ -2827,7 +2790,6 @@ export function optimizeCuttingPath(program, options = {}) {
   const rootNodes = buildProductionTree(validation);
   const ctx = {
     holeCutMode,
-    smartHoleMaxXMm,
     splitHalfMinSavingPerPierceMm,
     bridgeMaxDistanceMm,
     customStartPoints,
@@ -2933,6 +2895,227 @@ export function optimizeCuttingPath(program, options = {}) {
     bridges,
     remnantPlan,
     activeMicroJointPartIds: Array.from(activeMicroJointPartIds),
+  };
+}
+
+function pickBestComboInBranch(combos) {
+  const tieMm = CNC_GUARDRAILS.AUTO_PILOT_DEFAULTS.TIE_BREAK_MM;
+  const tieRatio = CNC_GUARDRAILS.AUTO_PILOT_DEFAULTS.TIE_BREAK_RATIO;
+  let minTotal = Number.POSITIVE_INFINITY;
+  for (const c of combos) {
+    if (c.metrics.totalDistance < minTotal) minTotal = c.metrics.totalDistance;
+  }
+  const tieTol = Math.max(tieMm, minTotal * tieRatio);
+  const finalists = combos.filter((c) => c.metrics.totalDistance <= minTotal + tieTol);
+  finalists.sort((a, b) => {
+    if (a.metrics.pierceCount !== b.metrics.pierceCount) {
+      return a.metrics.pierceCount - b.metrics.pierceCount;
+    }
+    const aHoleRank = a.holeCutMode === HOLE_CUT_MODES.BEFORE ? 0 : 1;
+    const bHoleRank = b.holeCutMode === HOLE_CUT_MODES.BEFORE ? 0 : 1;
+    if (aHoleRank !== bHoleRank) return aHoleRank - bHoleRank;
+    const aBrRank = a.bridgeCutEnabled ? 1 : 0;
+    const bBrRank = b.bridgeCutEnabled ? 1 : 0;
+    if (aBrRank !== bBrRank) return aBrRank - bBrRank;
+    return a.metrics.totalDistance - b.metrics.totalDistance;
+  });
+  return finalists[0];
+}
+
+/**
+ * AUTO-PILOT ĐÁNH GIÁ NHANH ĐỦ 8 TỔ HỢP:
+ * Cắt An Toàn (Bật/Tắt) × Lỗ (Trước/Sau) × Cắt nối cầu (Bật/Tắt)
+ * - Tự động bật Gap giữ phôi nếu tấm có >= 1 chi tiết thỏa ngưỡng phôi nhỏ; ngược lại giữ Tắt.
+ * - Tối ưu tốc độ 5–6×: dựng validation, rootNodes, bridgeScene đúng 1 lần; bỏ lặp holeCutMode khi 0 lỗ;
+ *   tái sử dụng Safe-Cut DP trong nhánh FreeOrder; tách bodyContours khỏi applyBridgeCuts.
+ * - Tie-break trong cùng nhánh: chênh <= max(10 mm, 0.05% totalDistance) ưu tiên ít pierceCount hơn
+ *   (tận dụng Cắt nối cầu), rồi Lỗ = Trước, rồi Cắt nối cầu = Tắt.
+ * - CHỈ tự động tắt Cắt An Toàn nếu bestUnsafe giảm thêm >= unsafeMinExtraGainPct (mặc định 3%) so với bestSafe.
+ */
+export function autoPilotOptimizeSheet(program, options = {}) {
+  if (!program || !Array.isArray(program.contours)) {
+    throw new TypeError('Chương trình CNC đầu vào không hợp lệ.');
+  }
+
+  const rawUnsafeMinPct =
+    options.unsafeMinExtraGainPct ?? options.autoPilotUnsafeMinGainPct;
+  const unsafeMinExtraGainPct = Number.isFinite(Number(rawUnsafeMinPct))
+    ? Math.max(0, Number(rawUnsafeMinPct))
+    : CNC_GUARDRAILS.AUTO_PILOT_DEFAULTS.UNSAFE_MIN_EXTRA_GAIN_PCT;
+  const splitHalfMinSavingPerPierceMm =
+    options.splitHalfMinSavingPerPierceMm ?? CNC_GUARDRAILS.SPLIT_HALF_MIN_SAVING_PER_PIERCE_MM;
+  const microJointMm = options.microJointMm ?? CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.DEFAULT_MM;
+  const bridgeMaxDistanceMm =
+    options.bridgeMaxDistanceMm ?? CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM;
+  const smallPartMaxXMm =
+    options.smallPartMaxXMm ?? CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_MAX_X_MM;
+  const smallPartBothMaxMm =
+    options.smallPartBothMaxMm ??
+    options.smallPartBothLtMm ??
+    CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_MAX_MM;
+
+  const validation =
+    options.precomputedValidation ?? validateSheet(program, { excludeRipCutFromYCheck: true });
+  const sheetBounds = computeSheetBounds(program.contours);
+  const smallPartIds = detectSmallPartIds(validation.parts, {
+    maxXMm: smallPartMaxXMm,
+    bothMaxMm: smallPartBothMaxMm,
+  });
+  const autoMicroJointEnabled = smallPartIds.size > 0;
+  const activeGapIds = autoMicroJointEnabled ? smallPartIds : new Set();
+
+  const startPos = ORIGIN_POINT;
+  const endTarget = validation.ripCut
+    ? { x: validation.ripCut.contour.startPoint.x, y: 0 }
+    : { x: round1(sheetBounds.maxX), y: 0 };
+
+  const rootNodes = buildProductionTree(validation);
+  const hasHoles = (validation.holes?.length || 0) > 0;
+  const bridgeScene = buildBridgeSceneGeometry(validation);
+
+  const measureBody = (contours) => {
+    const lastEnd = contours.length > 0 ? contours[contours.length - 1].endPoint : ORIGIN_POINT;
+    const fullRip = buildFullRipCutContour(validation.ripCut, lastEnd);
+    const full = fullRip ? [...contours, fullRip] : contours;
+    return computeProgramMetrics({ ...program, contours: full });
+  };
+
+  const evaluatePairForMode = (safeCutEnabled, holeCutMode, cachedSafeBody = null) => {
+    const ctx = {
+      holeCutMode,
+      splitHalfMinSavingPerPierceMm,
+      bridgeMaxDistanceMm,
+      customStartPoints: {},
+    };
+    const body = safeCutEnabled
+      ? optimizeSafeCutDP(rootNodes, validation.ripCut, startPos, endTarget, ctx)
+      : optimizeFreeOrder(rootNodes, validation.ripCut, startPos, endTarget, ctx, cachedSafeBody);
+
+    const { contours: afterGap } = applyMicroJoints(body, activeGapIds, microJointMm);
+    const noBridgeMetrics = measureBody(afterGap);
+
+    const { contours: afterBridge, bridges } = applyBridgeCuts(
+      afterGap,
+      validation,
+      activeGapIds,
+      bridgeMaxDistanceMm,
+      validation.ripCut,
+      bridgeScene,
+    );
+    const bridgeMetrics = bridges.length > 0 ? measureBody(afterBridge) : noBridgeMetrics;
+
+    return {
+      body,
+      noBridge: {
+        safeCutEnabled,
+        holeCutMode,
+        bridgeCutEnabled: false,
+        metrics: noBridgeMetrics,
+        bridgeCount: 0,
+      },
+      withBridge: {
+        safeCutEnabled,
+        holeCutMode,
+        bridgeCutEnabled: true,
+        metrics: bridgeMetrics,
+        bridgeCount: bridges.length,
+      },
+    };
+  };
+
+  // Đánh giá đủ 8 tổ hợp (bỏ chạy lặp 'after' khi tấm có 0 lỗ vì kết quả đồng nhất 100%)
+  const safeBefore = evaluatePairForMode(true, HOLE_CUT_MODES.BEFORE);
+  const unsafeBefore = evaluatePairForMode(false, HOLE_CUT_MODES.BEFORE, safeBefore.body);
+
+  let safeAfter;
+  let unsafeAfter;
+  if (hasHoles) {
+    safeAfter = evaluatePairForMode(true, HOLE_CUT_MODES.AFTER);
+    unsafeAfter = evaluatePairForMode(false, HOLE_CUT_MODES.AFTER, safeAfter.body);
+  } else {
+    safeAfter = {
+      noBridge: { ...safeBefore.noBridge, holeCutMode: HOLE_CUT_MODES.AFTER },
+      withBridge: { ...safeBefore.withBridge, holeCutMode: HOLE_CUT_MODES.AFTER },
+    };
+    unsafeAfter = {
+      noBridge: { ...unsafeBefore.noBridge, holeCutMode: HOLE_CUT_MODES.AFTER },
+      withBridge: { ...unsafeBefore.withBridge, holeCutMode: HOLE_CUT_MODES.AFTER },
+    };
+  }
+
+  const safeCombos = [
+    safeBefore.noBridge,
+    safeBefore.withBridge,
+    safeAfter.noBridge,
+    safeAfter.withBridge,
+  ];
+  const unsafeCombos = [
+    unsafeBefore.noBridge,
+    unsafeBefore.withBridge,
+    unsafeAfter.noBridge,
+    unsafeAfter.withBridge,
+  ];
+
+  const bestSafe = pickBestComboInBranch(safeCombos);
+  const bestUnsafe = pickBestComboInBranch(unsafeCombos);
+
+  const unsafeExtraGainPct =
+    bestSafe.metrics.totalDistance > 0
+      ? Number(
+          (
+            ((bestSafe.metrics.totalDistance - bestUnsafe.metrics.totalDistance) /
+              bestSafe.metrics.totalDistance) *
+            100
+          ).toFixed(2),
+        )
+      : 0;
+
+  const autoDisabledSafeCut = unsafeExtraGainPct >= unsafeMinExtraGainPct;
+  const winner = autoDisabledSafeCut ? bestUnsafe : bestSafe;
+  const originalMetrics = computeProgramMetrics(program);
+  const vsOriginalPct =
+    originalMetrics.totalDistance > 0
+      ? Number(
+          (
+            ((winner.metrics.totalDistance - originalMetrics.totalDistance) /
+              originalMetrics.totalDistance) *
+            100
+          ).toFixed(1),
+        )
+      : 0;
+
+  const chosenConfig = {
+    selectedMode: OPTIMIZE_MODES.OPTIMAL,
+    safeCutEnabled: winner.safeCutEnabled,
+    holeCutMode: winner.holeCutMode,
+    bridgeCutEnabled: winner.bridgeCutEnabled,
+    microJointEnabled: autoMicroJointEnabled,
+    remnantMode: CNC_GUARDRAILS.REMNANT_DEFAULTS.MODE,
+  };
+
+  const summary = {
+    evaluatedCount: 8,
+    bestSafe,
+    bestUnsafe,
+    unsafeExtraGainPct,
+    unsafeMinExtraGainPct,
+    autoDisabledSafeCut,
+    smallPartCount: smallPartIds.size,
+    vsOriginalPct,
+  };
+
+  return {
+    chosenConfig,
+    config: chosenConfig,
+    summary,
+    bestSafe,
+    bestUnsafe,
+    unsafeExtraGainPct,
+    unsafeMinExtraGainPct,
+    autoDisabledSafeCut,
+    smallPartCount: smallPartIds.size,
+    vsOriginalPct,
+    evaluatedCombos: 8,
   };
 }
 

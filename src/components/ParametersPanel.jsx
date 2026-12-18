@@ -8,18 +8,23 @@ const COMPACT_MODE_LABELS = {
 const REMNANT_MODE_OPTIONS = [
   {
     id: REMNANT_MODES.OFF,
-    shortLabel: 'Tắt',
+    shortLabel: '1. Tắt',
     hint: 'Chỉ cắt phôi, không khoanh tôn thừa hay xẻ khung',
   },
   {
-    id: REMNANT_MODES.SMART,
-    shortLabel: 'Tự động thông minh',
-    hint: 'Tự giữ 3 dạng tôn thừa (chữ nhật, đường chéo sạch, trong lỗ 0 mm) & bảo toàn khung chữ L (giữ liền Trái/Dưới, mở khung Trên)',
+    id: REMNANT_MODES.RECT_ONLY,
+    shortLabel: '2. Chỉ khoanh chữ nhật',
+    hint: 'Chỉ giữ mảng tôn thừa chữ nhật đạt ngưỡng & tôn thừa trong lỗ (0 mm cắt), không bám biên chéo hay xẻ khung',
   },
   {
-    id: REMNANT_MODES.REMNANT_ONLY,
-    shortLabel: 'Chỉ khoanh tôn thừa',
-    hint: 'Chỉ giữ tôn thừa đạt ngưỡng cạnh ngắn × cạnh dài (chữ nhật, đường chéo sạch, trong lỗ), không xẻ khung phế liệu',
+    id: REMNANT_MODES.CONTOUR_EXTEND,
+    shortLabel: '3. Khoanh bám biên',
+    hint: 'Mở rộng mảng chữ nhật thành hình thang vuông/chéo sạch cách phôi ≥ 4 mm (không bám răng cưa) + tôn thừa trong lỗ, không xẻ khung',
+  },
+  {
+    id: REMNANT_MODES.SMART,
+    shortLabel: '4. Thông minh',
+    hint: 'Tự phối hợp khoanh chữ nhật, khoanh bám biên, tôn thừa trong lỗ & bảo toàn khung chữ L (giữ liền Trái/Dưới, chặn xẻ khe hẹp < 30 mm)',
   },
 ];
 
@@ -38,19 +43,15 @@ export function ParametersPanel({
   comparison,
   remnantPlan,
   remnantTravelMetrics,
-  currentRemnantMode,
+  activeConfig,
+  onUpdateSheetConfig,
   hasCustomRemnantRects,
   onSelectRemnantMode,
   onResetCustomRemnantRects,
-  selectedMode,
-  onSelectMode,
-  currentMicroJointEnabled,
-  onToggleSheetMicroJoint,
   activeMicroJointCount,
   hasMicroJointOverrides,
   onResetMicroJointOverrides,
   params,
-  onChangeParams,
   onOpenWorkshopSettings,
   sheetCount,
   canDownloadSingle,
@@ -59,12 +60,21 @@ export function ParametersPanel({
   onDownloadCnc,
   onDownloadBatchZip,
 }) {
+  const selectedMode = activeConfig?.selectedMode ?? 'optimal';
+  const currentRemnantMode = activeConfig?.remnantMode ?? params.remnantMode;
+  const currentSafeCutEnabled = activeConfig?.safeCutEnabled ?? true;
+  const currentHoleCutMode = activeConfig?.holeCutMode ?? 'before';
+  const currentBridgeCutEnabled = activeConfig?.bridgeCutEnabled ?? false;
+  const currentMicroJointEnabled = activeConfig?.microJointEnabled ?? false;
+  const autoPilotStatus = activeConfig?.autoPilotStatus ?? null;
+  const autoPilotSummary = activeConfig?.autoPilotSummary ?? null;
+
   const activeRow = comparison?.comparisonRows?.find((r) => r.id === selectedMode) ?? null;
   const activeRemnantOption =
     REMNANT_MODE_OPTIONS.find((opt) => opt.id === currentRemnantMode) ?? REMNANT_MODE_OPTIONS[0];
   const activeHoleModeOption =
-    CNC_GUARDRAILS.HOLE_CUT_MODES.find((m) => m.id === params.holeCutMode) ??
-    CNC_GUARDRAILS.HOLE_CUT_MODES[2];
+    CNC_GUARDRAILS.HOLE_CUT_MODES.find((m) => m.id === currentHoleCutMode) ??
+    CNC_GUARDRAILS.HOLE_CUT_MODES[0];
   const dividerCount = validation?.dividers?.length ?? 0;
   const nestedCount = validation?.nestedParts?.length ?? 0;
 
@@ -89,7 +99,7 @@ export function ParametersPanel({
           </div>
 
           {!sheet || !comparison ? (
-            <p className="empty-hint">Nạp tệp .CNC để so sánh phương án Tối Ưu với Tệp gốc.</p>
+            <p className="empty-hint">Nạp tệp .CNC để tự động đánh giá 8 tổ hợp cắt và so sánh với Tệp gốc.</p>
           ) : (
             <>
               <div className="compare-table-wrap">
@@ -116,13 +126,13 @@ export function ParametersPanel({
                         <tr
                           key={row.id}
                           className={`compare-row ${isSelected ? 'compare-row-selected' : ''}`}
-                          onClick={() => onSelectMode(row.id)}
+                          onClick={() => onUpdateSheetConfig?.({ selectedMode: row.id })}
                           role="button"
                           tabIndex={0}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
-                              onSelectMode(row.id);
+                              onUpdateSheetConfig?.({ selectedMode: row.id });
                             }
                           }}
                         >
@@ -164,6 +174,54 @@ export function ParametersPanel({
                   )}
                 </p>
               )}
+
+              {autoPilotStatus === 'pending' && (
+                <p className="autopilot-note-box">
+                  Đang tự động đánh giá 8 tổ hợp cắt cho tệp này...
+                </p>
+              )}
+
+              {autoPilotStatus === 'done' && autoPilotSummary && (
+                <p
+                  className={`autopilot-note-box ${
+                    !currentSafeCutEnabled ? 'autopilot-note-unsafe' : ''
+                  }`}
+                >
+                  {!currentSafeCutEnabled ? (
+                    <>
+                      <strong>⚠ Tự động tắt Cắt An Toàn</strong> (giảm thêm{' '}
+                      <strong>{autoPilotSummary.unsafeExtraGainPct.toFixed(1)}%</strong> ≥{' '}
+                      {autoPilotSummary.unsafeMinExtraGainPct}% so với bật An Toàn) · Lỗ{' '}
+                      {currentHoleCutMode === 'after' ? 'Sau' : 'Trước'}
+                      {currentBridgeCutEnabled ? ' · Cắt nối cầu' : ''}
+                      {currentMicroJointEnabled ? ' · Tự bật Gap' : ''}
+                    </>
+                  ) : (
+                    <>
+                      <strong>Tự động chọn tối ưu (8 tổ hợp):</strong> Cắt An Toàn · Lỗ{' '}
+                      {currentHoleCutMode === 'after' ? 'Sau' : 'Trước'}
+                      {currentBridgeCutEnabled ? ' · Cắt nối cầu' : ''}
+                      {currentMicroJointEnabled ? ' · Tự bật Gap' : ''}
+                    </>
+                  )}
+                </p>
+              )}
+
+              {autoPilotStatus === 'manual' && (
+                <p
+                  className={`autopilot-note-box ${
+                    !currentSafeCutEnabled ? 'autopilot-note-unsafe' : ''
+                  }`}
+                >
+                  {!currentSafeCutEnabled ? (
+                    <>
+                      <strong>⚠ Đang tắt Cắt An Toàn</strong> (tùy chỉnh riêng cho tệp này)
+                    </>
+                  ) : (
+                    <>Đang dùng tùy chọn chỉnh tay riêng cho tệp này.</>
+                  )}
+                </p>
+              )}
             </>
           )}
         </div>
@@ -201,7 +259,7 @@ export function ParametersPanel({
 
           {currentRemnantMode !== REMNANT_MODES.OFF && sheet && remnantPlan && (
             <div className="remnant-summary-box">
-              {/* Tôn thừa giữ lại (3 dạng: Chữ nhật / Đường chéo sạch / Trong lỗ 0 mm) */}
+              {/* Tôn thừa giữ lại (Chữ nhật / Bám biên sạch / Đường chéo / Trong lỗ 0 mm) */}
               {remnantPlan.polygons.length > 0 ? (
                 <>
                   <div className="summary-row">
@@ -214,6 +272,11 @@ export function ParametersPanel({
                     {remnantPlan.rects.map((r, idx) => (
                       <span key={r.id} className="remnant-rect-chip">
                         Chữ nhật #{idx + 1}: {r.width.toFixed(0)} × {r.height.toFixed(0)} mm
+                      </span>
+                    ))}
+                    {(remnantPlan.extendedPolygons || []).map((ext, idx) => (
+                      <span key={ext.id} className="remnant-rect-chip">
+                        Bám biên #{idx + 1}: {ext.areaM2.toFixed(2)} m²
                       </span>
                     ))}
                     {(remnantPlan.diagonalRemnants || []).map((d, idx) => (
@@ -302,23 +365,24 @@ export function ParametersPanel({
           )}
         </div>
 
-        {/* 3. Tùy chọn đường cắt, lỗ trổ & giữ phôi */}
+        {/* 3. Tùy chọn đường cắt, lỗ trổ & giữ phôi (lưu độc lập theo từng tệp) */}
         <div className="param-section">
-          <p className="section-title">Tùy chọn đường cắt &amp; giữ phôi</p>
+          <p className="section-title">Tùy chọn đường cắt &amp; giữ phôi (riêng tệp này)</p>
 
           <label className="toggle-field" htmlFor="param-safe-cut">
             <input
               id="param-safe-cut"
               type="checkbox"
-              checked={params.safeCutEnabled}
+              disabled={!sheet}
+              checked={currentSafeCutEnabled}
               onChange={(e) =>
-                onChangeParams({ ...params, safeCutEnabled: e.target.checked })
+                onUpdateSheetConfig?.({ safeCutEnabled: e.target.checked })
               }
             />
             <span>Cắt An Toàn (tiến đều trục X, không quay lùi qua phôi cũ)</span>
           </label>
 
-          {/* 3 chế độ cắt cổ trổ & lỗ tyren */}
+          {/* 2 chế độ cắt cổ trổ & lỗ tyren: Trước | Sau */}
           <div className="hole-mode-block">
             <span className="hole-mode-label">Thứ tự cắt lỗ trổ:</span>
             <div
@@ -327,16 +391,17 @@ export function ParametersPanel({
               aria-label="Chọn chế độ cắt lỗ trổ"
             >
               {CNC_GUARDRAILS.HOLE_CUT_MODES.map((m) => {
-                const isActive = params.holeCutMode === m.id;
+                const isActive = currentHoleCutMode === m.id;
                 return (
                   <button
                     key={m.id}
                     type="button"
                     role="radio"
                     aria-checked={isActive}
+                    disabled={!sheet}
                     className={`btn-hole-mode ${isActive ? 'btn-hole-mode-active' : ''}`}
                     title={m.label}
-                    onClick={() => onChangeParams({ ...params, holeCutMode: m.id })}
+                    onClick={() => onUpdateSheetConfig?.({ holeCutMode: m.id })}
                   >
                     {m.shortLabel}
                   </button>
@@ -353,7 +418,9 @@ export function ParametersPanel({
               type="checkbox"
               disabled={!sheet}
               checked={currentMicroJointEnabled}
-              onChange={(e) => onToggleSheetMicroJoint?.(e.target.checked)}
+              onChange={(e) =>
+                onUpdateSheetConfig?.({ microJointEnabled: e.target.checked })
+              }
             />
             <span>
               Gap giữ phôi cho tệp này ({params.microJointMm} mm · tự lọc X ≤ {params.smallPartMaxXMm} hoặc 2 chiều ≤{' '}
@@ -387,9 +454,10 @@ export function ParametersPanel({
             <input
               id="param-bridge-cut"
               type="checkbox"
-              checked={params.bridgeCutEnabled}
+              disabled={!sheet}
+              checked={currentBridgeCutEnabled}
               onChange={(e) =>
-                onChangeParams({ ...params, bridgeCutEnabled: e.target.checked })
+                onUpdateSheetConfig?.({ bridgeCutEnabled: e.target.checked })
               }
             />
             <span>Cắt nối cầu (tối đa {params.bridgeMaxDistanceMm} mm · bỏ qua phôi có Gap)</span>
@@ -414,7 +482,7 @@ export function ParametersPanel({
             <span>Lùi mép Y / X: <strong>{params.edgeSeekOffsetY} / {params.edgeSeekOffsetX} mm</strong></span>
             <span>Ngưỡng tôn thừa: <strong>≥ {params.remnantMinShortMm} × {params.remnantMinLongMm}</strong></span>
             <span>Nhịp khung trên: <strong>{params.topFramePitchMm} mm</strong></span>
-            <span>Khe an toàn: <strong>≥ {params.remnantClearanceMm} mm</strong></span>
+            <span>Ngưỡng tắt AT: <strong>≥ {params.autoPilotUnsafeMinGainPct}%</strong></span>
           </div>
         </div>
 
