@@ -1,5 +1,10 @@
 import { CNC_GUARDRAILS } from './cncConstants.js';
-import { REMNANT_MODES, computeRemnantPlan } from './remnantOptimizer.js';
+import {
+  REMNANT_MODES,
+  computeRemnantPlan,
+  computeTier1RemnantPlan,
+  finalizeTier2RemnantPlan,
+} from './remnantOptimizer.js';
 import { buildFullRipCutContour } from './ripCutAdjuster.js';
 import {
   computeArcGeometry,
@@ -18,7 +23,8 @@ import {
  * - Không phát lệnh về gốc G00 X0.0 Y0.0 Z0.0 ở cuối tệp và không cộng đoạn về gốc vào Tổng Không Tải.
  * - Hỗ trợ cây lồng phôi chẵn-lẻ đa tầng (Cấp 0 -> 1 -> 2 -> 3) và đường chia dấu ngã (luôn cắt trước khung ngoài).
  * - Chia cung tròn G02/G03 theo chuẩn R (< 180°, giữ đúng tâm & chiều cung) khi mở khóa điểm bắt đầu / Cắt nối cầu.
- * - Kiểm tra giao cắt hình học tuyệt đối (kể cả cung tròn) cho Cắt nối cầu và tận dụng khe 4 mm.
+ * - Khóa thứ tự: tính Tôn thừa giữ lại (Tầng 1) TRƯỚC rồi nạp vào hình học va chạm để cấm tuyệt đối cầu nối đè hoặc chạm < 1 mm vào tôn thừa.
+ * - Ưu tiên Cầu nối kiêm chẻ xương (tầm với tối đa 300 mm) xuyên qua cổ mảng đặc nặng >= 0.15 m² để vừa giảm điểm bắt đầu vừa chẻ đôi mảng phế liệu.
  * - Xẻ nửa chi tiết theo cột Y khi tiết kiệm >= ngưỡng (mặc định 150 mm) / điểm bắt đầu tăng thêm.
  * - 2 chế độ cắt lỗ trổ: 'before' (Trước), 'after' (Sau) — đường chia dấu ngã & phôi Cấp 2 luôn cắt trước.
  *
@@ -32,6 +38,10 @@ const MIN_SPLIT_FRAGMENT_MM = 2.5;
 const MIN_ARC_SPLIT_MM = 4.0;
 const SAFE_CUT_X_TIE_TOL_MM = 0.15;
 const BRIDGE_OBSTACLE_CLEARANCE_MM = 0.5;
+const BRIDGE_REMNANT_CLEARANCE_MM = CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.REMNANT_CLEARANCE_MM; // 1.0 mm
+const SKELETON_BRIDGE_STANDOFF_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.RELIEF_PART_STANDOFF_MM; // 0.4 mm
+const MIN_PIERCE_CORRIDOR_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RELIEF_CORRIDOR_WIDTH_MM; // 30 mm
+const HEAVY_POCKET_MIN_AREA_MM2 = CNC_GUARDRAILS.REMNANT_DEFAULTS.HEAVY_POCKET_MIN_AREA_MM2; // 150000 mm²
 const ORIGIN_POINT = Object.freeze({ x: 0, y: 0, z: 0 });
 
 export const OPTIMIZE_MODES = Object.freeze({
@@ -106,6 +116,9 @@ function cloneSegment(seg) {
   if (seg.isBridge) {
     out.isBridge = true;
   }
+  if (seg.bridgeKind) {
+    out.bridgeKind = seg.bridgeKind;
+  }
   return out;
 }
 
@@ -124,6 +137,9 @@ function reverseSegment(seg) {
   }
   if (seg.isBridge) {
     out.isBridge = true;
+  }
+  if (seg.bridgeKind) {
+    out.bridgeKind = seg.bridgeKind;
   }
   return out;
 }
@@ -2098,7 +2114,40 @@ function minDistSegmentToArc(a, b, seg, arc) {
   return minD;
 }
 
-function buildBridgeSceneGeometry(validation) {
+function normalizeRemnantObstacles(remnantPolygons = []) {
+  const result = [];
+  if (!Array.isArray(remnantPolygons) || remnantPolygons.length === 0) return result;
+
+  for (const poly of remnantPolygons) {
+    if (!poly || poly.kind === 'in_hole') continue;
+    const pts = Array.isArray(poly.points) ? poly.points : null;
+    if (!pts || pts.length < 3) continue;
+
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    const edges = [];
+    for (let i = 0; i < pts.length; i += 1) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      if (a.x < minX) minX = a.x;
+      if (a.x > maxX) maxX = a.x;
+      if (a.y < minY) minY = a.y;
+      if (a.y > maxY) maxY = a.y;
+      edges.push({ a, b });
+    }
+    result.push({
+      id: poly.id ?? `rem-${result.length + 1}`,
+      bounds: { minX, maxX, minY, maxY },
+      polygon: pts,
+      edges,
+    });
+  }
+  return result;
+}
+
+function buildBridgeSceneGeometry(validation, remnantPolygons = []) {
   const holesByParent = new Map();
   for (const h of validation.holes || []) {
     const list = holesByParent.get(h.parentId) ?? [];
@@ -2142,7 +2191,10 @@ function buildBridgeSceneGeometry(validation) {
     });
   }
 
-  return { obstacles };
+  return {
+    obstacles,
+    remnantObstacles: normalizeRemnantObstacles(remnantPolygons),
+  };
 }
 
 function isPointInsideMaterialOfPart(pt, obs) {
@@ -2175,7 +2227,8 @@ function isPointInsideMaterialOfPart(pt, obs) {
  * 1. Độ dài trong (0.2, maxBridgeDistMm].
  * 2. Không giao cắt với bất kỳ đoạn G01 hay cung tròn G02/G03 nào của mọi chi tiết, lỗ, đường chia.
  * 3. Cách mọi vật cản thứ 3 (id !== fromPartId && id !== toPartId) tối thiểu >= 0.5 mm.
- * 4. Không có bất kỳ điểm nội bộ nào lọt vào lòng vật liệu của bất kỳ chi tiết nào (kể cả chính 2 phôi đang nối).
+ * 4. CẤM TUYỆT ĐỐI cắt đè hoặc chạm < 1.0 mm vào bất kỳ đa giác Tôn thừa giữ lại (Tầng 1) nào.
+ * 5. Không có bất kỳ điểm nội bộ nào lọt vào lòng vật liệu của chi tiết hay lòng tôn thừa.
  */
 export function isBridgeSegmentSafe(
   ptA,
@@ -2184,6 +2237,7 @@ export function isBridgeSegmentSafe(
   toPartId,
   validationOrScene,
   maxBridgeDistMm = CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
+  remnantPolygons = null,
 ) {
   if (!ptA || !ptB) return false;
   const len = dist2D(ptA, ptB);
@@ -2191,7 +2245,12 @@ export function isBridgeSegmentSafe(
 
   const scene = validationOrScene?.obstacles
     ? validationOrScene
-    : buildBridgeSceneGeometry(validationOrScene);
+    : buildBridgeSceneGeometry(validationOrScene, remnantPolygons ?? []);
+
+  const remObstacles =
+    Array.isArray(remnantPolygons)
+      ? normalizeRemnantObstacles(remnantPolygons)
+      : (scene.remnantObstacles ?? []);
 
   const minX = Math.min(ptA.x, ptB.x) - BRIDGE_OBSTACLE_CLEARANCE_MM - 0.2;
   const maxX = Math.max(ptA.x, ptB.x) + BRIDGE_OBSTACLE_CLEARANCE_MM + 0.2;
@@ -2239,7 +2298,34 @@ export function isBridgeSegmentSafe(
     }
   }
 
-  // 3. Lấy mẫu dày dọc đoạn cầu để chắc chắn 100% nằm trong khe phế liệu, không đi qua lòng vật liệu
+  // 3. CẤM TUYỆT ĐỐI cắt đè hoặc chạm < 1.0 mm vào bất kỳ đa giác Tôn thừa giữ lại (Tầng 1) nào
+  if (remObstacles.length > 0) {
+    const remMinX = Math.min(ptA.x, ptB.x) - BRIDGE_REMNANT_CLEARANCE_MM - 0.2;
+    const remMaxX = Math.max(ptA.x, ptB.x) + BRIDGE_REMNANT_CLEARANCE_MM + 0.2;
+    const remMinY = Math.min(ptA.y, ptB.y) - BRIDGE_REMNANT_CLEARANCE_MM - 0.2;
+    const remMaxY = Math.max(ptA.y, ptB.y) + BRIDGE_REMNANT_CLEARANCE_MM + 0.2;
+
+    for (const remObs of remObstacles) {
+      if (
+        remObs.bounds.maxX < remMinX ||
+        remObs.bounds.minX > remMaxX ||
+        remObs.bounds.maxY < remMinY ||
+        remObs.bounds.minY > remMaxY
+      ) {
+        continue;
+      }
+      if (isPointInPolygon(ptA, remObs.polygon) || isPointInPolygon(ptB, remObs.polygon)) {
+        return false;
+      }
+      for (const edge of remObs.edges) {
+        if (minDistSegmentToSegment(ptA, ptB, edge.a, edge.b) < BRIDGE_REMNANT_CLEARANCE_MM - 1e-4) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // 4. Lấy mẫu dày dọc đoạn cầu để chắc chắn 100% nằm trong khe phế liệu, không đi qua lòng vật liệu hay tôn thừa
   const sampleCount = Math.max(7, Math.ceil(len / 1.5));
   for (let s = 1; s < sampleCount; s += 1) {
     const t = 0.04 + (0.92 * s) / sampleCount;
@@ -2253,14 +2339,845 @@ export function isBridgeSegmentSafe(
         return false;
       }
     }
+    for (const remObs of remObstacles) {
+      if (
+        pt.x >= remObs.bounds.minX - 0.1 &&
+        pt.x <= remObs.bounds.maxX + 0.1 &&
+        pt.y >= remObs.bounds.minY - 0.1 &&
+        pt.y <= remObs.bounds.maxY + 0.1 &&
+        isPointInPolygon(pt, remObs.polygon)
+      ) {
+        return false;
+      }
+    }
   }
 
   return true;
 }
 
+// ============================================================================
+// CẦU NỐI KIÊM CHẺ XƯƠNG (<= 300 mm, BFS CHẺ ĐÔI MẢNG THẬT, KHÓA GAP & ĐỘ THOÁNG MỒI)
+// ============================================================================
+
+function rayDistanceToSegment2D(origin, dx, dy, a, b, minT = 0.25) {
+  const sx = b.x - a.x;
+  const sy = b.y - a.y;
+  const denom = dx * sy - dy * sx;
+  if (Math.abs(denom) <= 1e-9) return Number.POSITIVE_INFINITY;
+  const qpx = a.x - origin.x;
+  const qpy = a.y - origin.y;
+  const t = (qpx * sy - qpy * sx) / denom;
+  if (t <= minT) return Number.POSITIVE_INFINITY;
+  const u = (qpx * dy - qpy * dx) / denom;
+  if (u < -1e-4 || u > 1 + 1e-4) return Number.POSITIVE_INFINITY;
+  return t;
+}
+
+function rayDistanceToArc2D(origin, dx, dy, arc, minT = 0.25) {
+  const fx = origin.x - arc.cx;
+  const fy = origin.y - arc.cy;
+  const A = dx * dx + dy * dy;
+  if (A <= 1e-12) return Number.POSITIVE_INFINITY;
+  const B = 2 * (fx * dx + fy * dy);
+  const C = fx * fx + fy * fy - arc.radius * arc.radius;
+  const disc = B * B - 4 * A * C;
+  if (disc < 0) return Number.POSITIVE_INFINITY;
+  const sqrtD = Math.sqrt(Math.max(0, disc));
+  let best = Number.POSITIVE_INFINITY;
+  for (const t of [(-B - sqrtD) / (2 * A), (-B + sqrtD) / (2 * A)]) {
+    if (t <= minT || t >= best) continue;
+    const qx = origin.x + dx * t;
+    const qy = origin.y + dy * t;
+    const ang = Math.atan2(qy - arc.cy, qx - arc.cx);
+    if (isAngleOnArcSweep(ang, arc.startAngle, arc.sweep, 1e-4)) {
+      best = t;
+    }
+  }
+  return best;
+}
+
+function rayDistanceToObstacles(origin, dx, dy, maxDist, scene, scanBounds) {
+  let best = maxDist;
+  const endX = origin.x + dx * maxDist;
+  const endY = origin.y + dy * maxDist;
+  const rMinX = Math.min(origin.x, endX) - 1;
+  const rMaxX = Math.max(origin.x, endX) + 1;
+  const rMinY = Math.min(origin.y, endY) - 1;
+  const rMaxY = Math.max(origin.y, endY) + 1;
+
+  if (scanBounds) {
+    if (dx < -1e-6 && origin.x > scanBounds.minX) {
+      best = Math.min(best, (scanBounds.minX - origin.x) / dx);
+    } else if (dx > 1e-6 && origin.x < scanBounds.maxX) {
+      best = Math.min(best, (scanBounds.maxX - origin.x) / dx);
+    }
+    if (dy < -1e-6 && origin.y > scanBounds.minY) {
+      best = Math.min(best, (scanBounds.minY - origin.y) / dy);
+    } else if (dy > 1e-6 && origin.y < scanBounds.maxY) {
+      best = Math.min(best, (scanBounds.maxY - origin.y) / dy);
+    }
+  }
+
+  for (const obs of scene.obstacles) {
+    if (
+      obs.bounds.maxX < rMinX ||
+      obs.bounds.minX > rMaxX ||
+      obs.bounds.maxY < rMinY ||
+      obs.bounds.minY > rMaxY
+    ) {
+      continue;
+    }
+    for (const se of obs.segEntries) {
+      if (se.maxX < rMinX || se.minX > rMaxX || se.maxY < rMinY || se.minY > rMaxY) continue;
+      const t = se.arc
+        ? rayDistanceToArc2D(origin, dx, dy, se.arc)
+        : rayDistanceToSegment2D(origin, dx, dy, se.seg.from, se.seg.to);
+      if (t < best) best = t;
+    }
+  }
+
+  for (const remObs of scene.remnantObstacles ?? []) {
+    if (
+      remObs.bounds.maxX < rMinX ||
+      remObs.bounds.minX > rMaxX ||
+      remObs.bounds.maxY < rMinY ||
+      remObs.bounds.minY > rMaxY
+    ) {
+      continue;
+    }
+    for (const edge of remObs.edges) {
+      const t = rayDistanceToSegment2D(origin, dx, dy, edge.a, edge.b);
+      if (t < best) best = t;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Kiểm tra an toàn tuyệt đối điểm đục mồi ptStart của cầu dẫn vào kiêm chẻ xương:
+ * 1. Nằm gọn trong khổ tôn chuẩn (X >= 0, Y >= 0, Y <= maxY, X <= maxX).
+ * 2. Không nằm trong lòng vật liệu chi tiết nào và cách mọi đa giác tôn thừa Tầng 1 >= 1.0 mm.
+ * 3. Độ thoáng vuông góc dọc cổ cầu >= 30 mm (cấm đục mồi trong khe hẹp < 30 mm).
+ */
+function isPiercePointCorridorSafe(piercePt, ux, uy, bridgeLen, scene, scanBounds) {
+  const maxY = scanBounds?.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
+  const maxX = scanBounds?.maxX ?? Number.POSITIVE_INFINITY;
+  if (
+    piercePt.x < -0.05 ||
+    piercePt.x > maxX + 0.05 ||
+    piercePt.y < -0.05 ||
+    piercePt.y > maxY + 0.05
+  ) {
+    return false;
+  }
+
+  for (const obs of scene.obstacles) {
+    if (obs.role === 'part' && isPointInsideMaterialOfPart(piercePt, obs)) {
+      return false;
+    }
+  }
+
+  for (const remObs of scene.remnantObstacles ?? []) {
+    if (
+      piercePt.x >= remObs.bounds.minX - BRIDGE_REMNANT_CLEARANCE_MM - 0.5 &&
+      piercePt.x <= remObs.bounds.maxX + BRIDGE_REMNANT_CLEARANCE_MM + 0.5 &&
+      piercePt.y >= remObs.bounds.minY - BRIDGE_REMNANT_CLEARANCE_MM - 0.5 &&
+      piercePt.y <= remObs.bounds.maxY + BRIDGE_REMNANT_CLEARANCE_MM + 0.5
+    ) {
+      if (isPointInPolygon(piercePt, remObs.polygon)) return false;
+      for (const edge of remObs.edges) {
+        if (pointToSegmentDist2D(piercePt, edge.a, edge.b) < BRIDGE_REMNANT_CLEARANCE_MM - 1e-4) {
+          return false;
+        }
+      }
+    }
+  }
+
+  const nx = -uy;
+  const ny = ux;
+  const probeOffsets = [0, Math.min(3.0, bridgeLen * 0.15)];
+  if (bridgeLen >= 30) {
+    probeOffsets.push(Math.min(15.0, bridgeLen * 0.45));
+  }
+
+  for (const off of probeOffsets) {
+    const probe = {
+      x: piercePt.x + ux * off,
+      y: piercePt.y + uy * off,
+    };
+    const dPos = rayDistanceToObstacles(probe, nx, ny, 600, scene, scanBounds);
+    const dNeg = rayDistanceToObstacles(probe, -nx, -ny, 600, scene, scanBounds);
+    if (dPos + dNeg < MIN_PIERCE_CORRIDOR_MM - 0.1) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function getOrBuildPocketSplitGrid(pocket) {
+  if (pocket._splitGrid) return pocket._splitGrid;
+  const cols = pocket.gridCols;
+  const cells = pocket.cells || [];
+  let cMin = Number.POSITIVE_INFINITY;
+  let cMax = Number.NEGATIVE_INFINITY;
+  let rMin = Number.POSITIVE_INFINITY;
+  let rMax = Number.NEGATIVE_INFINITY;
+
+  for (let i = 0; i < cells.length; i += 1) {
+    const idx = cells[i];
+    const r = Math.floor(idx / cols);
+    const c = idx - r * cols;
+    if (c < cMin) cMin = c;
+    if (c > cMax) cMax = c;
+    if (r < rMin) rMin = r;
+    if (r > rMax) rMax = r;
+  }
+
+  const localW = Math.max(1, cMax - cMin + 1);
+  const localH = Math.max(1, rMax - rMin + 1);
+  const mask = new Uint8Array(localW * localH);
+  for (let i = 0; i < cells.length; i += 1) {
+    const idx = cells[i];
+    const r = Math.floor(idx / cols);
+    const c = idx - r * cols;
+    mask[(r - rMin) * localW + (c - cMin)] = 1;
+  }
+
+  const grid = { cMin, rMin, localW, localH, mask, cellMm: pocket.cellMm || 5 };
+  pocket._splitGrid = grid;
+  return grid;
+}
+
+/**
+ * Kiểm định BFS chẻ đôi mảng thật trên lưới 5 mm cục bộ của túi đặc nặng:
+ * Đường cắt (ptA -> ptB) chỉ đạt chuẩn chẻ xương nếu tách túi thành >= 2 mảnh rõ rệt (>= 0.015 m²),
+ * với mảnh lớn nhất < 0.15 m² hoặc <= 78% diện tích túi ban đầu.
+ */
+function doesSegmentSplitHeavyPocket(ptA, ptB, pocket, scanBounds) {
+  const pb = pocket.bounds;
+  const pad = 12;
+  if (
+    Math.max(ptA.x, ptB.x) < pb.x1 - pad ||
+    Math.min(ptA.x, ptB.x) > pb.x2 + pad ||
+    Math.max(ptA.y, ptB.y) < pb.y1 - pad ||
+    Math.min(ptA.y, ptB.y) > pb.y2 + pad
+  ) {
+    return null;
+  }
+
+  const grid = getOrBuildPocketSplitGrid(pocket);
+  const { cMin, rMin, localW, localH, mask, cellMm } = grid;
+  const cutRadius = Math.max(7.5, cellMm * 1.5);
+  const total = localW * localH;
+  const active = new Uint8Array(mask);
+  let cutCount = 0;
+
+  const sMinX = Math.min(ptA.x, ptB.x) - cutRadius;
+  const sMaxX = Math.max(ptA.x, ptB.x) + cutRadius;
+  const sMinY = Math.min(ptA.y, ptB.y) - cutRadius;
+  const sMaxY = Math.max(ptA.y, ptB.y) + cutRadius;
+
+  const lc1 = Math.max(0, Math.floor((sMinX - scanBounds.minX) / cellMm) - cMin);
+  const lc2 = Math.min(localW - 1, Math.ceil((sMaxX - scanBounds.minX) / cellMm) - cMin);
+  const lr1 = Math.max(0, Math.floor((sMinY - scanBounds.minY) / cellMm) - rMin);
+  const lr2 = Math.min(localH - 1, Math.ceil((sMaxY - scanBounds.minY) / cellMm) - rMin);
+
+  for (let lr = lr1; lr <= lr2; lr += 1) {
+    const cy = scanBounds.minY + (rMin + lr + 0.5) * cellMm;
+    const rowOff = lr * localW;
+    for (let lc = lc1; lc <= lc2; lc += 1) {
+      if (!active[rowOff + lc]) continue;
+      const cx = scanBounds.minX + (cMin + lc + 0.5) * cellMm;
+      if (pointToSegmentDist2D({ x: cx, y: cy }, ptA, ptB) <= cutRadius) {
+        active[rowOff + lc] = 0;
+        cutCount += 1;
+      }
+    }
+  }
+
+  if (cutCount < 3) return null;
+
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  const cellArea = cellMm * cellMm;
+  const majorAreas = [];
+
+  for (let idx = 0; idx < total; idx += 1) {
+    if (!active[idx] || visited[idx]) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = idx;
+    visited[idx] = 1;
+    while (head < tail) {
+      const cur = queue[head++];
+      const lr = Math.floor(cur / localW);
+      const lc = cur - lr * localW;
+      if (lc > 0) {
+        const n = cur - 1;
+        if (active[n] && !visited[n]) {
+          visited[n] = 1;
+          queue[tail++] = n;
+        }
+      }
+      if (lc + 1 < localW) {
+        const n = cur + 1;
+        if (active[n] && !visited[n]) {
+          visited[n] = 1;
+          queue[tail++] = n;
+        }
+      }
+      if (lr > 0) {
+        const n = cur - localW;
+        if (active[n] && !visited[n]) {
+          visited[n] = 1;
+          queue[tail++] = n;
+        }
+      }
+      if (lr + 1 < localH) {
+        const n = cur + localW;
+        if (active[n] && !visited[n]) {
+          visited[n] = 1;
+          queue[tail++] = n;
+        }
+      }
+    }
+    const compArea = tail * cellArea;
+    if (compArea >= 15_000) {
+      majorAreas.push(compArea);
+    }
+  }
+
+  if (majorAreas.length < 2) return null;
+  const maxSubAreaMm2 = Math.max(...majorAreas);
+  const maxSubRatio = pocket.areaMm2 > 0 ? maxSubAreaMm2 / pocket.areaMm2 : 1;
+  if (maxSubAreaMm2 >= HEAVY_POCKET_MIN_AREA_MM2 || maxSubRatio > 0.75) {
+    return null;
+  }
+
+  return {
+    ok: true,
+    comps: majorAreas.length,
+    maxSubAreaMm2,
+    maxSubRatio,
+    cutCount,
+  };
+}
+
+function collectPocketBoundaryCandidatesForPart(partItem, pocket) {
+  const pb = pocket.bounds;
+  const nearPad = 65;
+  const extraTargets = [
+    pocket.centroid,
+    { x: pb.x1, y: pb.y1 },
+    { x: pb.x2, y: pb.y1 },
+    { x: pb.x2, y: pb.y2 },
+    { x: pb.x1, y: pb.y2 },
+    { x: (pb.x1 + pb.x2) / 2, y: pb.y1 },
+    { x: (pb.x1 + pb.x2) / 2, y: pb.y2 },
+    { x: pb.x1, y: (pb.y1 + pb.y2) / 2 },
+    { x: pb.x2, y: (pb.y1 + pb.y2) / 2 },
+  ];
+
+  const raw = collectDiscreteStartCandidates(partItem.contour, extraTargets);
+  const segs = partItem.contour?.segments || [];
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i];
+    if (!isCleanStraightSegment(seg, MIN_CLEAN_G01)) continue;
+    const sMinX = Math.min(seg.from.x, seg.to.x);
+    const sMaxX = Math.max(seg.from.x, seg.to.x);
+    const sMinY = Math.min(seg.from.y, seg.to.y);
+    const sMaxY = Math.max(seg.from.y, seg.to.y);
+    if (
+      sMaxX < pb.x1 - 35 ||
+      sMinX > pb.x2 + 35 ||
+      sMaxY < pb.y1 - 35 ||
+      sMinY > pb.y2 + 35
+    ) {
+      continue;
+    }
+    const len = computeSegmentLength(seg);
+    if (len < 30) continue;
+    const steps = Math.min(6, Math.max(2, Math.floor(len / 55)));
+    for (let k = 1; k < steps; k += 1) {
+      const off = (len * k) / steps;
+      if (off < 5 || off > len - 5) continue;
+      raw.push({
+        segIndex: i,
+        offset: off,
+        point: interpolateOnLine(seg.from, seg.to, off, len),
+      });
+    }
+  }
+
+  const near = [];
+  for (const c of raw) {
+    const pt = c.point;
+    if (
+      pt.x < pb.x1 - nearPad ||
+      pt.x > pb.x2 + nearPad ||
+      pt.y < pb.y1 - nearPad ||
+      pt.y > pb.y2 + nearPad
+    ) {
+      continue;
+    }
+    if (!near.some((ex) => dist2D(ex.point, pt) < 12)) {
+      near.push(c);
+    }
+  }
+  return near.slice(0, 14);
+}
+
+/**
+ * Tính & cache danh sách các cặp hình học (part1, part2) có thể tạo Cầu nối kiêm chẻ xương
+ * cắt xuyên qua cổ của 1 túi đặc nặng (độc lập với thứ tự cắt, tái sử dụng qua 8 tổ hợp Auto-Pilot).
+ */
+function getGeometricSkeletonPairsForPocket(
+  pocket,
+  validation,
+  tier1Plan,
+  bridgeScene,
+  maxDistMm,
+) {
+  if (!tier1Plan._skeletonPairsByPocketKey) {
+    tier1Plan._skeletonPairsByPocketKey = new Map();
+  }
+  const cacheKey = `${pocket.id}:${round1(maxDistMm)}`;
+  if (tier1Plan._skeletonPairsByPocketKey.has(cacheKey)) {
+    return tier1Plan._skeletonPairsByPocketKey.get(cacheKey);
+  }
+
+  const pb = pocket.bounds;
+  const scanBounds = tier1Plan.scanBounds;
+  const level0Parts = (validation.parts || []).filter(
+    (p) =>
+      (p.nestingLevel ?? 0) === 0 &&
+      p.contour?.isClosed &&
+      p.bounds.maxX >= pb.x1 - 35 &&
+      p.bounds.minX <= pb.x2 + 35 &&
+      p.bounds.maxY >= pb.y1 - 35 &&
+      p.bounds.minY <= pb.y2 + 35,
+  );
+
+  const candsByPart = level0Parts.map((part) => ({
+    part,
+    cands: collectPocketBoundaryCandidatesForPart(part, pocket),
+  }));
+
+  const pairs = [];
+  for (let i = 0; i < candsByPart.length; i += 1) {
+    for (let j = i + 1; j < candsByPart.length; j += 1) {
+      const e1 = candsByPart[i];
+      const e2 = candsByPart[j];
+      if (!e1.cands.length || !e2.cands.length) continue;
+
+      let bestPair = null;
+      for (const c1 of e1.cands) {
+        for (const c2 of e2.cands) {
+          const d = dist2D(c1.point, c2.point);
+          if (d < 20 || d > maxDistMm + EPS) continue;
+
+          // Kiểm tra sơ bộ xem đoạn có đi qua gần vùng pocket trước khi gọi kiểm tra va chạm
+          const splitInfo = doesSegmentSplitHeavyPocket(c1.point, c2.point, pocket, scanBounds);
+          if (!splitInfo) continue;
+
+          if (
+            !isBridgeSegmentSafe(
+              c1.point,
+              c2.point,
+              e1.part.id,
+              e2.part.id,
+              bridgeScene,
+              maxDistMm,
+            )
+          ) {
+            continue;
+          }
+
+          const geomScore = d + splitInfo.maxSubRatio * 120;
+          if (!bestPair || geomScore < bestPair.geomScore) {
+            bestPair = {
+              id1: e1.part.id,
+              id2: e2.part.id,
+              cand1: c1,
+              cand2: c2,
+              dist: d,
+              maxSubAreaMm2: splitInfo.maxSubAreaMm2,
+              maxSubRatio: splitInfo.maxSubRatio,
+              geomScore,
+            };
+          }
+        }
+      }
+
+      if (bestPair) {
+        pairs.push(bestPair);
+      }
+    }
+  }
+
+  pairs.sort((a, b) => a.geomScore - b.geomScore);
+  tier1Plan._skeletonPairsByPocketKey.set(cacheKey, pairs);
+  return pairs;
+}
+
+/**
+ * Lập kế hoạch & áp dụng "Cầu nối kiêm chẻ xương" cho các mảng đặc nặng >= 0.15 m²:
+ * - Khóa Gap đồng nhất: bỏ qua tuyệt đối mọi phôi có Gap giữ phôi (cả làm đầu nguồn A lẫn đích B).
+ * - Hỗ trợ cả cặp liền kề (-2 mồi) và cặp không liền kề dùng cầu dẫn vào lùi 0.4 mm từ rãnh phôi đã cắt trước (-1 mồi).
+ * - Kiểm tra an toàn điểm đục mồi: trong khổ tôn, cách tôn thừa Tầng 1 >= 1.0 mm, độ thoáng >= 30 mm.
+ * - Sắp xếp theo MRV (túi khan hiếm phương án chọn trước) để tránh tranh giành cùng 1 phôi đích (như 2 túi trên 288.CNC).
+ * - Bảo toàn 100% điều kiện Cắt An Toàn (partMinX không giảm) và không tái neo contour đã mở Gap.
+ */
+function planAndApplySkeletonBridges(
+  contours,
+  validation,
+  activeGapPartIds,
+  tier1Plan,
+  bridgeScene,
+  options = {},
+) {
+  const handledPocketIds = new Set();
+  const bridges = [];
+  const working = contours.map((c) => ({
+    ...c,
+    segments: c.segments.map(cloneSegment),
+  }));
+
+  if (
+    !tier1Plan ||
+    tier1Plan.isEmpty ||
+    tier1Plan.effectiveMode !== REMNANT_MODES.SMART ||
+    !tier1Plan.heavyPockets?.length ||
+    working.length < 2
+  ) {
+    return { contours: working, bridges, handledPocketIds };
+  }
+
+  const maxDistMm = Math.max(
+    CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MIN_MM,
+    Math.min(
+      CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_LIMIT_MM,
+      Number(options.skeletonBridgeMaxDistanceMm) ||
+        CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_DISTANCE_MM,
+    ),
+  );
+  const scanBounds = tier1Plan.scanBounds;
+  const partById = new Map((validation.parts || []).map((p) => [p.id, p]));
+
+  const buildOrderMap = () => {
+    const map = new Map();
+    for (let i = 0; i < working.length; i += 1) {
+      const c = working[i];
+      if (c.role !== 'part') continue;
+      if (Array.isArray(c.bridgedPartIds) && c.bridgedPartIds.length > 0) {
+        for (const pid of c.bridgedPartIds) {
+          map.set(pid, i);
+        }
+      } else {
+        map.set(c.partId, i);
+      }
+    }
+    return map;
+  };
+
+  const evaluateDirectedCandidate = (geomPair, orderMap) => {
+    const idx1 = orderMap.get(geomPair.id1);
+    const idx2 = orderMap.get(geomPair.id2);
+    if (idx1 === undefined || idx2 === undefined || idx1 === idx2) return null;
+
+    const firstIs1 = idx1 < idx2;
+    const fromPartId = firstIs1 ? geomPair.id1 : geomPair.id2;
+    const toPartId = firstIs1 ? geomPair.id2 : geomPair.id1;
+    const idxA = firstIs1 ? idx1 : idx2;
+    const idxB = firstIs1 ? idx2 : idx1;
+    const candA = firstIs1 ? geomPair.cand1 : geomPair.cand2;
+    const candB = firstIs1 ? geomPair.cand2 : geomPair.cand1;
+
+    // Khóa Gap đồng nhất #1: tuyệt đối không chạm bất kỳ phôi nào đang có Gap giữ phôi
+    if (activeGapPartIds.has(fromPartId) || activeGapPartIds.has(toPartId)) return null;
+
+    const cA = working[idxA];
+    const cB = working[idxB];
+    if (!cA || !cB || cA.role !== 'part' || cB.role !== 'part') return null;
+    if (cA.hasMicroJoint || cB.hasMicroJoint) return null;
+
+    // Đích B bắt buộc là contour khép kín sạch chưa bị gộp, chưa gắn cầu dẫn vào, chưa ghim thủ công
+    if (
+      !cB.isClosed ||
+      cB.hasCustomStart ||
+      cB.hasLeadInBridge ||
+      (cB.bridgedPartIds?.length ?? 0) > 1
+    ) {
+      return null;
+    }
+
+    const canAdjacentMerge =
+      idxB === idxA + 1 &&
+      cA.isClosed &&
+      !cA.hasCustomStart &&
+      !cA.hasLeadInBridge &&
+      !((cA.bridgedPartIds?.length ?? 0) > 1) &&
+      candA.point.x >= -0.05 &&
+      candA.point.y >= -0.05 &&
+      candA.point.y <= (scanBounds?.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM) + 0.05;
+
+    if (canAdjacentMerge) {
+      return {
+        mode: 'adjacent',
+        fromPartId,
+        toPartId,
+        idxA,
+        idxB,
+        candA,
+        candB,
+        dist: geomPair.dist,
+        score: geomPair.geomScore - 40,
+      };
+    }
+
+    // Chế độ cầu dẫn vào (cặp không liền kề, giữ nguyên 100% vị trí & Cắt An Toàn của B)
+    const dx = candB.point.x - candA.point.x;
+    const dy = candB.point.y - candA.point.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 20) return null;
+    const ux = dx / len;
+    const uy = dy / len;
+    const ptAStart = {
+      x: round1(candA.point.x + ux * SKELETON_BRIDGE_STANDOFF_MM),
+      y: round1(candA.point.y + uy * SKELETON_BRIDGE_STANDOFF_MM),
+      z: 0,
+    };
+
+    // Khóa an toàn điểm đục mồi #2: trong khổ tôn, cách tôn thừa >= 1.0 mm, độ thoáng >= 30 mm
+    if (!isPiercePointCorridorSafe(ptAStart, ux, uy, len, bridgeScene, scanBounds)) {
+      return null;
+    }
+    if (
+      !isBridgeSegmentSafe(
+        ptAStart,
+        candB.point,
+        fromPartId,
+        toPartId,
+        bridgeScene,
+        maxDistMm,
+      )
+    ) {
+      return null;
+    }
+
+    return {
+      mode: 'lead_in',
+      fromPartId,
+      toPartId,
+      idxA,
+      idxB,
+      candA,
+      candB,
+      ptAStart,
+      dist: dist2D(ptAStart, candB.point),
+      score: geomPair.geomScore,
+    };
+  };
+
+  // Chuẩn bị trước ứng viên hình học cho từng túi và xử lý theo thứ tự MRV (túi ít lựa chọn nhất làm trước)
+  const initialOrderMap = buildOrderMap();
+  const pocketEntries = tier1Plan.heavyPockets.map((pocket) => {
+    const geomPairs = getGeometricSkeletonPairsForPocket(
+      pocket,
+      validation,
+      tier1Plan,
+      bridgeScene,
+      maxDistMm,
+    );
+    const validTargets = new Set();
+    for (const gp of geomPairs) {
+      const ev = evaluateDirectedCandidate(gp, initialOrderMap);
+      if (ev) validTargets.add(ev.toPartId);
+    }
+    return { pocket, geomPairs, initTargetCount: validTargets.size };
+  });
+
+  pocketEntries.sort((a, b) => {
+    if (a.initTargetCount !== b.initTargetCount) return a.initTargetCount - b.initTargetCount;
+    return b.pocket.areaMm2 - a.pocket.areaMm2;
+  });
+
+  for (let peIdx = 0; peIdx < pocketEntries.length; peIdx += 1) {
+    const { pocket, geomPairs } = pocketEntries[peIdx];
+    if (!geomPairs.length) continue;
+
+    const orderMap = buildOrderMap();
+    const candidates = [];
+    for (const gp of geomPairs) {
+      const ev = evaluateDirectedCandidate(gp, orderMap);
+      if (ev) candidates.push(ev);
+    }
+    if (!candidates.length) continue;
+
+    // Thu thập các phôi đích khan hiếm của các túi còn lại phía sau để ưu tiên nhường nếu có phương án thay thế
+    const reservedByLater = new Set();
+    for (let k = peIdx + 1; k < pocketEntries.length; k += 1) {
+      const laterTargets = new Set();
+      for (const gp of pocketEntries[k].geomPairs) {
+        const ev = evaluateDirectedCandidate(gp, orderMap);
+        if (ev) laterTargets.add(ev.toPartId);
+      }
+      if (laterTargets.size === 1) {
+        reservedByLater.add([...laterTargets][0]);
+      }
+    }
+
+    candidates.sort((a, b) => {
+      const aConf = reservedByLater.has(a.toPartId) ? 1 : 0;
+      const bConf = reservedByLater.has(b.toPartId) ? 1 : 0;
+      if (aConf !== bConf) return aConf - bConf;
+      return a.score - b.score;
+    });
+
+    const chosen = candidates[0];
+    const partB = partById.get(chosen.toPartId);
+    if (!partB) continue;
+
+    const cB = working[chosen.idxB];
+    const reB = buildRotatedClosedContour(
+      {
+        ...cB,
+        segments: partB.contour.segments.map(cloneSegment),
+        startPoint: clonePoint(partB.contour.startPoint),
+        endPoint: clonePoint(partB.contour.endPoint),
+        isClosed: true,
+      },
+      chosen.candB.segIndex,
+      chosen.candB.offset,
+      {
+        partId: cB.partId,
+        parentId: cB.parentId,
+        nestingLevel: cB.nestingLevel,
+        isNestedPart: cB.isNestedPart,
+        partMinX: cB.partMinX,
+        role: cB.role,
+        applyGapAtEnd: cB.applyGapAtEnd,
+      },
+    );
+
+    if (chosen.mode === 'adjacent') {
+      const partA = partById.get(chosen.fromPartId);
+      const cA = working[chosen.idxA];
+      if (!partA || !cA) continue;
+      const reA = buildRotatedClosedContour(
+        {
+          ...cA,
+          segments: partA.contour.segments.map(cloneSegment),
+          startPoint: clonePoint(partA.contour.startPoint),
+          endPoint: clonePoint(partA.contour.endPoint),
+          isClosed: true,
+        },
+        chosen.candA.segIndex,
+        chosen.candA.offset,
+        {
+          partId: cA.partId,
+          parentId: cA.parentId,
+          nestingLevel: cA.nestingLevel,
+          isNestedPart: cA.isNestedPart,
+          partMinX: cA.partMinX,
+          role: cA.role,
+          applyGapAtEnd: cA.applyGapAtEnd,
+        },
+      );
+
+      if (
+        !isBridgeSegmentSafe(
+          reA.endPoint,
+          reB.startPoint,
+          chosen.fromPartId,
+          chosen.toPartId,
+          bridgeScene,
+          maxDistMm,
+        )
+      ) {
+        continue;
+      }
+
+      const bridgeSeg = {
+        type: 'G01',
+        from: clonePoint(reA.endPoint),
+        to: clonePoint(reB.startPoint),
+        isBridge: true,
+        bridgeKind: 'skeleton_split',
+      };
+
+      working[chosen.idxA] = {
+        ...cA,
+        startPoint: clonePoint(reA.startPoint),
+        endPoint: clonePoint(reB.endPoint),
+        segments: [...reA.segments, bridgeSeg, ...reB.segments],
+        isClosed: false,
+        bridgedPartIds: [...(cA.bridgedPartIds ?? [cA.partId]), cB.partId],
+      };
+      working.splice(chosen.idxB, 1);
+
+      bridges.push({
+        fromPartId: chosen.fromPartId,
+        toPartId: chosen.toPartId,
+        from: clonePoint(bridgeSeg.from),
+        to: clonePoint(bridgeSeg.to),
+        length: Number(dist2D(bridgeSeg.from, bridgeSeg.to).toFixed(1)),
+        bridgeKind: 'skeleton_split',
+        pocketId: pocket.id,
+      });
+      handledPocketIds.add(pocket.id);
+    } else {
+      const leadSeg = {
+        type: 'G01',
+        from: clonePoint(chosen.ptAStart),
+        to: clonePoint(reB.startPoint),
+        isBridge: true,
+        bridgeKind: 'skeleton_split',
+      };
+
+      if (
+        !isBridgeSegmentSafe(
+          leadSeg.from,
+          leadSeg.to,
+          chosen.fromPartId,
+          chosen.toPartId,
+          bridgeScene,
+          maxDistMm,
+        )
+      ) {
+        continue;
+      }
+
+      working[chosen.idxB] = {
+        ...reB,
+        startPoint: clonePoint(leadSeg.from),
+        endPoint: clonePoint(reB.endPoint),
+        segments: [leadSeg, ...reB.segments],
+        isClosed: false,
+        hasLeadInBridge: true,
+      };
+
+      bridges.push({
+        fromPartId: chosen.fromPartId,
+        toPartId: chosen.toPartId,
+        from: clonePoint(leadSeg.from),
+        to: clonePoint(leadSeg.to),
+        length: Number(dist2D(leadSeg.from, leadSeg.to).toFixed(1)),
+        bridgeKind: 'skeleton_split',
+        pocketId: pocket.id,
+      });
+      handledPocketIds.add(pocket.id);
+    }
+  }
+
+  return { contours: working, bridges, handledPocketIds };
+}
+
 /**
  * Tìm cặp điểm sạch gần nhất (ưu tiên khe 4 mm) giữa 2 contour kín prev & curr (kể cả trên thân cung tròn G02/G03)
- * đảm bảo đoạn nối cầu an toàn hình học tuyệt đối.
+ * đảm bảo đoạn nối cầu an toàn hình học tuyệt đối (né mọi chi tiết & cách đa giác tôn thừa Tầng 1 >= 1.0 mm).
  */
 function findBestSafeBridgePair(prevContour, currContour, maxBridgeDistMm, scene) {
   const candsA = collectDiscreteStartCandidates(prevContour);
@@ -2309,8 +3226,8 @@ function findBestSafeBridgePair(prevContour, currContour, maxBridgeDistMm, scene
 }
 
 /**
- * Áp dụng "Cắt nối cầu" (mặc định Tắt, bỏ qua phôi có Gap giữ phôi):
- * - Kiểm tra va chạm hình học tuyệt đối (kể cả cung tròn G02/G03 & chi tiết thứ 3).
+ * Áp dụng "Cắt nối cầu" thường (<= bridgeMaxDistanceMm, bỏ qua phôi có Gap giữ phôi và phôi đã gắn cầu dẫn vào):
+ * - Kiểm tra va chạm hình học tuyệt đối (kể cả cung tròn G02/G03, chi tiết thứ 3 & đa giác tôn thừa Tầng 1 >= 1.0 mm).
  * - Tận dụng khe 4 mm bằng cách tái neo cặp (prev, curr) kể cả trên thân cung tròn,
  *   có đánh giá delta không tải trên cả đoạn vào prev lẫn đoạn thoát curr -> next.
  */
@@ -2332,14 +3249,18 @@ function applyBridgeCuts(
   for (let idx = 0; idx < contours.length; idx += 1) {
     const curr = contours[idx];
     const prev = merged[merged.length - 1];
+    const prevLastPartId = prev?.bridgedPartIds?.length
+      ? prev.bridgedPartIds[prev.bridgedPartIds.length - 1]
+      : prev?.partId;
 
     const canBridge =
       prev &&
       prev.role === 'part' &&
       curr.role === 'part' &&
+      !curr.hasLeadInBridge &&
       !prev.hasMicroJoint &&
       !curr.hasMicroJoint &&
-      !activeGapPartIds.has(prev.partId) &&
+      !activeGapPartIds.has(prevLastPartId) &&
       !activeGapPartIds.has(curr.partId);
 
     if (canBridge) {
@@ -2351,7 +3272,7 @@ function applyBridgeCuts(
         isBridgeSegmentSafe(
           prev.endPoint,
           curr.startPoint,
-          prev.partId,
+          prevLastPartId,
           curr.partId,
           scene,
           maxBridgeDistMm,
@@ -2369,11 +3290,12 @@ function applyBridgeCuts(
         prev.bridgedPartIds = [...(prev.bridgedPartIds ?? [prev.partId]), curr.partId];
 
         bridges.push({
-          fromPartId: prev.partId,
+          fromPartId: prevLastPartId,
           toPartId: curr.partId,
           from: clonePoint(bridgeSeg.from),
           to: clonePoint(bridgeSeg.to),
           length: Number(directDist.toFixed(1)),
+          bridgeKind: 'standard',
         });
         continue;
       }
@@ -2393,6 +3315,8 @@ function applyBridgeCuts(
         bboxClose &&
         prev.isClosed &&
         curr.isClosed &&
+        !prev.hasLeadInBridge &&
+        !curr.hasLeadInBridge &&
         !prev.hasCustomStart &&
         !curr.hasCustomStart &&
         !(prev.bridgedPartIds?.length > 1);
@@ -2456,6 +3380,7 @@ function applyBridgeCuts(
               from: clonePoint(bridgeSeg.from),
               to: clonePoint(bridgeSeg.to),
               length: Number(pair.dist.toFixed(1)),
+              bridgeKind: 'standard',
             });
             continue;
           }
@@ -2751,8 +3676,49 @@ function buildRemnantTravelMetrics(fullMetrics, baseMetrics, remnantPlan) {
   };
 }
 
+function buildRemnantOptionsFromPathOptions(options = {}, fallbackMode = REMNANT_MODES.OFF) {
+  return {
+    remnantMode: options.remnantMode ?? fallbackMode,
+    maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+    actualSheetWidthMm: options.actualSheetWidthMm,
+    edgeSeekOffsetY: options.edgeSeekOffsetY,
+    edgeSeekOffsetX: options.edgeSeekOffsetX,
+    overcutMm: options.overcutMm,
+    clampYToZero: options.clampYToZero,
+    clampXToZero: options.clampXToZero,
+    clearanceMm: options.remnantClearanceMm,
+    minShortMm: options.remnantMinShortMm ?? options.remnantMinYMm,
+    minLongMm: options.remnantMinLongMm ?? options.remnantMinXMm,
+    maxSegmentLengthMm: options.remnantMaxSegmentLengthMm,
+    smallPartMaxXMm: options.smallPartMaxXMm,
+    smallPartBothMaxMm: options.smallPartBothMaxMm ?? options.smallPartBothLtMm,
+    customRects: options.customRemnantRects,
+  };
+}
+
+function measureScheduledProgram(program, bodyContours, ripCutEntry, remnantPlan) {
+  if (
+    remnantPlan &&
+    remnantPlan.effectiveMode !== REMNANT_MODES.OFF &&
+    remnantPlan.cutContours?.length > 0
+  ) {
+    const scheduled = scheduleSynchronizedCycle(bodyContours, ripCutEntry, remnantPlan);
+    return computeProgramMetrics({ ...program, contours: scheduled });
+  }
+  const lastEnd =
+    bodyContours.length > 0 ? bodyContours[bodyContours.length - 1].endPoint : ORIGIN_POINT;
+  const fullRip = buildFullRipCutContour(ripCutEntry, lastEnd);
+  const full = fullRip ? [...bodyContours, fullRip] : bodyContours;
+  return computeProgramMetrics({ ...program, contours: full });
+}
+
 /**
  * Chạy tối ưu đường cắt theo chế độ Tối Ưu duy nhất.
+ * Thứ tự bất biến (Lát 3C-4):
+ * 1) Tính Tôn thừa giữ lại (Tầng 1) TRƯỚC -> nạp toàn bộ đa giác tôn thừa vào cảnh va chạm cầu nối.
+ * 2) Tối ưu thứ tự phôi/lỗ -> áp dụng Gap giữ phôi.
+ * 3) Áp dụng Cầu nối kiêm chẻ xương (<= 300 mm, bỏ qua phôi Gap, cấm chạm tôn thừa < 1 mm) rồi Cắt nối cầu thường.
+ * 4) Hoàn tất Bảo toàn Khung chữ L (Tầng 2) chỉ cho các túi đặc nặng >= 0.15 m² chưa nối cầu qua được -> ghép cuốn chiếu.
  */
 export function optimizeCuttingPath(program, options = {}) {
   if (!program || !Array.isArray(program.contours)) {
@@ -2770,10 +3736,17 @@ export function optimizeCuttingPath(program, options = {}) {
     options.bridgeCutEnabled ?? CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.ENABLED;
   const bridgeMaxDistanceMm =
     options.bridgeMaxDistanceMm ?? CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM;
+  const skeletonBridgeMaxDistanceMm =
+    options.skeletonBridgeMaxDistanceMm ??
+    CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_DISTANCE_MM;
   const customStartPoints = options.customStartPoints || {};
 
   const validation =
-    options.precomputedValidation ?? validateSheet(program, { excludeRipCutFromYCheck: true });
+    options.precomputedValidation ??
+    validateSheet(program, {
+      maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      excludeRipCutFromYCheck: true,
+    });
   const sheetBounds = computeSheetBounds(program.contours);
   const activeMicroJointPartIds = resolveActiveMicroJointIds(validation, {
     microJointEnabled,
@@ -2781,6 +3754,27 @@ export function optimizeCuttingPath(program, options = {}) {
     smallPartBothMaxMm: options.smallPartBothMaxMm ?? options.smallPartBothLtMm,
     microJointOverrides: options.microJointOverrides,
   });
+
+  // 1. KHÓA THỨ TỰ: Tính Tôn thừa giữ lại (Tầng 1) TRƯỚC khi tính cầu nối
+  const remnantMode = options.remnantMode ?? REMNANT_MODES.OFF;
+  let tier1Plan = options.tier1Plan ?? null;
+  let externalRemnantPlan = options.remnantPlan ?? null;
+  if (!tier1Plan && !externalRemnantPlan && remnantMode && remnantMode !== REMNANT_MODES.OFF) {
+    tier1Plan = computeTier1RemnantPlan(
+      validation,
+      buildRemnantOptionsFromPathOptions(options, remnantMode),
+    );
+  }
+
+  const keepPolysForBridge = tier1Plan
+    ? (tier1Plan.keepOuterPolygons ?? [])
+    : externalRemnantPlan
+      ? (externalRemnantPlan.keepOuterPolygons ??
+        (externalRemnantPlan.polygons || []).filter((p) => p.kind !== 'in_hole'))
+      : [];
+
+  const bridgeScene =
+    options.precomputedBridgeScene ?? buildBridgeSceneGeometry(validation, keepPolysForBridge);
 
   const startPos = ORIGIN_POINT;
   const endTarget = validation.ripCut
@@ -2799,23 +3793,43 @@ export function optimizeCuttingPath(program, options = {}) {
     ? optimizeSafeCutDP(rootNodes, validation.ripCut, startPos, endTarget, ctx)
     : optimizeFreeOrder(rootNodes, validation.ripCut, startPos, endTarget, ctx);
 
-  // Áp dụng Gap giữ phôi
+  // 2. Áp dụng Gap giữ phôi
   const { contours: afterGap, microJoints } = applyMicroJoints(
     bodyContours,
     activeMicroJointPartIds,
     microJointMm,
   );
 
-  // Áp dụng Cắt nối cầu (chống va chạm hình học tuyệt đối + tái neo khe 4 mm)
-  const { contours: afterBridge, bridges } = bridgeCutEnabled
-    ? applyBridgeCuts(
-        afterGap,
-        validation,
-        activeMicroJointPartIds,
-        bridgeMaxDistanceMm,
-        validation.ripCut,
-      )
-    : { contours: afterGap, bridges: [] };
+  // 3. Áp dụng Cầu nối kiêm chẻ xương (<= 300 mm) rồi Cắt nối cầu thường (<= 25 mm)
+  // Cả 2 đều dùng chung bridgeScene (cấm chạm tôn thừa < 1.0 mm) & bỏ qua tuyệt đối phôi có Gap giữ phôi
+  let afterBridge = afterGap;
+  let bridges = [];
+  let handledPocketIds = new Set();
+
+  if (bridgeCutEnabled) {
+    const skelRes = tier1Plan
+      ? planAndApplySkeletonBridges(
+          afterGap,
+          validation,
+          activeMicroJointPartIds,
+          tier1Plan,
+          bridgeScene,
+          { skeletonBridgeMaxDistanceMm, safeCutEnabled },
+        )
+      : { contours: afterGap, bridges: [], handledPocketIds: new Set() };
+    handledPocketIds = skelRes.handledPocketIds;
+
+    const stdRes = applyBridgeCuts(
+      skelRes.contours,
+      validation,
+      activeMicroJointPartIds,
+      bridgeMaxDistanceMm,
+      validation.ripCut,
+      bridgeScene,
+    );
+    afterBridge = stdRes.contours;
+    bridges = [...skelRes.bridges, ...stdRes.bridges];
+  }
 
   // Chu trình nền (phôi + lỗ + đường chia + nối cầu + cắt đứt cuối tấm trọn vẹn)
   const baseLastEnd =
@@ -2831,29 +3845,10 @@ export function optimizeCuttingPath(program, options = {}) {
   };
   const baseMetrics = computeProgramMetrics(baseProgram);
 
-  // Tính hoặc dùng lại phương án Tôn thừa & Bảo toàn Khung chữ L (nếu đang bật)
-  const remnantMode = options.remnantMode ?? REMNANT_MODES.OFF;
-  let remnantPlan = options.remnantPlan ?? null;
-  if (!remnantPlan && remnantMode && remnantMode !== REMNANT_MODES.OFF) {
-    remnantPlan = computeRemnantPlan(validation, {
-      remnantMode,
-      maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
-      actualSheetWidthMm: options.actualSheetWidthMm,
-      edgeSeekOffsetY: options.edgeSeekOffsetY,
-      edgeSeekOffsetX: options.edgeSeekOffsetX,
-      overcutMm: options.overcutMm,
-      clampYToZero: options.clampYToZero,
-      clampXToZero: options.clampXToZero,
-      clearanceMm: options.remnantClearanceMm,
-      minShortMm: options.remnantMinShortMm ?? options.remnantMinYMm,
-      minLongMm: options.remnantMinLongMm ?? options.remnantMinXMm,
-      maxSegmentLengthMm: options.remnantMaxSegmentLengthMm,
-      topFramePitchMm: options.topFramePitchMm,
-      smallPartMaxXMm: options.smallPartMaxXMm,
-      smallPartBothMaxMm: options.smallPartBothMaxMm ?? options.smallPartBothLtMm,
-      customRects: options.customRemnantRects,
-    });
-  }
+  // 4. Hoàn tất Bảo toàn Khung chữ L (Tầng 2) chỉ cho túi đặc nặng >= 0.15 m² chưa nối cầu qua được
+  const remnantPlan = tier1Plan
+    ? finalizeTier2RemnantPlan(tier1Plan, validation, { handledPocketIds })
+    : externalRemnantPlan;
 
   let optimizedProgram = baseProgram;
   let fullMetrics = baseMetrics;
@@ -2901,12 +3896,17 @@ export function optimizeCuttingPath(program, options = {}) {
 function pickBestComboInBranch(combos) {
   const tieMm = CNC_GUARDRAILS.AUTO_PILOT_DEFAULTS.TIE_BREAK_MM;
   const tieRatio = CNC_GUARDRAILS.AUTO_PILOT_DEFAULTS.TIE_BREAK_RATIO;
-  let minTotal = Number.POSITIVE_INFINITY;
+  const pierceWeightMm = CNC_GUARDRAILS.AUTO_PILOT_DEFAULTS.PIERCE_WEIGHT_MM;
+
+  const scoreOf = (c) => c.metrics.totalDistance + pierceWeightMm * c.metrics.pierceCount;
+
+  let minScore = Number.POSITIVE_INFINITY;
   for (const c of combos) {
-    if (c.metrics.totalDistance < minTotal) minTotal = c.metrics.totalDistance;
+    const sc = scoreOf(c);
+    if (sc < minScore) minScore = sc;
   }
-  const tieTol = Math.max(tieMm, minTotal * tieRatio);
-  const finalists = combos.filter((c) => c.metrics.totalDistance <= minTotal + tieTol);
+  const tieTol = Math.max(tieMm, minScore * tieRatio);
+  const finalists = combos.filter((c) => scoreOf(c) <= minScore + tieTol);
   finalists.sort((a, b) => {
     if (a.metrics.pierceCount !== b.metrics.pierceCount) {
       return a.metrics.pierceCount - b.metrics.pierceCount;
@@ -2923,13 +3923,12 @@ function pickBestComboInBranch(combos) {
 }
 
 /**
- * AUTO-PILOT ĐÁNH GIÁ NHANH ĐỦ 8 TỔ HỢP:
+ * AUTO-PILOT ĐÁNH GIÁ ĐỦ 8 TỔ HỢP SAU KHI GHÉP TÔN THỪA CUỐN CHIẾU (LÁT 3C-4):
  * Cắt An Toàn (Bật/Tắt) × Lỗ (Trước/Sau) × Cắt nối cầu (Bật/Tắt)
+ * - Tính Tầng 1 Tôn thừa & cảnh va chạm cầu nối đúng 1 lần; cache nhát xẻ Tầng 2 theo pocket.id
+ *   và cặp hình học Cầu nối kiêm chẻ xương để chấm đủ 8 tổ hợp cực nhanh trên lô 15–20 tệp.
+ * - Mỗi tổ hợp chấm theo tổng quãng đường thực tế SAU KHI ghép tôn thừa cuốn chiếu + trọng số mồi (120 mm/mồi).
  * - Tự động bật Gap giữ phôi nếu tấm có >= 1 chi tiết thỏa ngưỡng phôi nhỏ; ngược lại giữ Tắt.
- * - Tối ưu tốc độ 5–6×: dựng validation, rootNodes, bridgeScene đúng 1 lần; bỏ lặp holeCutMode khi 0 lỗ;
- *   tái sử dụng Safe-Cut DP trong nhánh FreeOrder; tách bodyContours khỏi applyBridgeCuts.
- * - Tie-break trong cùng nhánh: chênh <= max(10 mm, 0.05% totalDistance) ưu tiên ít pierceCount hơn
- *   (tận dụng Cắt nối cầu), rồi Lỗ = Trước, rồi Cắt nối cầu = Tắt.
  * - CHỈ tự động tắt Cắt An Toàn nếu bestUnsafe giảm thêm >= unsafeMinExtraGainPct (mặc định 3%) so với bestSafe.
  */
 export function autoPilotOptimizeSheet(program, options = {}) {
@@ -2947,22 +3946,44 @@ export function autoPilotOptimizeSheet(program, options = {}) {
   const microJointMm = options.microJointMm ?? CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.DEFAULT_MM;
   const bridgeMaxDistanceMm =
     options.bridgeMaxDistanceMm ?? CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM;
+  const skeletonBridgeMaxDistanceMm =
+    options.skeletonBridgeMaxDistanceMm ??
+    CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_DISTANCE_MM;
   const smallPartMaxXMm =
     options.smallPartMaxXMm ?? CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_MAX_X_MM;
   const smallPartBothMaxMm =
     options.smallPartBothMaxMm ??
     options.smallPartBothLtMm ??
     CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_MAX_MM;
+  const remnantMode = options.remnantMode ?? CNC_GUARDRAILS.REMNANT_DEFAULTS.MODE;
 
   const validation =
-    options.precomputedValidation ?? validateSheet(program, { excludeRipCutFromYCheck: true });
+    options.precomputedValidation ??
+    validateSheet(program, {
+      maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      excludeRipCutFromYCheck: true,
+    });
   const sheetBounds = computeSheetBounds(program.contours);
   const smallPartIds = detectSmallPartIds(validation.parts, {
-    maxXMm: smallPartMaxXMm,
-    bothMaxMm: smallPartBothMaxMm,
+    smallPartMaxXMm,
+    smallPartBothMaxMm,
   });
   const autoMicroJointEnabled = smallPartIds.size > 0;
   const activeGapIds = autoMicroJointEnabled ? smallPartIds : new Set();
+
+  // Tính Tầng 1 Tôn thừa, cảnh va chạm & Tầng 2 nền đúng 1 lần (cache theo pocket.id cho 8 tổ hợp)
+  const tier1Plan =
+    remnantMode && remnantMode !== REMNANT_MODES.OFF
+      ? computeTier1RemnantPlan(
+          validation,
+          buildRemnantOptionsFromPathOptions(options, remnantMode),
+        )
+      : null;
+  const tier2NoBridge = tier1Plan ? finalizeTier2RemnantPlan(tier1Plan, validation) : null;
+  const bridgeScene = buildBridgeSceneGeometry(
+    validation,
+    tier1Plan?.keepOuterPolygons ?? [],
+  );
 
   const startPos = ORIGIN_POINT;
   const endTarget = validation.ripCut
@@ -2971,14 +3992,6 @@ export function autoPilotOptimizeSheet(program, options = {}) {
 
   const rootNodes = buildProductionTree(validation);
   const hasHoles = (validation.holes?.length || 0) > 0;
-  const bridgeScene = buildBridgeSceneGeometry(validation);
-
-  const measureBody = (contours) => {
-    const lastEnd = contours.length > 0 ? contours[contours.length - 1].endPoint : ORIGIN_POINT;
-    const fullRip = buildFullRipCutContour(validation.ripCut, lastEnd);
-    const full = fullRip ? [...contours, fullRip] : contours;
-    return computeProgramMetrics({ ...program, contours: full });
-  };
 
   const evaluatePairForMode = (safeCutEnabled, holeCutMode, cachedSafeBody = null) => {
     const ctx = {
@@ -2992,17 +4005,44 @@ export function autoPilotOptimizeSheet(program, options = {}) {
       : optimizeFreeOrder(rootNodes, validation.ripCut, startPos, endTarget, ctx, cachedSafeBody);
 
     const { contours: afterGap } = applyMicroJoints(body, activeGapIds, microJointMm);
-    const noBridgeMetrics = measureBody(afterGap);
-
-    const { contours: afterBridge, bridges } = applyBridgeCuts(
+    const noBridgeMetrics = measureScheduledProgram(
+      program,
       afterGap,
+      validation.ripCut,
+      tier2NoBridge,
+    );
+
+    const skelRes = tier1Plan
+      ? planAndApplySkeletonBridges(
+          afterGap,
+          validation,
+          activeGapIds,
+          tier1Plan,
+          bridgeScene,
+          { skeletonBridgeMaxDistanceMm, safeCutEnabled },
+        )
+      : { contours: afterGap, bridges: [], handledPocketIds: new Set() };
+
+    const stdRes = applyBridgeCuts(
+      skelRes.contours,
       validation,
       activeGapIds,
       bridgeMaxDistanceMm,
       validation.ripCut,
       bridgeScene,
     );
-    const bridgeMetrics = bridges.length > 0 ? measureBody(afterBridge) : noBridgeMetrics;
+    const allBridges = [...skelRes.bridges, ...stdRes.bridges];
+    const tier2WithBridge =
+      tier1Plan && skelRes.handledPocketIds.size > 0
+        ? finalizeTier2RemnantPlan(tier1Plan, validation, {
+            handledPocketIds: skelRes.handledPocketIds,
+          })
+        : tier2NoBridge;
+
+    const bridgeMetrics =
+      allBridges.length > 0
+        ? measureScheduledProgram(program, stdRes.contours, validation.ripCut, tier2WithBridge)
+        : noBridgeMetrics;
 
     return {
       body,
@@ -3012,13 +4052,15 @@ export function autoPilotOptimizeSheet(program, options = {}) {
         bridgeCutEnabled: false,
         metrics: noBridgeMetrics,
         bridgeCount: 0,
+        skeletonBridgeCount: 0,
       },
       withBridge: {
         safeCutEnabled,
         holeCutMode,
         bridgeCutEnabled: true,
         metrics: bridgeMetrics,
-        bridgeCount: bridges.length,
+        bridgeCount: allBridges.length,
+        skeletonBridgeCount: skelRes.bridges.length,
       },
     };
   };
@@ -3072,7 +4114,32 @@ export function autoPilotOptimizeSheet(program, options = {}) {
 
   const autoDisabledSafeCut = unsafeExtraGainPct >= unsafeMinExtraGainPct;
   const winner = autoDisabledSafeCut ? bestUnsafe : bestSafe;
-  const originalMetrics = computeProgramMetrics(program);
+
+  // Đo Tệp gốc cùng Tầng tôn thừa nền để tỷ lệ so sánh công bằng
+  let originalMetrics;
+  if (
+    tier2NoBridge &&
+    tier2NoBridge.effectiveMode !== REMNANT_MODES.OFF &&
+    tier2NoBridge.cutContours?.length > 0
+  ) {
+    const origBody = validation.classifiedContours
+      .filter((c) => c.role !== 'rip_cut')
+      .map((c) => ({
+        ...c.contour,
+        partId: c.id,
+        partMinX: c.bounds.minX,
+        role: c.role,
+      }));
+    originalMetrics = measureScheduledProgram(
+      program,
+      origBody,
+      validation.ripCut,
+      tier2NoBridge,
+    );
+  } else {
+    originalMetrics = computeProgramMetrics(program);
+  }
+
   const vsOriginalPct =
     originalMetrics.totalDistance > 0
       ? Number(
@@ -3090,7 +4157,7 @@ export function autoPilotOptimizeSheet(program, options = {}) {
     holeCutMode: winner.holeCutMode,
     bridgeCutEnabled: winner.bridgeCutEnabled,
     microJointEnabled: autoMicroJointEnabled,
-    remnantMode: CNC_GUARDRAILS.REMNANT_DEFAULTS.MODE,
+    remnantMode,
   };
 
   const summary = {
@@ -3121,9 +4188,9 @@ export function autoPilotOptimizeSheet(program, options = {}) {
 
 /**
  * So sánh 2 dòng duy nhất: Tệp gốc vs Tối Ưu.
- * Khi bật Tôn thừa / Bảo toàn Khung chữ L: áp dụng cùng logic chèn cuốn chiếu vào CẢ Tệp gốc lẫn Tối Ưu
- * để tính % So Sánh công bằng ở cả Tổng Không Tải và Tổng quãng đường, đồng thời tách riêng
- * dòng hiển thị Hành trình cắt tôn thừa (remnantTravelMetrics).
+ * - Tính Tầng 1 Tôn thừa 1 lần duy nhất cho cả 2 dòng.
+ * - Dòng Tệp gốc ghép Tầng 2 nền (không nối cầu); dòng Tối Ưu dùng chung Tầng 1 và ưu tiên
+ *   Cầu nối kiêm chẻ xương (nếu bật Cắt nối cầu) để thay thế nhát xẻ Khung chữ L độc lập.
  */
 export function compareCuttingModes(program, options = {}) {
   const originalBaseMetrics = computeProgramMetrics(program);
@@ -3133,26 +4200,17 @@ export function compareCuttingModes(program, options = {}) {
     excludeRipCutFromYCheck: true,
   });
 
-  let sharedRemnantPlan = options.remnantPlan ?? null;
-  if (!sharedRemnantPlan && remnantMode && remnantMode !== REMNANT_MODES.OFF) {
-    sharedRemnantPlan = computeRemnantPlan(origValidation, {
-      remnantMode,
-      maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
-      actualSheetWidthMm: options.actualSheetWidthMm,
-      edgeSeekOffsetY: options.edgeSeekOffsetY,
-      edgeSeekOffsetX: options.edgeSeekOffsetX,
-      overcutMm: options.overcutMm,
-      clampYToZero: options.clampYToZero,
-      clampXToZero: options.clampXToZero,
-      clearanceMm: options.remnantClearanceMm,
-      minShortMm: options.remnantMinShortMm ?? options.remnantMinYMm,
-      minLongMm: options.remnantMinLongMm ?? options.remnantMinXMm,
-      maxSegmentLengthMm: options.remnantMaxSegmentLengthMm,
-      topFramePitchMm: options.topFramePitchMm,
-      smallPartMaxXMm: options.smallPartMaxXMm,
-      smallPartBothMaxMm: options.smallPartBothMaxMm ?? options.smallPartBothLtMm,
-      customRects: options.customRemnantRects,
-    });
+  let sharedTier1 = options.tier1Plan ?? null;
+  let origRemnantPlan = options.remnantPlan ?? null;
+
+  if (!origRemnantPlan && !sharedTier1 && remnantMode && remnantMode !== REMNANT_MODES.OFF) {
+    sharedTier1 = computeTier1RemnantPlan(
+      origValidation,
+      buildRemnantOptionsFromPathOptions(options, remnantMode),
+    );
+  }
+  if (!origRemnantPlan && sharedTier1) {
+    origRemnantPlan = finalizeTier2RemnantPlan(sharedTier1, origValidation);
   }
 
   // Xây phương án Tệp gốc (nếu bật Tôn thừa thì chèn cùng logic cuốn chiếu để so sánh công bằng)
@@ -3161,9 +4219,9 @@ export function compareCuttingModes(program, options = {}) {
   let originalRemnantTravelMetrics = null;
 
   if (
-    sharedRemnantPlan &&
-    sharedRemnantPlan.effectiveMode !== REMNANT_MODES.OFF &&
-    sharedRemnantPlan.cutContours?.length > 0
+    origRemnantPlan &&
+    origRemnantPlan.effectiveMode !== REMNANT_MODES.OFF &&
+    origRemnantPlan.cutContours?.length > 0
   ) {
     const origBody = origValidation.classifiedContours
       .filter((c) => c.role !== 'rip_cut')
@@ -3176,7 +4234,7 @@ export function compareCuttingModes(program, options = {}) {
     const scheduledOrig = scheduleSynchronizedCycle(
       origBody,
       origValidation.ripCut,
-      sharedRemnantPlan,
+      origRemnantPlan,
     ).map((c, idx) => ({ ...c, id: idx + 1 }));
 
     originalProgramWithRemnant = {
@@ -3187,14 +4245,16 @@ export function compareCuttingModes(program, options = {}) {
     originalRemnantTravelMetrics = buildRemnantTravelMetrics(
       originalFullMetrics,
       originalBaseMetrics,
-      sharedRemnantPlan,
+      origRemnantPlan,
     );
   }
 
-  // Xây phương án Tối Ưu duy nhất
+  // Xây phương án Tối Ưu duy nhất (dùng chung sharedTier1 để kích hoạt Cầu nối kiêm chẻ xương & né tôn thừa)
   const optResult = optimizeCuttingPath(program, {
     ...options,
-    remnantPlan: sharedRemnantPlan,
+    precomputedValidation: origValidation,
+    tier1Plan: sharedTier1 ?? undefined,
+    remnantPlan: sharedTier1 ? undefined : origRemnantPlan,
     mode: OPTIMIZE_MODES.OPTIMAL,
   });
 
@@ -3253,7 +4313,7 @@ export function compareCuttingModes(program, options = {}) {
       remnantTravelMetrics: originalRemnantTravelMetrics,
       microJoints: [],
       bridges: [],
-      remnantPlan: sharedRemnantPlan,
+      remnantPlan: origRemnantPlan,
       activeMicroJointPartIds: [],
     },
     optimized: optResult,
@@ -3261,7 +4321,7 @@ export function compareCuttingModes(program, options = {}) {
       [OPTIMIZE_MODES.OPTIMAL]: optResult,
     },
     comparisonRows,
-    remnantPlan: sharedRemnantPlan,
+    remnantPlan: optResult.remnantPlan ?? origRemnantPlan,
   };
 }
 

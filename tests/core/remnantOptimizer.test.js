@@ -234,7 +234,7 @@ describe('remnantOptimizer + Bảo toàn Khung chữ L — Golden Test Lát 3C-3
     assertValidSeYoungOutput(generateSeYoungCnc(opt.program));
   });
 
-  it('Golden Test 290.CNC — Đủ Dạng (1) chữ nhật ngoài (ngang + đứng, chia đoạn <= 3000 mm) & Dạng (3) Tôn thừa trong lỗ (0 mm cắt thêm cho 2 lỗ trống + 2 phần dư quanh phôi Cấp 2)', () => {
+  it('Golden Test 290.CNC — Đủ Dạng (1) chữ nhật ngoài (ngang + đứng, chia đoạn <= 3000 mm) & Dạng (3) Tôn thừa trong lỗ (chỉ giữ đúng 2 lỗ trống hoàn toàn 1055x700, bỏ 2 lỗ có phôi Cấp 2)', () => {
     const { program, validation } = loadAdjusted('290.CNC');
 
     const plan = computeRemnantPlan(validation, {
@@ -247,26 +247,19 @@ describe('remnantOptimizer + Bảo toàn Khung chữ L — Golden Test Lát 3C-3
     expect(plan.splitLines.length).toBeGreaterThanOrEqual(1);
     expect(plan.minRemnantClearanceMm).toBeGreaterThanOrEqual(4);
 
-    // Dạng (3): Tôn thừa trong lỗ (0 mm cắt thêm): 2 lỗ trống 1055x700 + 2 phần dư quanh phôi Cấp 2 (#5, #8)
-    expect(plan.inHoleRemnants).toHaveLength(4);
-    const fullHoles = plan.inHoleRemnants.filter((h) => h.isFullHole);
-    const partialHoles = plan.inHoleRemnants.filter((h) => !h.isFullHole);
-    expect(fullHoles).toHaveLength(2);
-    expect(partialHoles).toHaveLength(2);
-    for (const fh of fullHoles) {
+    // Dạng (3): Tôn thừa trong lỗ (0 mm cắt thêm): chỉ giữ 2 lỗ trái trống hoàn toàn 1055x700 (bỏ 2 lỗ phải đã có phôi Cấp 2 #5, #8)
+    expect(plan.inHoleRemnants).toHaveLength(2);
+    for (const fh of plan.inHoleRemnants) {
+      expect(fh.isFullHole).toBe(true);
       expect(fh.width).toBeCloseTo(1055, 0);
       expect(fh.height).toBeCloseTo(700, 0);
       expect(fh.cutLengthMm).toBe(0);
-    }
-    for (const ph of partialHoles) {
-      expect(Math.min(ph.width, ph.height)).toBeGreaterThanOrEqual(100);
-      expect(Math.max(ph.width, ph.height)).toBeGreaterThanOrEqual(500);
-      expect(ph.cutLengthMm).toBe(0);
+      expect(fh.contour?.segments?.length).toBeGreaterThanOrEqual(4);
     }
 
     // Diện tích trong lỗ được cộng vào tổng diện tích tái sử dụng
-    expect(plan.inHoleAreaM2).toBeGreaterThan(1.8);
-    expect(plan.totalRemnantAreaM2).toBeGreaterThan(2.5);
+    expect(plan.inHoleAreaM2).toBeGreaterThan(1.4);
+    expect(plan.totalRemnantAreaM2).toBeGreaterThan(2.2);
     expect(plan.reliefIntrusionCount).toBe(0);
 
     const opt = optimizeCuttingPath(program, {
@@ -359,21 +352,20 @@ describe('remnantOptimizer + Bảo toàn Khung chữ L — Golden Test Lát 3C-3
     assertValidSeYoungOutput(generateSeYoungCnc(opt.program));
   });
 
-  it('Golden Test 292.CNC & 391.CNC — Mở bung biên Trên theo nhịp 1200-1500 mm gọn gàng, 0 cắt đứt Y=0/X=0, 0 xâm nhập phôi', () => {
-    for (const [filename, ripX] of [
-      ['292.CNC', 5967.2],
-      ['391.CNC', 5999.5],
+  it('Golden Test 292.CNC & 391.CNC — Bỏ chia nhịp máy móc top_frame_split; 292 về 0 nhát xẻ và 391 chỉ giữ 1 nhát xẻ mảng đặc nặng >= 0.15 m², 0 xâm nhập phôi', () => {
+    for (const [filename, ripX, expectedReliefCount] of [
+      ['292.CNC', 5967.2, 0],
+      ['391.CNC', 5999.5, 1],
     ]) {
       const { program, validation } = loadAdjusted(filename);
       const smart = computeRemnantPlan(validation, {
         remnantMode: REMNANT_MODES.SMART,
         maxY: 1200,
-        topFramePitchMm: 1500,
       });
 
       expect(smart.rects).toHaveLength(0);
-      expect(smart.reliefContours.length).toBeGreaterThanOrEqual(2);
-      expect(smart.reliefContours.length).toBeLessThanOrEqual(8);
+      expect(smart.reliefContours.filter((c) => c.reliefKind === 'top_frame_split')).toHaveLength(0);
+      expect(smart.reliefContours).toHaveLength(expectedReliefCount);
       expect(smart.reliefIntrusionCount).toBe(0);
       expect(checkContoursIntrudeParts(smart.cutContours, validation.parts)).toHaveLength(0);
       assertLFramePreserved(smart.reliefContours, smart.scanBounds.partsMinX, smart.scanBounds.partsMinY);
@@ -410,7 +402,7 @@ describe('remnantOptimizer + Bảo toàn Khung chữ L — Golden Test Lát 3C-3
     expect(smart.cutContours).toHaveLength(0);
   });
 
-  it('Khóa kỹ thuật #2 — Bảo vệ tấm lưới phôi nhỏ dài 5–6 m (>= 70% phôi nhỏ, 0 mảng đặc nặng >= 0.08 m²) không xẻ khung trên', () => {
+  it('Khóa kỹ thuật #2 — Bảo vệ tấm lưới phôi nhỏ dài 5–6 m (>= 70% phôi nhỏ, 0 mảng đặc nặng >= 0.15 m²) không xẻ khung trên', () => {
     // Tạo chương trình giả lập dài 5600 mm gồm lưới dày đặc 150 phôi nhỏ 180x180 mm phủ đều cả tấm
     const lines = ['N00 G90', 'N01 G00 X0.0 Y0.0'];
     let n = 2;
@@ -440,14 +432,12 @@ describe('remnantOptimizer + Bảo toàn Khung chữ L — Golden Test Lát 3C-3
     const plan = computeRemnantPlan(validation, {
       remnantMode: REMNANT_MODES.SMART,
       maxY: 1200,
-      topFramePitchMm: 1500,
     });
     expect(plan.isDenseSmallPartGrid).toBe(true);
-    const topSplits = plan.reliefContours.filter((c) => c.reliefKind === 'top_frame_split');
-    expect(topSplits).toHaveLength(0);
+    expect(plan.reliefContours).toHaveLength(0);
   });
 
-  it('Golden Test 197.CNC & 16617.CNC — Giữ tương thích 2 tệp gốc, chặn xẻ khe hẹp 4 mm trên 16617.CNC, so sánh công bằng 2 dòng và kéo thả 4 cạnh khung chữ nhật', () => {
+  it('Golden Test 197.CNC & 16617.CNC — Giữ tương thích 2 tệp gốc, nâng ngưỡng 0.15 m² trên 16617.CNC (0 nhát xẻ), so sánh công bằng 2 dòng và kéo thả 4 cạnh khung chữ nhật', () => {
     // 197.CNC
     const f197 = loadAdjusted('197.CNC');
     const plan197 = computeRemnantPlan(f197.validation, {
@@ -499,13 +489,13 @@ describe('remnantOptimizer + Bảo toàn Khung chữ L — Golden Test Lát 3C-3
       expect(cmpOn.optimized.remnantTravelMetrics.pierceCount).toBeGreaterThan(0);
     }
 
-    // 16617.CNC — đã chặn 3 nhát xẻ chui khe 4 mm, chỉ còn 2 nhát xẻ mảng đặc rộng thật sự
+    // 16617.CNC — bỏ top_frame_split và nâng ngưỡng mảng đặc nặng lên 0.15 m² -> 0 nhát xẻ thừa
     const f16617 = loadAdjusted('16617.CNC');
     const plan16617 = computeRemnantPlan(f16617.validation, {
       remnantMode: REMNANT_MODES.SMART,
       maxY: 1200,
     });
-    expect(plan16617.reliefContours).toHaveLength(2);
+    expect(plan16617.reliefContours).toHaveLength(0);
     expect(plan16617.reliefIntrusionCount).toBe(0);
     assertLFramePreserved(
       plan16617.reliefContours,

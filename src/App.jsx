@@ -7,6 +7,7 @@ import {
   autoPilotOptimizeSheet,
   compareCuttingModes,
   computeRemnantPlan,
+  computeTier1RemnantPlan,
   detectSmallPartIds,
   generateSeYoungCnc,
   optimizeCuttingPath,
@@ -47,8 +48,8 @@ function createInitialParams() {
 function createInitialSheetConfig(params, validation) {
   const smallIds = validation
     ? detectSmallPartIds(validation.parts, {
-        maxXMm: params.smallPartMaxXMm,
-        bothMaxMm: params.smallPartBothLtMm,
+        smallPartMaxXMm: params.smallPartMaxXMm,
+        smallPartBothMaxMm: params.smallPartBothLtMm,
       })
     : new Set();
 
@@ -80,14 +81,37 @@ function buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects) {
     minShortMm: params.remnantMinShortMm,
     minLongMm: params.remnantMinLongMm,
     maxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
-    topFramePitchMm: params.topFramePitchMm,
     smallPartMaxXMm: params.smallPartMaxXMm,
     smallPartBothMaxMm: params.smallPartBothLtMm,
     customRects: sheetCustomRects,
   };
 }
 
-function runAutoPilotForSheet(sheetItem, params, sheetMicroJointOverrides, sheetCustomStarts) {
+function buildPathRemnantParams(params, sheetRemnantMode, sheetCustomRects = null) {
+  return {
+    remnantMode: sheetRemnantMode,
+    maxY: params.maxY,
+    actualSheetWidthMm: params.actualSheetWidthMm,
+    edgeSeekOffsetY: params.edgeSeekOffsetY,
+    edgeSeekOffsetX: params.edgeSeekOffsetX,
+    overcutMm: params.overcutMm,
+    clampYToZero: params.clampYToZero,
+    clampXToZero: params.clampXToZero,
+    remnantClearanceMm: params.remnantClearanceMm,
+    remnantMinShortMm: params.remnantMinShortMm,
+    remnantMinLongMm: params.remnantMinLongMm,
+    remnantMaxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
+    customRemnantRects: sheetCustomRects,
+  };
+}
+
+function runAutoPilotForSheet(
+  sheetItem,
+  params,
+  sheetMicroJointOverrides,
+  sheetCustomStarts,
+  sheetRemnantMode = REMNANT_MODES.SMART,
+) {
   const adj = adjustRipCut(sheetItem.parsed, {
     actualSheetWidthMm: params.actualSheetWidthMm,
     edgeSeekOffsetY: params.edgeSeekOffsetY,
@@ -102,8 +126,10 @@ function runAutoPilotForSheet(sheetItem, params, sheetMicroJointOverrides, sheet
     smallPartMaxXMm: params.smallPartMaxXMm,
     smallPartBothMaxMm: params.smallPartBothLtMm,
     bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
+    skeletonBridgeMaxDistanceMm: params.skeletonBridgeMaxDistanceMm,
     microJointOverrides: sheetMicroJointOverrides,
     customStartPoints: sheetCustomStarts,
+    ...buildPathRemnantParams(params, sheetRemnantMode),
   });
 
   return {
@@ -147,6 +173,7 @@ function resolveSheetExportState(sheetItem, ctx, options = {}) {
       params,
       sheetMicroJointOverrides,
       sheetCustomStarts,
+      sheetCfg.remnantMode ?? params.remnantMode,
     );
     sheetCfg = { ...sheetCfg, ...resolvedAuto };
   }
@@ -179,14 +206,6 @@ function resolveSheetExportState(sheetItem, ctx, options = {}) {
 
   let finalProgram;
   if (sheetMode === OPTIMIZE_MODES.OPTIMAL || hasSheetOverrides) {
-    const sheetRemnantPlan =
-      sheetRemnantMode !== REMNANT_MODES.OFF
-        ? computeRemnantPlan(
-            adj.program,
-            buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects),
-          )
-        : null;
-
     const opt = optimizeCuttingPath(adj.program, {
       mode: OPTIMIZE_MODES.OPTIMAL,
       safeCutEnabled: sheetSafeCutEnabled,
@@ -199,8 +218,9 @@ function resolveSheetExportState(sheetItem, ctx, options = {}) {
       microJointOverrides: sheetMicroJointOverrides,
       bridgeCutEnabled: sheetBridgeCutEnabled,
       bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
+      skeletonBridgeMaxDistanceMm: params.skeletonBridgeMaxDistanceMm,
       customStartPoints: sheetCustomStarts,
-      remnantPlan: sheetRemnantPlan,
+      ...buildPathRemnantParams(params, sheetRemnantMode, sheetCustomRects),
     });
     finalProgram = opt.program;
   } else {
@@ -215,7 +235,10 @@ function resolveSheetExportState(sheetItem, ctx, options = {}) {
         buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects),
       );
       if (sheetRemnantPlan?.cutContours?.length > 0) {
-        const val = validateSheet(baseProgram, { excludeRipCutFromYCheck: true });
+        const val = validateSheet(baseProgram, {
+          maxY: params.maxY,
+          excludeRipCutFromYCheck: true,
+        });
         const body = val.classifiedContours
           .filter((c) => c.role !== 'rip_cut')
           .map((c) => ({
@@ -373,8 +396,7 @@ export function App() {
       saved.edgeSeekOffsetX !== params.edgeSeekOffsetX ||
       saved.overcutMm !== params.overcutMm ||
       saved.clampYToZero !== params.clampYToZero ||
-      saved.clampXToZero !== params.clampXToZero ||
-      saved.topFramePitchMm !== params.topFramePitchMm;
+      saved.clampXToZero !== params.clampXToZero;
     if (ripChanged) {
       setHasManualRipCutEdit(true);
     }
@@ -384,6 +406,10 @@ export function App() {
       saved.smallPartMaxXMm !== params.smallPartMaxXMm ||
       saved.smallPartBothLtMm !== params.smallPartBothLtMm ||
       saved.bridgeMaxDistanceMm !== params.bridgeMaxDistanceMm ||
+      saved.skeletonBridgeMaxDistanceMm !== params.skeletonBridgeMaxDistanceMm ||
+      saved.remnantMinShortMm !== params.remnantMinShortMm ||
+      saved.remnantMinLongMm !== params.remnantMinLongMm ||
+      saved.remnantClearanceMm !== params.remnantClearanceMm ||
       saved.splitHalfMinSavingPerPierceMm !== params.splitHalfMinSavingPerPierceMm;
 
     setParams((prev) => ({
@@ -435,11 +461,13 @@ export function App() {
     if (!nextPending) return undefined;
 
     const timer = window.setTimeout(() => {
+      const pendingCfg = sheetConfigsById[nextPending.id];
       const resolved = runAutoPilotForSheet(
         nextPending,
         params,
         microJointOverridesBySheet[nextPending.id] ?? {},
         customStartPointsBySheet[nextPending.id] ?? {},
+        pendingCfg?.remnantMode ?? params.remnantMode,
       );
       setSheetConfigsById((prev) => {
         const cur = prev[nextPending.id];
@@ -571,9 +599,10 @@ export function App() {
     currentSheetOverrides,
   ]);
 
-  const remnantPlan = useMemo(() => {
+  // Tính Tầng 1 Tôn thừa duy nhất 1 lần khi tấm / tham số tôn thừa đổi (cache theo pocket.id cho mọi tổ hợp)
+  const tier1RemnantPlan = useMemo(() => {
     if (!adjustedResult) return null;
-    return computeRemnantPlan(
+    return computeTier1RemnantPlan(
       adjustedResult.program,
       buildRemnantOptions(params, activeConfig.remnantMode, currentCustomRemnantRects),
     );
@@ -597,8 +626,10 @@ export function App() {
       microJointOverrides: currentSheetOverrides,
       bridgeCutEnabled: activeConfig.bridgeCutEnabled,
       bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
+      skeletonBridgeMaxDistanceMm: params.skeletonBridgeMaxDistanceMm,
       customStartPoints: currentCustomStarts,
-      remnantPlan,
+      tier1Plan: tier1RemnantPlan,
+      ...buildPathRemnantParams(params, activeConfig.remnantMode, currentCustomRemnantRects),
     });
   }, [
     adjustedResult,
@@ -606,14 +637,12 @@ export function App() {
     activeConfig.holeCutMode,
     activeConfig.microJointEnabled,
     activeConfig.bridgeCutEnabled,
-    params.splitHalfMinSavingPerPierceMm,
-    params.microJointMm,
-    params.smallPartMaxXMm,
-    params.smallPartBothLtMm,
+    activeConfig.remnantMode,
+    params,
     currentSheetOverrides,
-    params.bridgeMaxDistanceMm,
     currentCustomStarts,
-    remnantPlan,
+    currentCustomRemnantRects,
+    tier1RemnantPlan,
   ]);
 
   const activePlan = useMemo(() => {
@@ -623,6 +652,11 @@ export function App() {
     }
     return comparison.original;
   }, [comparison, activeConfig.selectedMode]);
+
+  const effectiveRemnantPlan = useMemo(
+    () => activePlan?.remnantPlan ?? comparison?.remnantPlan ?? null,
+    [activePlan, comparison],
+  );
 
   const activeModeLabel = useMemo(() => {
     if (!comparison) return null;
@@ -903,7 +937,7 @@ export function App() {
           activeModeLabel={activeModeLabel}
           microJoints={activePlan?.microJoints ?? []}
           bridges={activePlan?.bridges ?? []}
-          remnantPlan={remnantPlan}
+          remnantPlan={effectiveRemnantPlan}
           activeMicroJointIds={activeMicroJointIds}
           customStartPoints={currentCustomStarts}
           onTogglePartMicroJoint={handleTogglePartMicroJoint}
@@ -917,7 +951,7 @@ export function App() {
           validation={selectedSheet?.validation ?? null}
           ripCutInfo={adjustedResult?.ripCutInfo ?? null}
           comparison={comparison}
-          remnantPlan={remnantPlan}
+          remnantPlan={effectiveRemnantPlan}
           remnantTravelMetrics={
             activePlan?.remnantTravelMetrics ??
             comparison?.optimized?.remnantTravelMetrics ??

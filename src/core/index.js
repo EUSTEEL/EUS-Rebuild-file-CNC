@@ -50,5 +50,7 @@ export {
   measureMinClearanceToParts,
   checkContoursIntrudeParts,
   clampRemnantRectEdge,
+  computeTier1RemnantPlan,
+  finalizeTier2RemnantPlan,
   computeRemnantPlan,
 } from './remnantOptimizer.js';

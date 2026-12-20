@@ -419,7 +419,7 @@ function drawRemnantOverlayLayer(
     });
   }
 
-  // 1c. Dạng (3): Tôn thừa trong lỗ (0 mm cắt thêm — tô xanh + nhãn Dài × Rộng)
+  // 1c. Dạng (3): Tôn thừa trong lỗ trống hoàn toàn (0 mm cắt thêm — tô màu phẳng chính xác theo biên lỗ thực tế, bỏ khung nét đứt)
   if (remnantPlan.inHoleRemnants?.length > 0) {
     remnantPlan.inHoleRemnants.forEach((hRem) => {
       const pBL = worldToScreen(hRem.x1, hRem.y1);
@@ -429,16 +429,27 @@ function drawRemnantOverlayLayer(
       const w = Math.abs(pTR.sx - pBL.sx);
       const h = Math.abs(pBL.sy - pTR.sy);
 
-      ctx.fillStyle = isRemnantView
-        ? 'rgba(20, 184, 166, 0.36)'
-        : 'rgba(20, 184, 166, 0.20)';
-      ctx.fillRect(x, y, w, h);
-
       ctx.save();
-      ctx.strokeStyle = '#2dd4bf';
-      ctx.lineWidth = 1.8;
-      ctx.setLineDash([5, 4]);
-      ctx.strokeRect(x, y, w, h);
+      ctx.fillStyle = isRemnantView
+        ? 'rgba(20, 184, 166, 0.34)'
+        : 'rgba(20, 184, 166, 0.18)';
+      ctx.beginPath();
+      if (hRem.contour?.segments?.length) {
+        traceContourPath(ctx, hRem.contour, worldToScreen);
+        ctx.closePath();
+        ctx.fill();
+      } else if (Array.isArray(hRem.points) && hRem.points.length >= 3) {
+        const p0 = worldToScreen(hRem.points[0].x, hRem.points[0].y);
+        ctx.moveTo(p0.sx, p0.sy);
+        for (let i = 1; i < hRem.points.length; i += 1) {
+          const pi = worldToScreen(hRem.points[i].x, hRem.points[i].y);
+          ctx.lineTo(pi.sx, pi.sy);
+        }
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.fillRect(x, y, w, h);
+      }
       ctx.restore();
 
       if (w > 46 && h > 24) {
@@ -1342,10 +1353,14 @@ export function CadCanvasPanel({
             if (step.role === 'rip_cut') {
               ctx.strokeStyle = '#f97316';
               ctx.lineWidth = 2.6;
-            } else if (step.role === 'remnant') {
+            } else if (
+              step.role === 'remnant_cut' ||
+              step.role === 'remnant_split' ||
+              step.role === 'remnant'
+            ) {
               ctx.strokeStyle = '#10b981';
               ctx.lineWidth = 2.5;
-            } else if (step.role === 'skeleton_chop') {
+            } else if (step.role === 'frame_relief' || step.role === 'skeleton_chop') {
               ctx.strokeStyle = '#e879f9';
               ctx.lineWidth = 2.3;
             } else if (step.role === 'hole') {

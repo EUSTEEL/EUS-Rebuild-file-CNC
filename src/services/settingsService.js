@@ -18,12 +18,13 @@ export const DEFAULT_WORKSHOP_SETTINGS = Object.freeze({
   remnantMinShortMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_SHORT_EDGE_MM,
   remnantMinLongMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_LONG_EDGE_MM,
   remnantClearanceMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.CLEARANCE_MM,
-  topFramePitchMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_DEFAULT_MM,
   remnantMaxSegmentLengthMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MAX_SEGMENT_LENGTH_MM,
   microJointMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.DEFAULT_MM,
   smallPartMaxXMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_MAX_X_MM,
   smallPartBothLtMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_MAX_MM,
   bridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
+  skeletonBridgeMaxDistanceMm:
+    CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_DISTANCE_MM,
   splitHalfMinSavingPerPierceMm: CNC_GUARDRAILS.SPLIT_HALF_MIN_SAVING_PER_PIERCE_MM,
   autoPilotUnsafeMinGainPct: CNC_GUARDRAILS.AUTO_PILOT_DEFAULTS.UNSAFE_MIN_EXTRA_GAIN_PCT,
 });
@@ -88,12 +89,6 @@ export function sanitizeWorkshopSettings(raw = {}) {
       CNC_GUARDRAILS.MIN_REMNANT_GAP_MM,
       50,
     ),
-    topFramePitchMm: toSafeNumber(
-      src.topFramePitchMm,
-      DEFAULT_WORKSHOP_SETTINGS.topFramePitchMm,
-      CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_MIN_MM,
-      CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_MAX_MM,
-    ),
     remnantMaxSegmentLengthMm: toSafeNumber(
       src.remnantMaxSegmentLengthMm,
       DEFAULT_WORKSHOP_SETTINGS.remnantMaxSegmentLengthMm,
@@ -123,6 +118,12 @@ export function sanitizeWorkshopSettings(raw = {}) {
       DEFAULT_WORKSHOP_SETTINGS.bridgeMaxDistanceMm,
       2,
       100,
+    ),
+    skeletonBridgeMaxDistanceMm: toSafeNumber(
+      src.skeletonBridgeMaxDistanceMm,
+      DEFAULT_WORKSHOP_SETTINGS.skeletonBridgeMaxDistanceMm,
+      CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MIN_MM,
+      CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_LIMIT_MM,
     ),
     splitHalfMinSavingPerPierceMm: toSafeNumber(
       src.splitHalfMinSavingPerPierceMm,

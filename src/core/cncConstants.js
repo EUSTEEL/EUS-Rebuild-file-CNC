@@ -38,6 +38,8 @@ export const CNC_GUARDRAILS = Object.freeze({
   AUTO_PILOT_DEFAULTS: Object.freeze({
     /** CHỈ tự bỏ tích Cắt An Toàn nếu phương án tắt giúp giảm thêm >= 3% tổng quãng đường so với phương án bật. */
     UNSAFE_MIN_EXTRA_GAIN_PCT: 3,
+    /** Trọng số quy đổi mỗi điểm bắt đầu (mm/mồi) khi chấm điểm 8 tổ hợp sau ghép tôn thừa cuốn chiếu. */
+    PIERCE_WEIGHT_MM: 120,
     /** Khoảng hòa quãng đường (mm) để ưu tiên tổ hợp ít điểm đục mồi hơn. */
     TIE_BREAK_MM: 10,
     /** Tỷ lệ hòa quãng đường (0.05%) để ưu tiên tổ hợp ít điểm đục mồi hơn. */
@@ -61,10 +63,16 @@ export const CNC_GUARDRAILS = Object.freeze({
     /** Alias tương thích ngược cho cài đặt đã lưu. */
     AUTO_BOTH_LT_MM: 200,
   }),
-  /** Thông số mặc định cho Cắt nối cầu. */
+  /** Thông số mặc định cho Cắt nối cầu (thường & Cầu nối kiêm chẻ xương). */
   BRIDGE_CUT_DEFAULTS: Object.freeze({
     ENABLED: false,
     MAX_DISTANCE_MM: 25,
+    /** Khe an toàn tối thiểu cấm mọi cầu nối cắt đè hoặc chạm < 1.0 mm vào đa giác tôn thừa Tầng 1. */
+    REMNANT_CLEARANCE_MM: 1.0,
+    /** Tầm với tối đa cho Cầu nối kiêm chẻ xương (mm), tùy chỉnh trong Cài đặt xưởng. */
+    SKELETON_BRIDGE_MAX_DISTANCE_MM: 300,
+    SKELETON_BRIDGE_MIN_MM: 25,
+    SKELETON_BRIDGE_MAX_LIMIT_MM: 600,
   }),
   /** Khổ tôn chuẩn trục Y mặc định (mm). */
   DEFAULT_MAX_Y_MM: 1200,
@@ -82,7 +90,7 @@ export const CNC_GUARDRAILS = Object.freeze({
     CLAMP_X_TO_ZERO: true,
     ALWAYS_FULL_CUT: true,
   }),
-  /** 4 chế độ xử lý tôn thừa & bảo toàn khung chữ L (Lát 3C-3). */
+  /** 4 chế độ xử lý tôn thừa & bảo toàn khung chữ L (Lát 3C-4). */
   REMNANT_MODES: Object.freeze([
     {
       id: 'off',
@@ -93,19 +101,19 @@ export const CNC_GUARDRAILS = Object.freeze({
       id: 'rect_only',
       shortLabel: '2. Chỉ khoanh chữ nhật',
       label:
-        'Chỉ khoanh hình chữ nhật đạt ngưỡng cạnh ngắn × cạnh dài + tôn thừa trong lỗ (0 mm cắt), không khoanh bám biên hay xẻ khung',
+        'Chỉ khoanh hình chữ nhật đạt ngưỡng cạnh ngắn × cạnh dài + tôn thừa trong lỗ trống (0 mm cắt), không khoanh bám biên hay xẻ khung',
     },
     {
       id: 'contour_extend',
       shortLabel: '3. Khoanh bám biên',
       label:
-        'Mở rộng chữ nhật giáp cạnh vát/cong thành hình thang vuông hoặc đa giác lồi sạch (1–2 đoạn trơn ≥ 4 mm) + tôn thừa trong lỗ, không xẻ khung',
+        'Mở rộng chữ nhật giáp cạnh vát/cong thành hình thang vuông hoặc đa giác lồi sạch (1–2 đoạn trơn ≥ 4 mm) + tôn thừa trong lỗ trống, không xẻ khung',
     },
     {
       id: 'smart',
       shortLabel: '4. Thông minh',
       label:
-        'Tự phối hợp Khoanh chữ nhật, Khoanh bám biên, Tôn thừa trong lỗ (0 mm cắt) & Bảo toàn Khung chữ L (giữ liền Trái/Dưới, mở khung Trên an toàn)',
+        'Tự phối hợp Khoanh chữ nhật, Khoanh bám biên, Tôn thừa trong lỗ trống (0 mm cắt), ưu tiên Cầu nối kiêm chẻ xương & chỉ xẻ độc lập Khung chữ L cho mảng nặng ≥ 0.15 m²',
     },
   ]),
   /** Thông số mặc định cho xử lý Tôn thừa & Bảo toàn Khung chữ L (mặc định Thông minh khi nạp tệp). */
@@ -115,16 +123,14 @@ export const CNC_GUARDRAILS = Object.freeze({
     MIN_SHORT_EDGE_MM: 100,
     MIN_LONG_EDGE_MM: 500,
     MAX_SEGMENT_LENGTH_MM: 3000,
-    TOP_FRAME_PITCH_MIN_MM: 1200,
-    TOP_FRAME_PITCH_MAX_MM: 1500,
-    TOP_FRAME_PITCH_DEFAULT_MM: 1500,
     MIN_RELIEF_CUT_MM: 30,
     MIN_RELIEF_CORRIDOR_WIDTH_MM: 30,
-    MIN_TOP_MEAT_MM: 30,
+    RELIEF_SIDE_WALL_MIN_CLEARANCE_MM: 10,
     RELIEF_PART_STANDOFF_MM: 0.4,
-    HEAVY_POCKET_MIN_AREA_MM2: 80000,
+    HEAVY_POCKET_MIN_AREA_MM2: 150000,
     SMALL_GRID_PART_RATIO: 0.7,
     BEVEL_EXTEND_MIN_GAIN_MM2: 25000,
+    CONTOUR_EXTEND_MIN_CORNER_AREA_MM2: 120000,
   }),
 });
 

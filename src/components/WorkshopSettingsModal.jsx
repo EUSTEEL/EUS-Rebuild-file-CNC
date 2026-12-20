@@ -207,20 +207,6 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                   />
                 </div>
                 <div className="param-field">
-                  <label htmlFor="ws-top-pitch">
-                    Nhịp chia khung trên (mm) <span className="hint-inline">1200–1500</span>
-                  </label>
-                  <input
-                    id="ws-top-pitch"
-                    type="number"
-                    step="50"
-                    min={CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_MIN_MM}
-                    max={CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_FRAME_PITCH_MAX_MM}
-                    value={draft.topFramePitchMm}
-                    onChange={updateNum('topFramePitchMm')}
-                  />
-                </div>
-                <div className="param-field">
                   <label htmlFor="ws-max-seg">Chiều dài chia đoạn tối đa (mm)</label>
                   <input
                     id="ws-max-seg"
@@ -234,7 +220,7 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                 </div>
               </div>
               <p className="field-note">
-                Tự giữ tôn thừa đạt ngưỡng Cạnh ngắn × Cạnh dài (chữ nhật, bám biên hình thang/chéo sạch, trong lỗ 0 mm cắt) và bảo toàn khung chữ L (giữ liền viền Trái &amp; Dưới, mở khung Trên, chặn xẻ khe hẹp &lt; 30 mm).
+                Tự giữ tôn thừa đạt ngưỡng Cạnh ngắn × Cạnh dài (chữ nhật, bám biên hình thang/chéo sạch, lỗ trống hoàn toàn 0 mm cắt); mảng đặc nặng ≥ 0.15 m² ưu tiên Cầu nối kiêm chẻ xương hoặc xẻ bảo toàn khung chữ L (giữ liền viền Trái &amp; Dưới, chặn xẻ khe hẹp &lt; 30 mm).
               </p>
             </fieldset>
 
@@ -281,6 +267,20 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                   />
                 </div>
                 <div className="param-field">
+                  <label htmlFor="ws-skeleton-bridge-dist">
+                    Tầm với Cầu nối kiêm chẻ xương (mm) <span className="hint-inline">25–600</span>
+                  </label>
+                  <input
+                    id="ws-skeleton-bridge-dist"
+                    type="number"
+                    step="10"
+                    min={CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MIN_MM}
+                    max={CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_LIMIT_MM}
+                    value={draft.skeletonBridgeMaxDistanceMm}
+                    onChange={updateNum('skeletonBridgeMaxDistanceMm')}
+                  />
+                </div>
+                <div className="param-field">
                   <label htmlFor="ws-small-x">Tự bật Gap khi cạnh X ≤ (mm)</label>
                   <input
                     id="ws-small-x"
@@ -320,7 +320,7 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                 </div>
               </div>
               <p className="field-note">
-                Khi nạp tệp, phần mềm tự đánh giá 8 tổ hợp cắt và chỉ tự bỏ tích Cắt An Toàn nếu tổng quãng đường giảm thêm từ ngưỡng % trên trở lên.
+                Khi nạp tệp, phần mềm tự đánh giá đủ 8 tổ hợp cắt sau khi ghép tôn thừa cuốn chiếu và chỉ tự bỏ tích Cắt An Toàn nếu tổng quãng đường giảm thêm từ ngưỡng % trên trở lên.
               </p>
             </fieldset>
           </div>

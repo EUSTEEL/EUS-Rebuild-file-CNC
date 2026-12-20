@@ -309,18 +309,32 @@ export function ParametersPanel({
               )}
 
               {/* Bảo toàn Khung chữ L */}
-              {currentRemnantMode === REMNANT_MODES.SMART && (
-                <div className="summary-row">
-                  <span>Bảo toàn Khung chữ L:</span>
-                  <strong className="text-chop">
-                    {remnantPlan.reliefCount > 0
-                      ? `${remnantPlan.reliefCount} nhát xẻ (giữ liền Trái/Dưới)`
-                      : remnantPlan.isDenseSmallPartGrid
-                        ? '0 nhát (giữ nguyên khung lưới nhỏ)'
-                        : '0 nhát (khung đã gọn)'}
-                  </strong>
-                </div>
-              )}
+              {currentRemnantMode === REMNANT_MODES.SMART && (() => {
+                const skelCount =
+                  selectedMode === 'optimal'
+                    ? (comparison?.optimized?.bridges || []).filter(
+                        (b) => b.bridgeKind === 'skeleton_split',
+                      ).length
+                    : 0;
+                let reliefSummary;
+                if (remnantPlan.reliefCount > 0 && skelCount > 0) {
+                  reliefSummary = `${remnantPlan.reliefCount} nhát xẻ · ${skelCount} cầu chẻ xương`;
+                } else if (remnantPlan.reliefCount > 0) {
+                  reliefSummary = `${remnantPlan.reliefCount} nhát xẻ (giữ liền Trái/Dưới)`;
+                } else if (skelCount > 0) {
+                  reliefSummary = `0 nhát xẻ · ${skelCount} cầu chẻ xương`;
+                } else if (remnantPlan.isDenseSmallPartGrid) {
+                  reliefSummary = '0 nhát (giữ nguyên khung lưới nhỏ)';
+                } else {
+                  reliefSummary = '0 nhát (khung đã gọn)';
+                }
+                return (
+                  <div className="summary-row">
+                    <span>Bảo toàn Khung chữ L:</span>
+                    <strong className="text-chop">{reliefSummary}</strong>
+                  </div>
+                );
+              })()}
 
               {/* Chỉ số tách riêng: Hành trình cắt tôn thừa */}
               {remnantTravelMetrics && (
@@ -460,7 +474,10 @@ export function ParametersPanel({
                 onUpdateSheetConfig?.({ bridgeCutEnabled: e.target.checked })
               }
             />
-            <span>Cắt nối cầu (tối đa {params.bridgeMaxDistanceMm} mm · bỏ qua phôi có Gap)</span>
+            <span>
+              Cắt nối cầu (thường ≤ {params.bridgeMaxDistanceMm} mm · chẻ xương ≤{' '}
+              {params.skeletonBridgeMaxDistanceMm} mm · bỏ qua phôi có Gap)
+            </span>
           </label>
         </div>
 
@@ -481,7 +498,7 @@ export function ParametersPanel({
             <span>Khổ thực: <strong>{params.actualSheetWidthMm} mm</strong></span>
             <span>Lùi mép Y / X: <strong>{params.edgeSeekOffsetY} / {params.edgeSeekOffsetX} mm</strong></span>
             <span>Ngưỡng tôn thừa: <strong>≥ {params.remnantMinShortMm} × {params.remnantMinLongMm}</strong></span>
-            <span>Nhịp khung trên: <strong>{params.topFramePitchMm} mm</strong></span>
+            <span>Cầu nối chẻ xương: <strong>≤ {params.skeletonBridgeMaxDistanceMm} mm</strong></span>
             <span>Ngưỡng tắt AT: <strong>≥ {params.autoPilotUnsafeMinGainPct}%</strong></span>
           </div>
         </div>
