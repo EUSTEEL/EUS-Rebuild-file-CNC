@@ -300,7 +300,7 @@ function drawRemnantOverlayLayer(
     });
   }
 
-  // 1a-ext. Mảng tôn thừa mở rộng bám biên sạch (hình thang vuông / đa giác lồi)
+  // 1a-ext. Mảng tôn thừa mở rộng bám biên sạch (hình thang vát chéo hoặc đa giác bậc thang vuông góc)
   if (remnantPlan.extendedPolygons?.length > 0) {
     remnantPlan.extendedPolygons.forEach((ext, idx) => {
       if (!ext.points?.length) return;
@@ -328,15 +328,33 @@ function drawRemnantOverlayLayer(
         ? 'rgba(16, 185, 129, 0.34)'
         : 'rgba(16, 185, 129, 0.17)';
       ctx.fill();
-      ctx.strokeStyle = '#10b981';
-      ctx.lineWidth = 1.8;
-      ctx.stroke();
 
       const w = maxSx - minSx;
       const h = maxSy - minSy;
+      if (isRemnantView && w > 12 && h > 12) {
+        ctx.save();
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(110, 231, 183, 0.22)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let d = -h; d < w + h; d += 14) {
+          ctx.moveTo(minSx + d, minSy);
+          ctx.lineTo(minSx + d + h, minSy + h);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = isRemnantView ? 2.2 : 1.8;
+      ctx.stroke();
+
       if (w > 56 && h > 26) {
-        const cx = sumX / ext.points.length;
-        const cy = sumY / ext.points.length;
+        const anchorS = ext.labelAnchor
+          ? worldToScreen(ext.labelAnchor.x, ext.labelAnchor.y)
+          : { sx: sumX / ext.points.length, sy: sumY / ext.points.length };
+        const cx = anchorS.sx;
+        const cy = anchorS.sy;
         const label = `Bám biên #${idx + 1}: ${ext.areaM2.toFixed(2)} m²`;
         const sub = `${ext.width.toFixed(0)} × ${ext.height.toFixed(0)} mm · khe ${ext.minClearanceMm.toFixed(1)} mm`;
         ctx.font = 'bold 11px system-ui, sans-serif';

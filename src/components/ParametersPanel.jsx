@@ -19,12 +19,12 @@ const REMNANT_MODE_OPTIONS = [
   {
     id: REMNANT_MODES.CONTOUR_EXTEND,
     shortLabel: '3. Khoanh bám biên',
-    hint: 'Mở rộng mảng chữ nhật thành hình thang vuông/chéo sạch cách phôi ≥ 4 mm (không bám răng cưa) + tôn thừa trong lỗ, không xẻ khung',
+    hint: 'Mở rộng mảng chữ nhật thành hình thang vát chéo hoặc đa giác bậc thang vuông góc sạch cách phôi ≥ 4 mm (không răng cưa) + tôn thừa trong lỗ, không xẻ khung',
   },
   {
     id: REMNANT_MODES.SMART,
     shortLabel: '4. Thông minh',
-    hint: 'Tự phối hợp khoanh chữ nhật, khoanh bám biên, tôn thừa trong lỗ & bảo toàn khung chữ L (giữ liền Trái/Dưới, chặn xẻ khe hẹp < 30 mm)',
+    hint: 'Tự phối hợp khoanh chữ nhật, khoanh bám biên (vát chéo & bậc thang sạch), tôn thừa trong lỗ, Cầu nối kiêm chẻ xương, xẻ mảng nặng ≥ 0.15 m² & dải đặc dài biên Trên',
   },
 ];
 

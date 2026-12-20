@@ -90,7 +90,7 @@ export const CNC_GUARDRAILS = Object.freeze({
     CLAMP_X_TO_ZERO: true,
     ALWAYS_FULL_CUT: true,
   }),
-  /** 4 chế độ xử lý tôn thừa & bảo toàn khung chữ L (Lát 3C-4). */
+  /** 4 chế độ xử lý tôn thừa & bảo toàn khung chữ L (Lát 3C-5). */
   REMNANT_MODES: Object.freeze([
     {
       id: 'off',
@@ -107,13 +107,13 @@ export const CNC_GUARDRAILS = Object.freeze({
       id: 'contour_extend',
       shortLabel: '3. Khoanh bám biên',
       label:
-        'Mở rộng chữ nhật giáp cạnh vát/cong thành hình thang vuông hoặc đa giác lồi sạch (1–2 đoạn trơn ≥ 4 mm) + tôn thừa trong lỗ trống, không xẻ khung',
+        'Mở rộng chữ nhật thành hình thang vát chéo hoặc đa giác bậc thang vuông góc sạch (cách phôi ≥ 4 mm, không răng cưa) + tôn thừa trong lỗ trống, không xẻ khung',
     },
     {
       id: 'smart',
       shortLabel: '4. Thông minh',
       label:
-        'Tự phối hợp Khoanh chữ nhật, Khoanh bám biên, Tôn thừa trong lỗ trống (0 mm cắt), ưu tiên Cầu nối kiêm chẻ xương & chỉ xẻ độc lập Khung chữ L cho mảng nặng ≥ 0.15 m²',
+        'Tự phối hợp Khoanh chữ nhật, Khoanh bám biên (vát chéo & bậc thang sạch), Tôn thừa trong lỗ trống, ưu tiên Cầu nối kiêm chẻ xương, xẻ mảng nặng ≥ 0.15 m² & dải đặc dài biên Trên',
     },
   ]),
   /** Thông số mặc định cho xử lý Tôn thừa & Bảo toàn Khung chữ L (mặc định Thông minh khi nạp tệp). */
@@ -126,11 +126,27 @@ export const CNC_GUARDRAILS = Object.freeze({
     MIN_RELIEF_CUT_MM: 30,
     MIN_RELIEF_CORRIDOR_WIDTH_MM: 30,
     RELIEF_SIDE_WALL_MIN_CLEARANCE_MM: 10,
+    RELIEF_PARALLEL_WALL_MIN_CLEARANCE_MM: 20,
+    RELIEF_AREA_BALANCE_MIN_RATIO: 0.35,
+    RELIEF_AREA_BALANCE_MAX_RATIO: 0.65,
     RELIEF_PART_STANDOFF_MM: 0.4,
     HEAVY_POCKET_MIN_AREA_MM2: 150000,
     SMALL_GRID_PART_RATIO: 0.7,
     BEVEL_EXTEND_MIN_GAIN_MM2: 25000,
     CONTOUR_EXTEND_MIN_CORNER_AREA_MM2: 120000,
+    STEPPED_EXTEND_CLEARANCE_MM: 4.1,
+    STEPPED_EXTEND_FLATTEN_GAP_MM: 100,
+    STEPPED_EXTEND_FLATTEN_NOTCH_MM: 25,
+    STEPPED_EXTEND_MIN_LENGTH_MM: 400,
+    STEPPED_EXTEND_MIN_DEPTH_MM: 35,
+    STEPPED_EXTEND_MIN_GAIN_MM2: 40000,
+    TOP_STRIP_OPEN_RADIUS_MM: 25,
+    TOP_STRIP_MIN_WIDTH_MM: 50,
+    TOP_STRIP_MIN_LENGTH_MM: 2000,
+    TOP_STRIP_MIN_AREA_MM2: 150000,
+    TOP_STRIP_MAX_CHUNK_MM: 1800,
+    TOP_STRIP_GAP_AVOID_MM: 30,
+    TOP_STRIP_MAJORITY_COL_RATIO: 0.7,
   }),
 });
 
