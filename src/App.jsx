@@ -111,6 +111,7 @@ function runAutoPilotForSheet(
   sheetMicroJointOverrides,
   sheetCustomStarts,
   sheetRemnantMode = REMNANT_MODES.SMART,
+  sheetCustomRects = null,
 ) {
   const adj = adjustRipCut(sheetItem.parsed, {
     actualSheetWidthMm: params.actualSheetWidthMm,
@@ -129,7 +130,7 @@ function runAutoPilotForSheet(
     skeletonBridgeMaxDistanceMm: params.skeletonBridgeMaxDistanceMm,
     microJointOverrides: sheetMicroJointOverrides,
     customStartPoints: sheetCustomStarts,
-    ...buildPathRemnantParams(params, sheetRemnantMode),
+    ...buildPathRemnantParams(params, sheetRemnantMode, sheetCustomRects),
   });
 
   return {
@@ -145,10 +146,11 @@ function runAutoPilotForSheet(
 /**
  * Tính chương trình xuất thực tế cho 1 tấm theo cấu hình riêng của tấm đó
  * và xác định có thay đổi so với Tệp gốc hay không.
- * - Nếu người dùng tự chỉnh tay 1 tấm về lại Tệp gốc + tắt tôn thừa/Gap/nối cầu
- *   (và không chỉnh tay cắt đứt cuối tấm) thì hasChanges trả về false (nút Tải tự mờ).
+ * - Khi selectedMode !== 'optimal' (đang chọn Tệp gốc): luôn xuất đúng Tệp gốc (+ tôn thừa nếu bật),
+ *   khớp 100% bản xem trước và không ép chạy lại Tối Ưu dù cờ Gap / Cắt nối cầu cũ còn true.
+ * - Khi chọn Tệp gốc + tắt tôn thừa (và không chỉnh tay cắt đứt cuối tấm) thì hasChanges trả về false (nút Tải tự mờ).
  */
-function resolveSheetExportState(sheetItem, ctx, options = {}) {
+export function resolveSheetExportState(sheetItem, ctx, options = {}) {
   const {
     params,
     hasManualRipCutEdit,
@@ -159,12 +161,12 @@ function resolveSheetExportState(sheetItem, ctx, options = {}) {
   } = ctx;
 
   const originalCnc = generateSeYoungCnc(sheetItem.parsed);
-  const sheetMicroJointOverrides = microJointOverridesBySheet[sheetItem.id] ?? {};
-  const sheetCustomStarts = customStartPointsBySheet[sheetItem.id] ?? {};
-  const sheetCustomRects = customRemnantRectsBySheet[sheetItem.id] ?? null;
+  const sheetMicroJointOverrides = microJointOverridesBySheet?.[sheetItem.id] ?? {};
+  const sheetCustomStarts = customStartPointsBySheet?.[sheetItem.id] ?? {};
+  const sheetCustomRects = customRemnantRectsBySheet?.[sheetItem.id] ?? null;
 
   let sheetCfg =
-    sheetConfigsById[sheetItem.id] ??
+    sheetConfigsById?.[sheetItem.id] ??
     createInitialSheetConfig(params, sheetItem.validation);
 
   if (options.finishPendingAutoPilot && sheetCfg.autoPilotStatus === 'pending') {
@@ -174,6 +176,7 @@ function resolveSheetExportState(sheetItem, ctx, options = {}) {
       sheetMicroJointOverrides,
       sheetCustomStarts,
       sheetCfg.remnantMode ?? params.remnantMode,
+      sheetCustomRects,
     );
     sheetCfg = { ...sheetCfg, ...resolvedAuto };
   }
@@ -198,14 +201,8 @@ function resolveSheetExportState(sheetItem, ctx, options = {}) {
         Math.abs(adj.ripCutInfo.adjustedEndY - adj.ripCutInfo.originalEndY) > 0.05),
   );
 
-  const hasSheetOverrides =
-    sheetMicroJointEnabled ||
-    Object.values(sheetMicroJointOverrides).some(Boolean) ||
-    Object.keys(sheetCustomStarts).length > 0 ||
-    sheetBridgeCutEnabled;
-
   let finalProgram;
-  if (sheetMode === OPTIMIZE_MODES.OPTIMAL || hasSheetOverrides) {
+  if (sheetMode === OPTIMIZE_MODES.OPTIMAL) {
     const opt = optimizeCuttingPath(adj.program, {
       mode: OPTIMIZE_MODES.OPTIMAL,
       safeCutEnabled: sheetSafeCutEnabled,
@@ -247,9 +244,12 @@ function resolveSheetExportState(sheetItem, ctx, options = {}) {
             partMinX: c.bounds.minX,
             role: c.role,
           }));
-        const scheduled = scheduleSynchronizedCycle(body, val.ripCut, sheetRemnantPlan).map(
-          (c, idx) => ({ ...c, id: idx + 1 }),
-        );
+        const scheduled = scheduleSynchronizedCycle(
+          body,
+          val.ripCut,
+          sheetRemnantPlan,
+          params.maxY,
+        ).map((c, idx) => ({ ...c, id: idx + 1 }));
         finalProgram = { ...baseProgram, contours: scheduled };
       } else {
         finalProgram = baseProgram;
@@ -266,6 +266,27 @@ function resolveSheetExportState(sheetItem, ctx, options = {}) {
     hasChanges: outputCnc !== originalCnc,
     resolvedConfig: sheetCfg,
   };
+}
+
+/**
+ * Xác định nút Tải hàng loạt (.ZIP) có sáng hay không, đồng bộ hoàn toàn với resolveSheetExportState.
+ */
+export function computeCanDownloadBatch(sheetsWithValidation, selectedSheet, selectedExportState, ctx) {
+  if (!sheetsWithValidation?.length) return false;
+  if (selectedExportState?.hasChanges) return true;
+  const { sheetConfigsById } = ctx;
+  for (const s of sheetsWithValidation) {
+    if (s.id === selectedSheet?.id) continue;
+    const cfg = sheetConfigsById?.[s.id];
+    const mode = cfg?.selectedMode ?? OPTIMIZE_MODES.OPTIMAL;
+    if (mode === OPTIMIZE_MODES.OPTIMAL) {
+      return true;
+    }
+    if (resolveSheetExportState(s, ctx).hasChanges) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function App() {
@@ -308,6 +329,10 @@ export function App() {
       };
     });
 
+    const overwrittenIds = prepared
+      .filter((item) => existingMap.has((item.name || '').trim().toLowerCase()))
+      .map((item) => item.id);
+
     setRawSheets((prev) => {
       const next = [...prev];
       for (const item of prepared) {
@@ -335,6 +360,26 @@ export function App() {
       }
       return next;
     });
+
+    // Dọn sạch state chỉnh tay cũ của các tệp bị nạp đè trùng tên (tránh rò rỉ khung tôn thừa / Gap / điểm mở cắt cũ)
+    if (overwrittenIds.length > 0) {
+      const clearOverwritten = (setter) => {
+        setter((prev) => {
+          let changed = false;
+          const copy = { ...prev };
+          for (const oid of overwrittenIds) {
+            if (Object.prototype.hasOwnProperty.call(copy, oid)) {
+              delete copy[oid];
+              changed = true;
+            }
+          }
+          return changed ? copy : prev;
+        });
+      };
+      clearOverwritten(setMicroJointOverridesBySheet);
+      clearOverwritten(setCustomStartPointsBySheet);
+      clearOverwritten(setCustomRemnantRectsBySheet);
+    }
 
     setSelectedId(prepared[0].id);
     setErrorMsg(null);
@@ -367,13 +412,11 @@ export function App() {
   };
 
   const handleRemoveSheet = (id) => {
-    setRawSheets((prev) => {
-      const next = prev.filter((s) => s.id !== id);
-      if (selectedId === id) {
-        setSelectedId(next[0]?.id ?? null);
-      }
-      return next;
-    });
+    const remaining = rawSheets.filter((s) => s.id !== id);
+    setRawSheets(remaining);
+    if (selectedId === id) {
+      setSelectedId(remaining[0]?.id ?? null);
+    }
     const cleanupSheetMap = (setter) => {
       setter((prev) => {
         if (!prev[id]) return prev;
@@ -468,6 +511,7 @@ export function App() {
         microJointOverridesBySheet[nextPending.id] ?? {},
         customStartPointsBySheet[nextPending.id] ?? {},
         pendingCfg?.remnantMode ?? params.remnantMode,
+        customRemnantRectsBySheet[nextPending.id] ?? null,
       );
       setSheetConfigsById((prev) => {
         const cur = prev[nextPending.id];
@@ -490,6 +534,7 @@ export function App() {
     params,
     microJointOverridesBySheet,
     customStartPointsBySheet,
+    customRemnantRectsBySheet,
   ]);
 
   // Điều hướng phím mũi tên Danh sách tấm (↓/→ tấm kế, ↑/← tấm trước)
@@ -689,40 +734,16 @@ export function App() {
 
   const canDownloadSingle = Boolean(selectedExportState?.hasChanges);
 
-  const canDownloadBatch = useMemo(() => {
-    if (!sheetsWithValidation.length) return false;
-    if (selectedExportState?.hasChanges) return true;
-    for (const s of sheetsWithValidation) {
-      if (s.id === selectedSheet?.id) continue;
-      const cfg = sheetConfigsById[s.id];
-      const hasOv =
-        Object.values(microJointOverridesBySheet[s.id] ?? {}).some(Boolean) ||
-        Object.keys(customStartPointsBySheet[s.id] ?? {}).length > 0;
-      if (
-        !cfg ||
-        cfg.selectedMode === OPTIMIZE_MODES.OPTIMAL ||
-        cfg.remnantMode !== REMNANT_MODES.OFF ||
-        cfg.microJointEnabled ||
-        cfg.bridgeCutEnabled ||
-        hasOv
-      ) {
-        return true;
-      }
-      if (hasManualRipCutEdit && resolveSheetExportState(s, exportCtx).hasChanges) {
-        return true;
-      }
-    }
-    return false;
-  }, [
-    sheetsWithValidation,
-    selectedSheet,
-    selectedExportState,
-    sheetConfigsById,
-    microJointOverridesBySheet,
-    customStartPointsBySheet,
-    hasManualRipCutEdit,
-    exportCtx,
-  ]);
+  const canDownloadBatch = useMemo(
+    () =>
+      computeCanDownloadBatch(
+        sheetsWithValidation,
+        selectedSheet,
+        selectedExportState,
+        exportCtx,
+      ),
+    [sheetsWithValidation, selectedSheet, selectedExportState, exportCtx],
+  );
 
   const handleUpdateActiveSheetConfig = (patch) => {
     if (!selectedSheet) return;
@@ -751,6 +772,7 @@ export function App() {
         [partId]: !currentlyActive,
       },
     }));
+    handleUpdateActiveSheetConfig({});
   };
 
   const handleResetMicroJointOverrides = () => {
@@ -771,6 +793,7 @@ export function App() {
         [partId]: { x: point.x, y: point.y },
       },
     }));
+    handleUpdateActiveSheetConfig({});
   };
 
   const handleClearPartStartPoint = (partId) => {
@@ -807,6 +830,7 @@ export function App() {
       ...prev,
       [selectedSheet.id]: nextRects,
     }));
+    handleUpdateActiveSheetConfig({});
   };
 
   const handleResetCustomRemnantRects = () => {
@@ -820,8 +844,19 @@ export function App() {
   };
 
   const handleDownloadCnc = () => {
-    if (!selectedSheet || !selectedExportState || !selectedExportState.hasChanges) return;
-    exportCncFile(selectedExportState.outputCnc, buildRebuiltFilename(selectedSheet.name));
+    if (!selectedSheet) return;
+    const isPending = sheetConfigsById[selectedSheet.id]?.autoPilotStatus === 'pending';
+    const exportRes = isPending
+      ? resolveSheetExportState(selectedSheet, exportCtx, { finishPendingAutoPilot: true })
+      : selectedExportState;
+    if (isPending && exportRes?.resolvedConfig) {
+      setSheetConfigsById((prev) => ({
+        ...prev,
+        [selectedSheet.id]: exportRes.resolvedConfig,
+      }));
+    }
+    if (!exportRes || !exportRes.hasChanges) return;
+    exportCncFile(exportRes.outputCnc, buildRebuiltFilename(selectedSheet.name));
   };
 
   const handleDownloadBatchZip = async () => {

@@ -120,23 +120,45 @@ export function adjustRipCut(program, options = {}) {
 }
 
 /**
- * Khóa cứng đường cắt đứt cuối tấm luôn cắt trọn vẹn 100% chiều dài (từ yLow đến yHigh),
- * chỉ chọn hướng cắt gần đầu cắt hiện tại nhất để tối ưu chạy không tải.
+ * Khóa cứng đường cắt đứt cuối tấm luôn cắt trọn vẹn 100% chiều dài (từ yLow đến yHigh):
+ * - Nếu đầu Trên cắt lố ngoài khổ (yHigh > maxY) mà đầu Dưới nằm trong tôn (yLow >= 0):
+ *   bắt buộc khóa hướng đi từ yLow -> yHigh (preserveDirection = true) để tránh đục mồi ngoài mép tôn máy Bodor.
+ * - Đối xứng khi mở khóa Y >= 0 (yLow < 0) mà yHigh <= maxY:
+ *   bắt buộc đi từ yHigh -> yLow (preserveDirection = true) để tránh đục mồi ở Y < 0.
+ * - Khi cả 2 đầu đều nằm trong khổ an toàn [0, maxY]: chọn đầu gần đầu cắt hiện tại nhất.
  * Tuyệt đối KHÔNG cắt ngắn hay xóa đoạn khi trùng mảng tôn thừa.
  */
-export function buildFullRipCutContour(ripCutEntry, cursorPoint = null) {
+export function buildFullRipCutContour(
+  ripCutEntry,
+  cursorPoint = null,
+  maxY = CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+) {
   if (!ripCutEntry?.contour?.segments?.length) return null;
   const orig = ripCutEntry.contour;
   const x = round1(orig.startPoint.x);
   const yLow = round1(Math.min(orig.startPoint.y, orig.endPoint.y));
   const yHigh = round1(Math.max(orig.startPoint.y, orig.endPoint.y));
+  const safeMaxY = Number.isFinite(maxY) ? maxY : CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
 
   const pLow = { x, y: yLow, z: 0 };
   const pHigh = { x, y: yHigh, z: 0 };
 
+  const lowInSheet = yLow >= -1e-6;
+  const highInSheet = yHigh <= safeMaxY + 0.05;
+
   let start = pLow;
   let end = pHigh;
-  if (cursorPoint && Number.isFinite(cursorPoint.x) && Number.isFinite(cursorPoint.y)) {
+  let preserveDirection = false;
+
+  if (lowInSheet && !highInSheet) {
+    start = pLow;
+    end = pHigh;
+    preserveDirection = true;
+  } else if (!lowInSheet && highInSheet) {
+    start = pHigh;
+    end = pLow;
+    preserveDirection = true;
+  } else if (cursorPoint && Number.isFinite(cursorPoint.x) && Number.isFinite(cursorPoint.y)) {
     const dLow = Math.hypot(cursorPoint.x - pLow.x, cursorPoint.y - pLow.y);
     const dHigh = Math.hypot(cursorPoint.x - pHigh.x, cursorPoint.y - pHigh.y);
     if (dHigh < dLow) {
@@ -149,6 +171,7 @@ export function buildFullRipCutContour(ripCutEntry, cursorPoint = null) {
     ...orig,
     role: 'rip_cut',
     alwaysFullCut: true,
+    preserveDirection,
     startPoint: { ...start },
     endPoint: { ...end },
     segments: [{ type: 'G01', from: { ...start }, to: { ...end } }],

@@ -9,6 +9,7 @@ import { buildFullRipCutContour } from './ripCutAdjuster.js';
 import {
   computeArcGeometry,
   computeSheetBounds,
+  distancePointToContourExact,
   isPointInPolygon,
   sampleContourPoints,
   validateSheet,
@@ -39,7 +40,10 @@ const MIN_ARC_SPLIT_MM = 4.0;
 const SAFE_CUT_X_TIE_TOL_MM = 0.15;
 const BRIDGE_OBSTACLE_CLEARANCE_MM = 0.5;
 const BRIDGE_REMNANT_CLEARANCE_MM = CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.REMNANT_CLEARANCE_MM; // 1.0 mm
-const SKELETON_BRIDGE_STANDOFF_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.RELIEF_PART_STANDOFF_MM; // 0.4 mm
+const SKELETON_BRIDGE_STANDOFF_MM = Math.max(
+  0.5,
+  CNC_GUARDRAILS.REMNANT_DEFAULTS.RELIEF_PART_STANDOFF_MM,
+); // >= 0.5 mm sau làm tròn 1 chữ số thập phân
 const MIN_PIERCE_CORRIDOR_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_RELIEF_CORRIDOR_WIDTH_MM; // 30 mm
 const HEAVY_POCKET_MIN_AREA_MM2 = CNC_GUARDRAILS.REMNANT_DEFAULTS.HEAVY_POCKET_MIN_AREA_MM2; // 150000 mm²
 const ORIGIN_POINT = Object.freeze({ x: 0, y: 0, z: 0 });
@@ -1912,7 +1916,7 @@ function optimizeFreeOrder(
       p = c.endPoint;
     }
     if (ripCutItem) {
-      const fullRip = buildFullRipCutContour(ripCutItem, p);
+      const fullRip = buildFullRipCutContour(ripCutItem, p, ctx.maxY);
       if (fullRip) rapid += dist2D(p, fullRip.startPoint);
     }
     return rapid + ctx.splitHalfMinSavingPerPierceMm * extraPierces;
@@ -2353,6 +2357,72 @@ export function isBridgeSegmentSafe(
   }
 
   return true;
+}
+
+/**
+ * Kiểm tra đoạn cầu nối mới (ptA -> ptB) có giao cắt hoặc chồng đè (kể cả ngược chiều trên chuỗi xẻ nửa)
+ * với bất kỳ đoạn cầu nối nào đã phát sinh trước đó hay không.
+ */
+function doesSegmentCollideExistingBridges(ptA, ptB, existingBridges) {
+  if (!existingBridges || existingBridges.length === 0) return false;
+  const rX = ptB.x - ptA.x;
+  const rY = ptB.y - ptA.y;
+  const lenA = Math.hypot(rX, rY);
+  if (lenA <= EPS) return false;
+
+  const minX = Math.min(ptA.x, ptB.x) - 0.6;
+  const maxX = Math.max(ptA.x, ptB.x) + 0.6;
+  const minY = Math.min(ptA.y, ptB.y) - 0.6;
+  const maxY = Math.max(ptA.y, ptB.y) + 0.6;
+  const ux = rX / lenA;
+  const uy = rY / lenA;
+
+  for (let i = 0; i < existingBridges.length; i += 1) {
+    const br = existingBridges[i];
+    const b1 = br.from;
+    const b2 = br.to;
+    if (!b1 || !b2) continue;
+    if (
+      Math.max(b1.x, b2.x) < minX ||
+      Math.min(b1.x, b2.x) > maxX ||
+      Math.max(b1.y, b2.y) < minY ||
+      Math.min(b1.y, b2.y) > maxY
+    ) {
+      continue;
+    }
+
+    const sX = b2.x - b1.x;
+    const sY = b2.y - b1.y;
+    const lenB = Math.hypot(sX, sY);
+    if (lenB <= EPS) continue;
+
+    // 1. Trùng 2 đầu mút (cùng chiều hoặc ngược chiều)
+    const sameOrder = dist2D(ptA, b1) <= 0.35 && dist2D(ptB, b2) <= 0.35;
+    const revOrder = dist2D(ptA, b2) <= 0.35 && dist2D(ptB, b1) <= 0.35;
+    if (sameOrder || revOrder) return true;
+
+    // 2. Song song / gần cùng đường thẳng có đoạn chồng đè
+    const denom = rX * sY - rY * sX;
+    const sinAng = Math.abs(denom) / (lenA * lenB);
+    if (sinAng < 0.05) {
+      const perp1 = Math.abs((b1.x - ptA.x) * -uy + (b1.y - ptA.y) * ux);
+      const perp2 = Math.abs((b2.x - ptA.x) * -uy + (b2.y - ptA.y) * ux);
+      const t1 = (b1.x - ptA.x) * ux + (b1.y - ptA.y) * uy;
+      const t2 = (b2.x - ptA.x) * ux + (b2.y - ptA.y) * uy;
+      const overlap = Math.min(lenA, Math.max(t1, t2)) - Math.max(0, Math.min(t1, t2));
+      if (Math.min(perp1, perp2) <= 0.5 && overlap > 0.25) {
+        return true;
+      }
+      continue;
+    }
+
+    // 3. Giao cắt chéo thực sự (trừ chạm điểm góc chung <= 0.2 mm)
+    if (segmentsIntersectParam(ptA, ptB, b1, b2, 0.005, 0.995)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 // ============================================================================
@@ -2924,6 +2994,9 @@ function planAndApplySkeletonBridges(
       candA.point.y <= (scanBounds?.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM) + 0.05;
 
     if (canAdjacentMerge) {
+      if (doesSegmentCollideExistingBridges(candA.point, candB.point, bridges)) {
+        return null;
+      }
       return {
         mode: 'adjacent',
         fromPartId,
@@ -2938,17 +3011,31 @@ function planAndApplySkeletonBridges(
     }
 
     // Chế độ cầu dẫn vào (cặp không liền kề, giữ nguyên 100% vị trí & Cắt An Toàn của B)
+    const fromPart = partById.get(fromPartId);
+    if (!fromPart?.contour) return null;
     const dx = candB.point.x - candA.point.x;
     const dy = candB.point.y - candA.point.y;
     const len = Math.hypot(dx, dy);
     if (len < 20) return null;
     const ux = dx / len;
     const uy = dy / len;
-    const ptAStart = {
-      x: round1(candA.point.x + ux * SKELETON_BRIDGE_STANDOFF_MM),
-      y: round1(candA.point.y + uy * SKELETON_BRIDGE_STANDOFF_MM),
-      z: 0,
-    };
+
+    // Hậu kiểm khoảng lùi sau làm tròn SeYoung 1 chữ số thập phân đạt cứng >= 0.5 mm so với biên phôi nguồn
+    let ptAStart = null;
+    for (let step = 0; step <= 8; step += 1) {
+      const offsetMm = SKELETON_BRIDGE_STANDOFF_MM + step * 0.1;
+      if (len - offsetMm < 15) break;
+      const candidatePt = {
+        x: round1(candA.point.x + ux * offsetMm),
+        y: round1(candA.point.y + uy * offsetMm),
+        z: 0,
+      };
+      if (distancePointToContourExact(candidatePt, fromPart.contour) >= SKELETON_BRIDGE_STANDOFF_MM - 1e-6) {
+        ptAStart = candidatePt;
+        break;
+      }
+    }
+    if (!ptAStart) return null;
 
     // Khóa an toàn điểm đục mồi #2: trong khổ tôn, cách tôn thừa >= 1.0 mm, độ thoáng >= 30 mm
     if (!isPiercePointCorridorSafe(ptAStart, ux, uy, len, bridgeScene, scanBounds)) {
@@ -2964,6 +3051,9 @@ function planAndApplySkeletonBridges(
         maxDistMm,
       )
     ) {
+      return null;
+    }
+    if (doesSegmentCollideExistingBridges(ptAStart, candB.point, bridges)) {
       return null;
     }
 
@@ -3179,7 +3269,13 @@ function planAndApplySkeletonBridges(
  * Tìm cặp điểm sạch gần nhất (ưu tiên khe 4 mm) giữa 2 contour kín prev & curr (kể cả trên thân cung tròn G02/G03)
  * đảm bảo đoạn nối cầu an toàn hình học tuyệt đối (né mọi chi tiết & cách đa giác tôn thừa Tầng 1 >= 1.0 mm).
  */
-function findBestSafeBridgePair(prevContour, currContour, maxBridgeDistMm, scene) {
+function findBestSafeBridgePair(
+  prevContour,
+  currContour,
+  maxBridgeDistMm,
+  scene,
+  existingBridges = [],
+) {
   const candsA = collectDiscreteStartCandidates(prevContour);
   const candsB = collectDiscreteStartCandidates(currContour);
 
@@ -3210,6 +3306,7 @@ function findBestSafeBridgePair(prevContour, currContour, maxBridgeDistMm, scene
 
   for (const pair of refinedPairs) {
     if (
+      !doesSegmentCollideExistingBridges(pair.candA.point, pair.candB.point, existingBridges) &&
       isBridgeSegmentSafe(
         pair.candA.point,
         pair.candB.point,
@@ -3227,7 +3324,7 @@ function findBestSafeBridgePair(prevContour, currContour, maxBridgeDistMm, scene
 
 /**
  * Áp dụng "Cắt nối cầu" thường (<= bridgeMaxDistanceMm, bỏ qua phôi có Gap giữ phôi và phôi đã gắn cầu dẫn vào):
- * - Kiểm tra va chạm hình học tuyệt đối (kể cả cung tròn G02/G03, chi tiết thứ 3 & đa giác tôn thừa Tầng 1 >= 1.0 mm).
+ * - Kiểm tra va chạm hình học tuyệt đối (kể cả cung tròn G02/G03, chi tiết thứ 3, cầu nối đã sinh & đa giác tôn thừa Tầng 1 >= 1.0 mm).
  * - Tận dụng khe 4 mm bằng cách tái neo cặp (prev, curr) kể cả trên thân cung tròn,
  *   có đánh giá delta không tải trên cả đoạn vào prev lẫn đoạn thoát curr -> next.
  */
@@ -3238,11 +3335,16 @@ function applyBridgeCuts(
   maxBridgeDistMm,
   ripCutEntry = null,
   precomputedScene = null,
+  existingBridges = [],
+  maxY = CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
 ) {
   const bridges = [];
   if (contours.length < 2) return { contours, bridges };
 
   const scene = precomputedScene ?? buildBridgeSceneGeometry(validation);
+  const emittedBridges = Array.isArray(existingBridges)
+    ? existingBridges.map((b) => ({ from: b.from, to: b.to }))
+    : [];
   const boundsByPartId = new Map((validation.parts || []).map((p) => [p.id, p.bounds]));
   const merged = [];
 
@@ -3269,6 +3371,7 @@ function applyBridgeCuts(
       if (
         directDist > 0.2 &&
         directDist <= maxBridgeDistMm + EPS &&
+        !doesSegmentCollideExistingBridges(prev.endPoint, curr.startPoint, emittedBridges) &&
         isBridgeSegmentSafe(
           prev.endPoint,
           curr.startPoint,
@@ -3289,14 +3392,16 @@ function applyBridgeCuts(
         prev.isClosed = false;
         prev.bridgedPartIds = [...(prev.bridgedPartIds ?? [prev.partId]), curr.partId];
 
-        bridges.push({
+        const bridgeEntry = {
           fromPartId: prevLastPartId,
           toPartId: curr.partId,
           from: clonePoint(bridgeSeg.from),
           to: clonePoint(bridgeSeg.to),
           length: Number(directDist.toFixed(1)),
           bridgeKind: 'standard',
-        });
+        };
+        bridges.push(bridgeEntry);
+        emittedBridges.push({ from: bridgeEntry.from, to: bridgeEntry.to });
         continue;
       }
 
@@ -3322,13 +3427,13 @@ function applyBridgeCuts(
         !(prev.bridgedPartIds?.length > 1);
 
       if (canReanchorPair) {
-        const pair = findBestSafeBridgePair(prev, curr, maxBridgeDistMm, scene);
+        const pair = findBestSafeBridgePair(prev, curr, maxBridgeDistMm, scene, emittedBridges);
         if (pair) {
           const prevBefore = merged.length >= 2 ? merged[merged.length - 2].endPoint : ORIGIN_POINT;
           const nextContour = idx + 1 < contours.length ? contours[idx + 1] : null;
           let nextStart = nextContour ? nextContour.startPoint : null;
           if (!nextStart && ripCutEntry) {
-            const fullRip = buildFullRipCutContour(ripCutEntry, pair.candB.point);
+            const fullRip = buildFullRipCutContour(ripCutEntry, pair.candB.point, maxY);
             nextStart = fullRip ? fullRip.startPoint : null;
           }
 
@@ -3374,14 +3479,16 @@ function applyBridgeCuts(
             prev.isClosed = false;
             prev.bridgedPartIds = [...(prev.bridgedPartIds ?? [prev.partId]), curr.partId];
 
-            bridges.push({
+            const bridgeEntry = {
               fromPartId: prev.partId,
               toPartId: curr.partId,
               from: clonePoint(bridgeSeg.from),
               to: clonePoint(bridgeSeg.to),
               length: Number(pair.dist.toFixed(1)),
               bridgeKind: 'standard',
-            });
+            };
+            bridges.push(bridgeEntry);
+            emittedBridges.push({ from: bridgeEntry.from, to: bridgeEntry.to });
             continue;
           }
         }
@@ -3482,13 +3589,18 @@ function orderReadyExtraTasks(tasks, cursor, nextTarget) {
  * - Bảo toàn 100% thứ tự tương đối của mọi chi tiết (khóa Cắt An Toàn X_min không giảm).
  * - Đường cắt đứt cuối tấm luôn cắt trọn vẹn ở sau cùng.
  */
-export function scheduleSynchronizedCycle(bodyContours, ripCutEntry, remnantPlan) {
+export function scheduleSynchronizedCycle(
+  bodyContours,
+  ripCutEntry,
+  remnantPlan,
+  maxY = remnantPlan?.scanBounds?.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+) {
   const base = Array.isArray(bodyContours) ? bodyContours : [];
   const extras = remnantPlan?.cutContours || [];
 
   if (!extras.length) {
     const lastEnd = base.length > 0 ? base[base.length - 1].endPoint : ORIGIN_POINT;
-    const fullRip = buildFullRipCutContour(ripCutEntry, lastEnd);
+    const fullRip = buildFullRipCutContour(ripCutEntry, lastEnd, maxY);
     return fullRip ? [...base, fullRip] : [...base];
   }
 
@@ -3646,7 +3758,7 @@ export function scheduleSynchronizedCycle(bodyContours, ripCutEntry, remnantPlan
     cursor = endPos;
   }
 
-  const fullRipCut = buildFullRipCutContour(ripCutEntry, cursor);
+  const fullRipCut = buildFullRipCutContour(ripCutEntry, cursor, maxY);
   if (fullRipCut) {
     scheduled.push(fullRipCut);
   }
@@ -3696,18 +3808,24 @@ function buildRemnantOptionsFromPathOptions(options = {}, fallbackMode = REMNANT
   };
 }
 
-function measureScheduledProgram(program, bodyContours, ripCutEntry, remnantPlan) {
+function measureScheduledProgram(
+  program,
+  bodyContours,
+  ripCutEntry,
+  remnantPlan,
+  maxY = remnantPlan?.scanBounds?.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+) {
   if (
     remnantPlan &&
     remnantPlan.effectiveMode !== REMNANT_MODES.OFF &&
     remnantPlan.cutContours?.length > 0
   ) {
-    const scheduled = scheduleSynchronizedCycle(bodyContours, ripCutEntry, remnantPlan);
+    const scheduled = scheduleSynchronizedCycle(bodyContours, ripCutEntry, remnantPlan, maxY);
     return computeProgramMetrics({ ...program, contours: scheduled });
   }
   const lastEnd =
     bodyContours.length > 0 ? bodyContours[bodyContours.length - 1].endPoint : ORIGIN_POINT;
-  const fullRip = buildFullRipCutContour(ripCutEntry, lastEnd);
+  const fullRip = buildFullRipCutContour(ripCutEntry, lastEnd, maxY);
   const full = fullRip ? [...bodyContours, fullRip] : bodyContours;
   return computeProgramMetrics({ ...program, contours: full });
 }
@@ -3781,12 +3899,14 @@ export function optimizeCuttingPath(program, options = {}) {
     ? { x: validation.ripCut.contour.startPoint.x, y: 0 }
     : { x: round1(sheetBounds.maxX), y: 0 };
 
+  const sheetMaxY = options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
   const rootNodes = buildProductionTree(validation);
   const ctx = {
     holeCutMode,
     splitHalfMinSavingPerPierceMm,
     bridgeMaxDistanceMm,
     customStartPoints,
+    maxY: sheetMaxY,
   };
 
   const bodyContours = safeCutEnabled
@@ -3826,6 +3946,8 @@ export function optimizeCuttingPath(program, options = {}) {
       bridgeMaxDistanceMm,
       validation.ripCut,
       bridgeScene,
+      skelRes.bridges,
+      sheetMaxY,
     );
     afterBridge = stdRes.contours;
     bridges = [...skelRes.bridges, ...stdRes.bridges];
@@ -3834,7 +3956,7 @@ export function optimizeCuttingPath(program, options = {}) {
   // Chu trình nền (phôi + lỗ + đường chia + nối cầu + cắt đứt cuối tấm trọn vẹn)
   const baseLastEnd =
     afterBridge.length > 0 ? afterBridge[afterBridge.length - 1].endPoint : ORIGIN_POINT;
-  const baseRipCut = buildFullRipCutContour(validation.ripCut, baseLastEnd);
+  const baseRipCut = buildFullRipCutContour(validation.ripCut, baseLastEnd, sheetMaxY);
   const baseContours = (baseRipCut ? [...afterBridge, baseRipCut] : afterBridge).map((c, idx) => ({
     ...c,
     id: idx + 1,
@@ -3863,6 +3985,7 @@ export function optimizeCuttingPath(program, options = {}) {
       afterBridge,
       validation.ripCut,
       remnantPlan,
+      sheetMaxY,
     );
     const finalContours = scheduled.map((c, idx) => ({
       ...c,
@@ -3990,6 +4113,7 @@ export function autoPilotOptimizeSheet(program, options = {}) {
     ? { x: validation.ripCut.contour.startPoint.x, y: 0 }
     : { x: round1(sheetBounds.maxX), y: 0 };
 
+  const sheetMaxY = options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
   const rootNodes = buildProductionTree(validation);
   const hasHoles = (validation.holes?.length || 0) > 0;
 
@@ -3999,6 +4123,7 @@ export function autoPilotOptimizeSheet(program, options = {}) {
       splitHalfMinSavingPerPierceMm,
       bridgeMaxDistanceMm,
       customStartPoints: {},
+      maxY: sheetMaxY,
     };
     const body = safeCutEnabled
       ? optimizeSafeCutDP(rootNodes, validation.ripCut, startPos, endTarget, ctx)
@@ -4010,6 +4135,7 @@ export function autoPilotOptimizeSheet(program, options = {}) {
       afterGap,
       validation.ripCut,
       tier2NoBridge,
+      sheetMaxY,
     );
 
     const skelRes = tier1Plan
@@ -4030,6 +4156,8 @@ export function autoPilotOptimizeSheet(program, options = {}) {
       bridgeMaxDistanceMm,
       validation.ripCut,
       bridgeScene,
+      skelRes.bridges,
+      sheetMaxY,
     );
     const allBridges = [...skelRes.bridges, ...stdRes.bridges];
     const tier2WithBridge =
@@ -4041,7 +4169,7 @@ export function autoPilotOptimizeSheet(program, options = {}) {
 
     const bridgeMetrics =
       allBridges.length > 0
-        ? measureScheduledProgram(program, stdRes.contours, validation.ripCut, tier2WithBridge)
+        ? measureScheduledProgram(program, stdRes.contours, validation.ripCut, tier2WithBridge, sheetMaxY)
         : noBridgeMetrics;
 
     return {
@@ -4235,6 +4363,7 @@ export function compareCuttingModes(program, options = {}) {
       origBody,
       origValidation.ripCut,
       origRemnantPlan,
+      options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
     ).map((c, idx) => ({ ...c, id: idx + 1 }));
 
     originalProgramWithRemnant = {

@@ -343,9 +343,18 @@ describe('pathOptimizer Lát 3C-3 (Chế độ Tối Ưu, 2 chế độ lỗ Tr�
     expect(results['391.CNC'].config.safeCutEnabled).toBe(false);
     expect(results['392.CNC'].config.safeCutEnabled).toBe(false);
 
-    // Kiểm chứng quy tắc hòa (tie-break): chênh <= 10 mm / 0.05% ưu tiên pierceCount ít hơn (bật Cắt nối cầu trên 304 & 290)
-    expect(results['304.CNC'].config.bridgeCutEnabled).toBe(true);
-    expect(results['290.CNC'].config.bridgeCutEnabled).toBe(true);
+    // Kiểm chứng quy tắc ưu tiên điểm đục mồi: bật Cắt nối cầu trên 641, 197, 16617 (smart) và trên 304 & 290 (off);
+    // riêng 304 & 290 (smart) sau khi khóa đường cắt đứt Bodor luôn đi 0 -> 1204 có phương án không nối cầu ngắn hơn thực tế
+    expect(results['641.CNC'].config.bridgeCutEnabled).toBe(true);
+    expect(results['197.CNC'].config.bridgeCutEnabled).toBe(true);
+    expect(results['16617.CNC'].config.bridgeCutEnabled).toBe(true);
+    for (const f of ['304.CNC', '290.CNC']) {
+      const rOff = autoPilotOptimizeSheet(
+        adjustRipCut(parseSeYoungCnc(loadFixture(f))).program,
+        { remnantMode: 'off', unsafeMinExtraGainPct: 3 },
+      );
+      expect(rOff.config.bridgeCutEnabled, `${f} (off) phải ưu tiên bật Cắt nối cầu`).toBe(true);
+    }
 
     // Kiểm chứng ngưỡng tùy chỉnh cao hơn (10%): 292 (~3.1%) & 572 (~5.7%) giữ An Toàn, còn 391 (~14%) & 392 (~21.6%) vẫn tắt An Toàn
     const r292Strict = autoPilotOptimizeSheet(
