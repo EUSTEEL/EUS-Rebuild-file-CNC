@@ -17,6 +17,14 @@ export function SheetListPanel({
   defaultRemnantMode,
   canDownloadBatch,
   isExportingBatch,
+  supportsDirectoryAccess = false,
+  activeDirectoryName = '',
+  hasActiveDirectory = false,
+  isOpeningDir = false,
+  isSavingDir = false,
+  onOpenDirectory,
+  onOverwriteDirectory,
+  onSaveToOtherDirectory,
   onSelectSheet,
   onRemoveSheet,
   onUploadFiles,
@@ -104,6 +112,26 @@ export function SheetListPanel({
           <p className="dropzone-hint">Tự động tối ưu khi nạp · Phím ↑↓←→ đổi tấm nhanh</p>
         </div>
 
+        {supportsDirectoryAccess && (
+          <div className="dir-open-box">
+            <button
+              type="button"
+              className="btn-secondary btn-dir-open"
+              disabled={isOpeningDir || isSavingDir}
+              onClick={onOpenDirectory}
+              title="Mở thẳng thư mục chứa tệp .CNC trên máy tính hoặc Google Drive cục bộ"
+            >
+              {isOpeningDir ? 'Đang quét thư mục...' : 'Mở thư mục .CNC'}
+            </button>
+            {hasActiveDirectory && activeDirectoryName && (
+              <div className="active-dir-chip" title={`Thư mục đang mở: ${activeDirectoryName}`}>
+                <span>Thư mục:</span>
+                <strong>{activeDirectoryName}</strong>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="sample-bar">
           <span className="sample-label">Nạp nhanh tệp mẫu xưởng:</span>
           <div className="sample-buttons">
@@ -125,7 +153,7 @@ export function SheetListPanel({
           <div className="empty-box">
             <p className="empty-title">Chưa có tấm nào</p>
             <p className="empty-hint">
-              Kéo thả tệp <code>.CNC</code> vào khung trên hoặc bấm nút nạp nhanh{' '}
+              Kéo thả tệp <code>.CNC</code> vào khung trên, mở thư mục trực tiếp hoặc bấm nút nạp nhanh{' '}
               <code>197.CNC</code> / <code>16617.CNC</code>.
             </p>
           </div>
@@ -152,6 +180,7 @@ export function SheetListPanel({
                 const hasGapOnSheet = Boolean(cfg?.microJointEnabled);
                 const isUnsafe = cfg ? cfg.safeCutEnabled === false : false;
                 const isPendingAuto = cfg?.autoPilotStatus === 'pending';
+                const isAlreadyOptimized = Boolean(item.alreadyOptimized);
                 const holeLabel = cfg?.holeCutMode === 'after' ? 'Sau' : 'Trước';
                 const hasBridge = Boolean(cfg?.bridgeCutEnabled);
                 const dividerCount = item.validation.dividers?.length ?? 0;
@@ -181,6 +210,14 @@ export function SheetListPanel({
                       </span>
                       <div className="sheet-card-actions">
                         <span className={`status-pill ${statusClass}`}>{statusText}</span>
+                        {isAlreadyOptimized && (
+                          <span
+                            className="status-pill status-optimized"
+                            title="Tệp khớp mã nội dung đã xuất trước đó, mặc định giữ Tệp gốc để tránh chạy lặp"
+                          >
+                            Đã tối ưu
+                          </span>
+                        )}
                         {isPendingAuto ? (
                           <span
                             className="status-pill status-pending"
@@ -261,6 +298,29 @@ export function SheetListPanel({
                 );
               })}
             </ul>
+
+            {supportsDirectoryAccess && (
+              <div className="dir-batch-actions">
+                {hasActiveDirectory && (
+                  <button
+                    type="button"
+                    className="btn-dir-overwrite btn-batch-list"
+                    disabled={!canDownloadBatch || isSavingDir}
+                    onClick={onOverwriteDirectory}
+                  >
+                    {isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-secondary btn-batch-list"
+                  disabled={isSavingDir}
+                  onClick={onSaveToOtherDirectory}
+                >
+                  {isSavingDir ? 'Đang lưu...' : 'Lưu sang thư mục...'}
+                </button>
+              </div>
+            )}
 
             <button
               type="button"

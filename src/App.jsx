@@ -17,12 +17,18 @@ import {
   validateSheet,
 } from './core/index.js';
 import {
+  BACKUP_SUBDIR_NAME,
   buildBatchZipFilename,
   buildRebuiltFilename,
   exportBatchCncZip,
   exportCncFile,
+  isDirectoryAccessSupported,
   loadSampleCncFile,
+  openCncDirectory,
+  overwriteCncDirectory,
+  pickTargetDirectory,
   readCncFiles,
+  saveCncFilesToDirectory,
 } from './services/fileService.js';
 import {
   loadWorkshopSettings,
@@ -45,7 +51,20 @@ function createInitialParams() {
   };
 }
 
-function createInitialSheetConfig(params, validation) {
+export function createInitialSheetConfig(params, validation, options = {}) {
+  if (options?.alreadyOptimized) {
+    return {
+      selectedMode: OPTIMIZE_MODES.ORIGINAL,
+      safeCutEnabled: CNC_GUARDRAILS.SAFE_CUT_DEFAULT,
+      holeCutMode: CNC_GUARDRAILS.HOLE_CUT_DEFAULTS.MODE,
+      bridgeCutEnabled: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.ENABLED,
+      microJointEnabled: false,
+      remnantMode: REMNANT_MODES.OFF,
+      autoPilotStatus: 'done',
+      autoPilotSummary: null,
+    };
+  }
+
   const smallIds = validation
     ? detectSmallPartIds(validation.parts, {
         smallPartMaxXMm: params.smallPartMaxXMm,
@@ -302,15 +321,24 @@ export function App() {
   const [customRemnantRectsBySheet, setCustomRemnantRectsBySheet] = useState({});
   const [loadingSample, setLoadingSample] = useState(null);
   const [isExportingBatch, setIsExportingBatch] = useState(false);
+  const [isOpeningDir, setIsOpeningDir] = useState(false);
+  const [isSavingDir, setIsSavingDir] = useState(false);
+  const [activeDirHandle, setActiveDirHandle] = useState(null);
+  const [activeDirectoryName, setActiveDirectoryName] = useState('');
+  const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
+  const [noticeMsg, setNoticeMsg] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
   const headerInputRef = useRef(null);
+  const supportsDirectoryAccess = isDirectoryAccessSupported();
 
-  const addParsedSheets = (filesData) => {
+  const addParsedSheets = (filesData, options = {}) => {
     if (!filesData.length) return;
+    const replaceAll = Boolean(options.replaceAll);
 
-    const existingMap = new Map(
-      rawSheets.map((s) => [(s.name || '').trim().toLowerCase(), s]),
-    );
+    const existingMap = replaceAll
+      ? new Map()
+      : new Map(rawSheets.map((s) => [(s.name || '').trim().toLowerCase(), s]));
+
     const prepared = filesData.map((file) => {
       const key = (file.name || '').trim().toLowerCase();
       const existing = existingMap.get(key);
@@ -320,14 +348,39 @@ export function App() {
         maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
         excludeRipCutFromYCheck: true,
       });
+      const alreadyOptimized = Boolean(file.alreadyOptimized);
       return {
         id: existing ? existing.id : `sheet-${sheetSeq++}`,
         name: file.name,
         rawText: file.rawText,
         parsed,
-        initialConfig: createInitialSheetConfig(params, val),
+        alreadyOptimized,
+        initialConfig: createInitialSheetConfig(params, val, { alreadyOptimized }),
       };
     });
+
+    if (replaceAll) {
+      setRawSheets(
+        prepared.map((item) => ({
+          id: item.id,
+          name: item.name,
+          rawText: item.rawText,
+          parsed: item.parsed,
+          alreadyOptimized: item.alreadyOptimized,
+        })),
+      );
+      const nextConfigs = {};
+      for (const item of prepared) {
+        nextConfigs[item.id] = item.initialConfig;
+      }
+      setSheetConfigsById(nextConfigs);
+      setMicroJointOverridesBySheet({});
+      setCustomStartPointsBySheet({});
+      setCustomRemnantRectsBySheet({});
+      setSelectedId(prepared[0].id);
+      setErrorMsg(null);
+      return;
+    }
 
     const overwrittenIds = prepared
       .filter((item) => existingMap.has((item.name || '').trim().toLowerCase()))
@@ -343,6 +396,7 @@ export function App() {
           name: item.name,
           rawText: item.rawText,
           parsed: item.parsed,
+          alreadyOptimized: item.alreadyOptimized,
         };
         if (idx !== -1) {
           next[idx] = { ...entry, id: next[idx].id };
@@ -392,9 +446,46 @@ export function App() {
         setErrorMsg('Vui lòng chọn tệp có đuôi .CNC.');
         return;
       }
+      setNoticeMsg(null);
       addParsedSheets(loaded);
     } catch (err) {
       setErrorMsg(err?.message || 'Lỗi đọc tệp .CNC.');
+    }
+  };
+
+  const handleOpenDirectory = async () => {
+    if (!supportsDirectoryAccess || isOpeningDir) return;
+    setIsOpeningDir(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const result = await openCncDirectory();
+      if (!result) return;
+      setActiveDirHandle(result.dirHandle);
+      setActiveDirectoryName(result.directoryName || 'Thư mục đã chọn');
+      if (result.files.length === 0) {
+        setRawSheets([]);
+        setSelectedId(null);
+        setSheetConfigsById({});
+        setMicroJointOverridesBySheet({});
+        setCustomStartPointsBySheet({});
+        setCustomRemnantRectsBySheet({});
+        setErrorMsg(`Không tìm thấy tệp .CNC nào trong thư mục "${result.directoryName}".`);
+        return;
+      }
+      addParsedSheets(result.files, { replaceAll: true });
+      const alreadyCount = result.files.filter((f) => f.alreadyOptimized).length;
+      if (alreadyCount > 0) {
+        setNoticeMsg(
+          `Đã mở thư mục "${result.directoryName}" (${result.files.length} tấm · ${alreadyCount} tấm đã tối ưu trước đó, giữ nguyên Tệp gốc).`,
+        );
+      } else {
+        setNoticeMsg(`Đã mở thư mục "${result.directoryName}" (${result.files.length} tấm).`);
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Không thể mở thư mục .CNC.');
+    } finally {
+      setIsOpeningDir(false);
     }
   };
 
@@ -539,7 +630,7 @@ export function App() {
 
   // Điều hướng phím mũi tên Danh sách tấm (↓/→ tấm kế, ↑/← tấm trước)
   useEffect(() => {
-    if (isSettingsOpen || sheetsWithValidation.length <= 1) return undefined;
+    if (isSettingsOpen || confirmOverwriteOpen || sheetsWithValidation.length <= 1) return undefined;
     const onKeyDown = (e) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
       const target = e.target;
@@ -571,7 +662,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isSettingsOpen, sheetsWithValidation, selectedId]);
+  }, [isSettingsOpen, confirmOverwriteOpen, sheetsWithValidation, selectedId]);
 
   const selectedSheet = useMemo(
     () => sheetsWithValidation.find((s) => s.id === selectedId) ?? null,
@@ -890,13 +981,171 @@ export function App() {
     }
   };
 
+  const handleRequestOverwriteDirectory = () => {
+    if (!activeDirHandle || !sheetsWithValidation.length || !canDownloadBatch || isSavingDir) {
+      return;
+    }
+    setConfirmOverwriteOpen(true);
+  };
+
+  const handleConfirmOverwriteDirectory = async () => {
+    if (!activeDirHandle || !sheetsWithValidation.length || isSavingDir) return;
+    setConfirmOverwriteOpen(false);
+    setIsSavingDir(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const resolvedUpdates = {};
+      const changedEntries = [];
+
+      for (const sheetItem of sheetsWithValidation) {
+        const res = resolveSheetExportState(sheetItem, exportCtx, {
+          finishPendingAutoPilot: true,
+        });
+        if (sheetConfigsById[sheetItem.id]?.autoPilotStatus === 'pending') {
+          resolvedUpdates[sheetItem.id] = res.resolvedConfig;
+        }
+        if (res.hasChanges) {
+          changedEntries.push({
+            id: sheetItem.id,
+            filename: sheetItem.name,
+            content: res.outputCnc,
+            rawText: sheetItem.rawText,
+          });
+        }
+      }
+
+      if (Object.keys(resolvedUpdates).length > 0) {
+        setSheetConfigsById((prev) => ({ ...prev, ...resolvedUpdates }));
+      }
+
+      if (changedEntries.length === 0) {
+        setNoticeMsg('Không có tấm nào thay đổi để lưu đè.');
+        return;
+      }
+
+      const result = await overwriteCncDirectory(activeDirHandle, changedEntries);
+      const savedSet = new Set(result.savedFiles.map((n) => n.toLowerCase()));
+      if (savedSet.size > 0) {
+        setRawSheets((prev) =>
+          prev.map((s) =>
+            savedSet.has((s.name || '').toLowerCase()) ? { ...s, alreadyOptimized: true } : s,
+          ),
+        );
+      }
+
+      const dirLabel = result.directoryName || activeDirectoryName || 'thư mục hiện tại';
+      const backupNote =
+        result.backedUpFiles.length > 0
+          ? ` · sao lưu mới ${result.backedUpFiles.length} bản gốc vào ${BACKUP_SUBDIR_NAME}`
+          : '';
+      if (result.savedFiles.length > 0) {
+        setNoticeMsg(
+          `Đã lưu đè ${result.savedFiles.length}/${changedEntries.length} tấm vào "${dirLabel}"${backupNote}.`,
+        );
+      }
+
+      if (result.failedFiles.length > 0) {
+        const failDetail = result.failedFiles
+          .map((f) => `${f.filename} (${f.message})`)
+          .join('; ');
+        setErrorMsg(`Lỗi khi lưu ${result.failedFiles.length} tệp: ${failDetail}`);
+      } else if (result.logError) {
+        setErrorMsg(`Đã lưu tệp nhưng không cập nhật được nhật ký chống chạy lặp: ${result.logError}`);
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Lỗi khi lưu đè vào thư mục.');
+    } finally {
+      setIsSavingDir(false);
+    }
+  };
+
+  const handleSaveToOtherDirectory = async () => {
+    if (!supportsDirectoryAccess || !sheetsWithValidation.length || isSavingDir) return;
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    let targetDirHandle = null;
+    try {
+      targetDirHandle = await pickTargetDirectory();
+    } catch (err) {
+      setErrorMsg(err?.message || 'Không thể chọn thư mục đích.');
+      return;
+    }
+    if (!targetDirHandle) return;
+
+    setIsSavingDir(true);
+    try {
+      const resolvedUpdates = {};
+      const entries = sheetsWithValidation.map((sheetItem) => {
+        const res = resolveSheetExportState(sheetItem, exportCtx, {
+          finishPendingAutoPilot: true,
+        });
+        if (sheetConfigsById[sheetItem.id]?.autoPilotStatus === 'pending') {
+          resolvedUpdates[sheetItem.id] = res.resolvedConfig;
+        }
+        return {
+          filename: sheetItem.name,
+          content: res.outputCnc,
+        };
+      });
+
+      if (Object.keys(resolvedUpdates).length > 0) {
+        setSheetConfigsById((prev) => ({ ...prev, ...resolvedUpdates }));
+      }
+
+      const result = await saveCncFilesToDirectory(targetDirHandle, entries);
+      if (!result) return;
+      const dirLabel = result.directoryName || 'thư mục đích';
+      if (result.savedFiles.length > 0) {
+        setNoticeMsg(`Đã lưu ${result.savedFiles.length}/${entries.length} tấm sang thư mục "${dirLabel}".`);
+      }
+      if (result.failedFiles.length > 0) {
+        const failDetail = result.failedFiles
+          .map((f) => `${f.filename} (${f.message})`)
+          .join('; ');
+        setErrorMsg(`Lỗi khi lưu ${result.failedFiles.length} tệp: ${failDetail}`);
+      } else if (result.logError) {
+        setErrorMsg(`Đã lưu tệp nhưng không cập nhật được nhật ký chống chạy lặp: ${result.logError}`);
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Lỗi khi lưu sang thư mục đích.');
+    } finally {
+      setIsSavingDir(false);
+    }
+  };
+
   return (
     <div className="app-shell">
       <header className="app-header">
         <div className="app-brand">
           <h1>Tối ưu đường cắt CNC</h1>
           <span className="phase-tag">Tự động tối ưu · Tôn thừa &amp; Khung chữ L · Soi lỗi CAMduct</span>
-          {errorMsg && <span className="header-error">{errorMsg}</span>}
+          {noticeMsg && (
+            <span className="header-notice">
+              {noticeMsg}
+              <button
+                type="button"
+                className="btn-dismiss-msg"
+                aria-label="Đóng thông báo"
+                onClick={() => setNoticeMsg(null)}
+              >
+                ×
+              </button>
+            </span>
+          )}
+          {errorMsg && (
+            <span className="header-error">
+              {errorMsg}
+              <button
+                type="button"
+                className="btn-dismiss-msg"
+                aria-label="Đóng cảnh báo lỗi"
+                onClick={() => setErrorMsg(null)}
+              >
+                ×
+              </button>
+            </span>
+          )}
         </div>
         <div className="header-actions">
           <input
@@ -920,6 +1169,17 @@ export function App() {
           >
             Cài đặt xưởng
           </button>
+          {supportsDirectoryAccess && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={isOpeningDir || isSavingDir}
+              onClick={handleOpenDirectory}
+              title="Mở trực tiếp thư mục chứa tệp .CNC trên máy tính hoặc Google Drive cục bộ"
+            >
+              {isOpeningDir ? 'Đang mở...' : 'Mở thư mục'}
+            </button>
+          )}
           <button
             type="button"
             className="btn-secondary"
@@ -927,6 +1187,28 @@ export function App() {
           >
             Nạp tệp .CNC
           </button>
+          {supportsDirectoryAccess && activeDirHandle && (
+            <button
+              type="button"
+              className="btn-dir-overwrite"
+              disabled={!canDownloadBatch || isSavingDir}
+              onClick={handleRequestOverwriteDirectory}
+              title={`Tự động sao lưu bản gốc vào ${BACKUP_SUBDIR_NAME} trước khi ghi đè các tấm có thay đổi vào "${activeDirectoryName}"`}
+            >
+              {isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}
+            </button>
+          )}
+          {supportsDirectoryAccess && sheetsWithValidation.length > 0 && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={isSavingDir}
+              onClick={handleSaveToOtherDirectory}
+              title="Chọn thư mục đích để ghi thẳng các tệp .CNC thành phẩm"
+            >
+              Lưu sang thư mục...
+            </button>
+          )}
           <button
             type="button"
             className="btn-secondary"
@@ -957,6 +1239,14 @@ export function App() {
           defaultRemnantMode={params.remnantMode}
           canDownloadBatch={canDownloadBatch}
           isExportingBatch={isExportingBatch}
+          supportsDirectoryAccess={supportsDirectoryAccess}
+          activeDirectoryName={activeDirectoryName}
+          hasActiveDirectory={Boolean(activeDirHandle)}
+          isOpeningDir={isOpeningDir}
+          isSavingDir={isSavingDir}
+          onOpenDirectory={handleOpenDirectory}
+          onOverwriteDirectory={handleRequestOverwriteDirectory}
+          onSaveToOtherDirectory={handleSaveToOtherDirectory}
           onSelectSheet={setSelectedId}
           onRemoveSheet={handleRemoveSheet}
           onUploadFiles={handleUploadFiles}
@@ -1017,6 +1307,61 @@ export function App() {
         onSave={handleSaveWorkshopSettings}
         onClose={() => setIsSettingsOpen(false)}
       />
+
+      {confirmOverwriteOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-overwrite-title"
+          onClick={() => setConfirmOverwriteOpen(false)}
+        >
+          <div className="confirm-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="workshop-modal-header">
+              <div>
+                <h2 id="confirm-overwrite-title">Xác nhận lưu đè thư mục</h2>
+                <p className="modal-subtitle">Thư mục đang mở: {activeDirectoryName}</p>
+              </div>
+              <button
+                type="button"
+                className="btn-icon-remove"
+                aria-label="Đóng hộp thoại xác nhận"
+                onClick={() => setConfirmOverwriteOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="confirm-modal-body">
+              <p>
+                Ghi đè các tấm có thay đổi trực tiếp vào thư mục <strong>{activeDirectoryName}</strong>?
+              </p>
+              <p className="confirm-modal-note">
+                Bản gốc chưa tối ưu sẽ được tự động sao lưu vào thư mục con{' '}
+                <code>{BACKUP_SUBDIR_NAME}</code> trước khi ghi đè. Các tệp đã sao lưu từ lần trước sẽ không bị ghi đè mất bản gốc.
+              </p>
+            </div>
+            <div className="workshop-modal-footer">
+              <span className="modal-subtitle">Tự động chốt các tấm đang tối ưu trước khi ghi</span>
+              <div className="modal-footer-right">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setConfirmOverwriteOpen(false)}
+                >
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  className="btn-dir-overwrite"
+                  onClick={handleConfirmOverwriteDirectory}
+                >
+                  Xác nhận lưu đè
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
