@@ -1,22 +1,22 @@
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
 import {
+  BACKUP_INSIDE_SOURCE_ERROR_CODE,
   BACKUP_ROOT_DIR_NAME,
-  REBUILD_LOG_FILENAME,
   buildBatchZipBlob,
   buildBatchZipFilename,
+  buildRebuildOutputFilename,
   buildRebuiltFilename,
-  computeCncContentSignature,
+  isRebuiltCncFilename,
   loadSampleCncFile,
   openCncDirectory,
   overwriteCncDirectory,
-  readRebuildLog,
 } from '../../src/services/fileService.js';
 import { createInitialSheetConfig } from '../../src/App.jsx';
 import { CNC_GUARDRAILS, OPTIMIZE_MODES, REMNANT_MODES } from '../../src/core/index.js';
 
 /**
- * Tạo mock FileSystemDirectoryHandle lưu trữ trong bộ nhớ để test không phụ thuộc trình duyệt.
+ * Tạo mock FileSystemDirectoryHandle lưu trữ trong bộ nhớ (hỗ trợ removeEntry, isSameEntry, resolve).
  */
 function createMockDirectoryHandle(name, initialFiles = {}, options = {}) {
   const lockedNames = new Set((options.lockedFilenames || []).map((n) => n.toLowerCase()));
@@ -75,6 +75,21 @@ function createMockDirectoryHandle(name, initialFiles = {}, options = {}) {
     async requestPermission() {
       return 'granted';
     },
+    async isSameEntry(other) {
+      return other === dirHandle;
+    },
+    async resolve(possibleDescendant) {
+      if (!possibleDescendant) return null;
+      if (possibleDescendant === dirHandle) return [];
+      for (const sub of subdirsMap.values()) {
+        if (sub === possibleDescendant) return [sub.name];
+        const nested = await sub.resolve(possibleDescendant);
+        if (Array.isArray(nested)) {
+          return [sub.name, ...nested];
+        }
+      }
+      return null;
+    },
     async *values() {
       for (const sub of subdirsMap.values()) {
         yield sub;
@@ -107,12 +122,23 @@ function createMockDirectoryHandle(name, initialFiles = {}, options = {}) {
       }
       return subdirsMap.get(key);
     },
+    async removeEntry(entryName) {
+      const key = entryName.toLowerCase();
+      if (filesMap.has(key)) {
+        filesMap.delete(key);
+        return;
+      }
+      if (subdirsMap.has(key)) {
+        subdirsMap.delete(key);
+        return;
+      }
+      const err = new Error(`Không tìm thấy mục ${entryName}`);
+      err.name = 'NotFoundError';
+      throw err;
+    },
     // Tiện ích phục vụ kiểm chứng trong test
     _getText(filename) {
       return filesMap.get(filename.toLowerCase())?.content ?? null;
-    },
-    _setText(filename, content) {
-      filesMap.set(filename.toLowerCase(), { name: filename, content: String(content) });
     },
     _listFileNames() {
       return Array.from(filesMap.values()).map((e) => e.name).sort();
@@ -159,100 +185,29 @@ describe('fileService — Xuất hàng loạt nhiều tấm .CNC đóng gói .ZI
   });
 });
 
-describe('fileService — Đọc & lưu đè trực tiếp thư mục .CNC (tách bản gốc ra BackupOriginal)', () => {
-  it('Ca 1: Tạo đúng BackupOriginal/<TênThưMục>_Rebuild khi chọn thư mục cha và không lồng đôi khi chọn thẳng BackupOriginal', async () => {
-    const raw197 = 'G00 X0.0 Y0.0\r\n; RAW_197\r\nM03\r\n';
-    const opt197 = 'G00 X0.0 Y0.0\r\n; OPT_197\r\nM03\r\n';
+describe('fileService — Đọc & lưu đè thư mục .CNC (di chuyển bản gốc sang BackupOriginal/<Tên>_Backup & đổi tên *_Rebuild.CNC)', () => {
+  it('Ca 1: Đổi tên thành phẩm sang *_Rebuild.CNC và nhận diện Đã tối ưu theo đuôi _Rebuild.CNC (không phân biệt hoa/thường)', async () => {
+    expect(isRebuiltCncFilename('273.CNC')).toBe(false);
+    expect(isRebuiltCncFilename('273_Rebuild.CNC')).toBe(true);
+    expect(isRebuiltCncFilename('273_rebuild.cnc')).toBe(true);
+    expect(buildRebuildOutputFilename('273.CNC')).toBe('273_Rebuild.CNC');
+    expect(buildRebuildOutputFilename('273_Rebuild.CNC')).toBe('273_Rebuild.CNC');
 
-    // Trường hợp A: chọn thư mục cha "GoogleDrive_EUS" (khác tên BackupOriginal) -> tự tạo con BackupOriginal/DonHang_A_Rebuild
-    const sourceDirA = createMockDirectoryHandle('DonHang_A', { '197.CNC': raw197 });
-    const parentDriveDir = createMockDirectoryHandle('GoogleDrive_EUS');
-
-    const resA = await overwriteCncDirectory(sourceDirA, parentDriveDir, [
-      { filename: '197.CNC', content: opt197, rawText: raw197 },
-    ]);
-    expect(resA.backupSubdirName).toBe('DonHang_A_Rebuild');
-
-    const autoBackupRoot = parentDriveDir._getSubdir(BACKUP_ROOT_DIR_NAME);
-    expect(autoBackupRoot).not.toBeNull();
-    const subdirA = autoBackupRoot._getSubdir('DonHang_A_Rebuild');
-    expect(subdirA).not.toBeNull();
-    expect(subdirA._getText('197.CNC')).toBe(raw197);
-    expect(subdirA._getText(REBUILD_LOG_FILENAME)).not.toBeNull();
-
-    // Trường hợp B: chọn trực tiếp thư mục có tên "BackupOriginal" -> dùng trực tiếp, không tạo BackupOriginal/BackupOriginal
-    const sourceDirB = createMockDirectoryHandle('DonHang_B', { '197.CNC': raw197 });
-    const directBackupDir = createMockDirectoryHandle(BACKUP_ROOT_DIR_NAME);
-
-    const resB = await overwriteCncDirectory(sourceDirB, directBackupDir, [
-      { filename: '197.CNC', content: opt197, rawText: raw197 },
-    ]);
-    expect(resB.backupSubdirName).toBe('DonHang_B_Rebuild');
-    expect(directBackupDir._getSubdir(BACKUP_ROOT_DIR_NAME)).toBeNull();
-    const subdirB = directBackupDir._getSubdir('DonHang_B_Rebuild');
-    expect(subdirB).not.toBeNull();
-    expect(subdirB._getText('197.CNC')).toBe(raw197);
-  });
-
-  it('Ca 2: Giữ sạch 100% thư mục cắt CNC (0 thư mục con, 0 tệp nhật ký) và openCncDirectory chỉ đọc .CNC', async () => {
     const f1 = await loadSampleCncFile('197.CNC');
     const f2 = await loadSampleCncFile('16617.CNC');
-    const opt197 = `${f1.rawText.trim()}\r\n; OPT_CLEAN_197\r\n`;
-
-    const cutDir = createMockDirectoryHandle('02_DonHang_Sach', {
+    const cutDir = createMockDirectoryHandle('LSX_01', {
       '197.CNC': f1.rawText,
-      '16617.CNC': f2.rawText,
-      '.hidden.CNC': f1.rawText,
-      'ghi_chu.txt': 'Ghi chú xưởng',
+      '16617_Rebuild.CNC': f2.rawText,
     });
     const backupRoot = createMockDirectoryHandle(BACKUP_ROOT_DIR_NAME);
 
-    const opened = await openCncDirectory({ dirHandle: cutDir, backupRootHandle: backupRoot });
-    expect(opened.files.map((f) => f.name)).toEqual(['197.CNC', '16617.CNC']);
+    const opened = await openCncDirectory({ dirHandle: cutDir });
+    const item197 = opened.files.find((f) => f.name === '197.CNC');
+    const item16617 = opened.files.find((f) => f.name === '16617_Rebuild.CNC');
+    expect(item197.alreadyOptimized).toBe(false);
+    expect(item16617.alreadyOptimized).toBe(true);
 
-    const saveRes = await overwriteCncDirectory(cutDir, backupRoot, [
-      { filename: '197.CNC', content: opt197, rawText: f1.rawText },
-    ]);
-    expect(saveRes.savedFiles).toEqual(['197.CNC']);
-
-    // Thư mục cắt CNC tuyệt đối sạch: 0 thư mục con, 0 tệp .eus-rebuild-log.json
-    expect(cutDir._listSubdirNames()).toEqual([]);
-    expect(cutDir._getText(REBUILD_LOG_FILENAME)).toBeNull();
-    expect(cutDir._getText('197.CNC')).toBe(opt197);
-
-    // Toàn bộ bản gốc & nhật ký nằm trong BackupOriginal/02_DonHang_Sach_Rebuild
-    const backupSub = backupRoot._getSubdir('02_DonHang_Sach_Rebuild');
-    expect(backupSub._getText('197.CNC')).toBe(f1.rawText);
-    const log = await readRebuildLog(backupSub);
-    expect(log.files['197.cnc']?.exportedSignature).toBe(computeCncContentSignature(opt197));
-  });
-
-  it('Ca 3: Chống tối ưu lặp — mở lại thư mục cắt đối chiếu nhật ký ngoài BackupOriginal gắn alreadyOptimized và giữ Tệp gốc', async () => {
-    const f1 = await loadSampleCncFile('197.CNC');
-    const f2 = await loadSampleCncFile('16617.CNC');
-    const opt197 = `${f1.rawText.trim()}\r\n; OPTIMIZED_V1\r\n`;
-
-    const cutDir = createMockDirectoryHandle('03_DonHang_ChongLap', {
-      '197.CNC': f1.rawText,
-      '16617.CNC': f2.rawText,
-    });
-    const backupParent = createMockDirectoryHandle('Drive_Goc');
-
-    await overwriteCncDirectory(cutDir, backupParent, [
-      { filename: '197.CNC', content: opt197, rawText: f1.rawText },
-    ]);
-
-    const reopened = await openCncDirectory({
-      dirHandle: cutDir,
-      backupRootHandle: backupParent,
-    });
-    const item197 = reopened.files.find((f) => f.name === '197.CNC');
-    const item16617 = reopened.files.find((f) => f.name === '16617.CNC');
-
-    expect(item197.alreadyOptimized).toBe(true);
-    expect(item16617.alreadyOptimized).toBe(false);
-
-    const cfgOptimized = createInitialSheetConfig(
+    const cfgAlready = createInitialSheetConfig(
       {
         smallPartMaxXMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.SMALL_PART_MAX_X_MM,
         smallPartBothLtMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.SMALL_PART_BOTH_LT_MM,
@@ -260,62 +215,166 @@ describe('fileService — Đọc & lưu đè trực tiếp thư mục .CNC (tác
       null,
       { alreadyOptimized: true },
     );
-    expect(cfgOptimized.selectedMode).toBe(OPTIMIZE_MODES.ORIGINAL);
-    expect(cfgOptimized.remnantMode).toBe(REMNANT_MODES.OFF);
-    expect(cfgOptimized.autoPilotStatus).toBe('done');
+    expect(cfgAlready.selectedMode).toBe(OPTIMIZE_MODES.ORIGINAL);
+    expect(cfgAlready.remnantMode).toBe(REMNANT_MODES.OFF);
+    expect(cfgAlready.autoPilotStatus).toBe('done');
+
+    const opt197 = `${f1.rawText.trim()}\r\n; OPT_197\r\n`;
+    const res = await overwriteCncDirectory(cutDir, backupRoot, [
+      { filename: '197.CNC', content: opt197, rawText: f1.rawText },
+    ]);
+    expect(res.savedFiles).toEqual([
+      { originalName: '197.CNC', outputName: '197_Rebuild.CNC', movedOriginal: true },
+    ]);
+    expect(cutDir._getText('197_Rebuild.CNC')).toBe(opt197);
   });
 
-  it('Ca 4: Không ghi đè mất bản gốc khi lưu lần 2, chỉ cập nhật bản gốc khi KTH xuất CAMduct mới và báo lỗi riêng tệp bị khóa', async () => {
-    const rawV1 = 'G00 X0.0 Y0.0\r\n; RAW_CAMDUCT_V1\r\nM03\r\n';
-    const optV1 = 'G00 X0.0 Y0.0\r\n; OPT_V1\r\nM03\r\n';
-    const optV2 = 'G00 X0.0 Y0.0\r\n; OPT_V2_CHINH_TAY\r\nM03\r\n';
-    const rawV2 = 'G00 X0.0 Y0.0\r\n; RAW_CAMDUCT_V2_KTH_XUAT_LAI\r\nM03\r\n';
-    const optV3 = 'G00 X0.0 Y0.0\r\n; OPT_V3\r\nM03\r\n';
+  it('Ca 2: Tạo đúng BackupOriginal/<Tên>_Backup/<TênGốc>.CNC (không lồng đôi), xóa tệp gốc sau khi ghi xong cả 2 nơi & giữ nguyên .PDF', async () => {
+    const raw273 = 'G00 X0.0 Y0.0\r\n; RAW_273\r\nM03\r\n';
+    const opt273 = 'G00 X0.0 Y0.0\r\n; OPT_273\r\nM03\r\n';
+    const rawLocked = 'G00 X0.0 Y0.0\r\n; RAW_LOCKED\r\nM03\r\n';
 
+    // Chọn thư mục cha khác tên BackupOriginal -> tự tạo con BackupOriginal/LSX_01_Backup/273.CNC
     const cutDir = createMockDirectoryHandle(
-      '04_DonHang_BaoVeGoc',
+      'LSX_01',
       {
-        '197.CNC': rawV1,
-        '16617.CNC': rawV1,
+        '273.CNC': raw273,
+        '274.CNC': rawLocked,
+        'BanVe_LSX_01.PDF': '%PDF-1.4',
       },
-      { lockedFilenames: ['16617.CNC'] },
+      { lockedFilenames: ['274_Rebuild.CNC'] },
     );
+    const parentDriveDir = createMockDirectoryHandle('GoogleDrive_EUS');
+
+    const res = await overwriteCncDirectory(cutDir, parentDriveDir, [
+      { filename: '273.CNC', content: opt273, rawText: raw273 },
+      { filename: '274.CNC', content: opt273, rawText: rawLocked },
+    ]);
+
+    expect(res.backupSubdirName).toBe('LSX_01_Backup');
+    expect(res.removedOriginals).toEqual(['273.CNC']);
+    expect(res.failedFiles).toHaveLength(1);
+    expect(res.failedFiles[0].filename).toBe('274.CNC');
+
+    // Bản gốc 273.CNC đã nằm nguyên tên trong BackupOriginal/LSX_01_Backup/
+    const autoBackupRoot = parentDriveDir._getSubdir(BACKUP_ROOT_DIR_NAME);
+    expect(autoBackupRoot).not.toBeNull();
+    const backupSub = autoBackupRoot._getSubdir('LSX_01_Backup');
+    expect(backupSub).not.toBeNull();
+    expect(backupSub._getText('273.CNC')).toBe(raw273);
+
+    // Trong LSX_01: 273.CNC đã xóa, thay bằng 273_Rebuild.CNC; 274.CNC ghi lỗi nên vẫn giữ nguyên bản gốc; .PDF không bị đụng tới
+    expect(cutDir._getText('273.CNC')).toBeNull();
+    expect(cutDir._getText('273_Rebuild.CNC')).toBe(opt273);
+    expect(cutDir._getText('274.CNC')).toBe(rawLocked);
+    expect(cutDir._getText('BanVe_LSX_01.PDF')).toBe('%PDF-1.4');
+
+    // Chọn trực tiếp thư mục tên BackupOriginal -> dùng trực tiếp, không lồng đôi BackupOriginal/BackupOriginal
+    const cutDir2 = createMockDirectoryHandle('LSX_02', { '273.CNC': raw273 });
+    const directBackupDir = createMockDirectoryHandle(BACKUP_ROOT_DIR_NAME);
+    await overwriteCncDirectory(cutDir2, directBackupDir, [
+      { filename: '273.CNC', content: opt273, rawText: raw273 },
+    ]);
+    expect(directBackupDir._getSubdir(BACKUP_ROOT_DIR_NAME)).toBeNull();
+    expect(directBackupDir._getSubdir('LSX_02_Backup')._getText('273.CNC')).toBe(raw273);
+  });
+
+  it('Ca 3: Giữ sạch 100% thư mục cắt (0 thư mục con, 0 file .json) và openCncDirectory chỉ đọc .CNC trực tiếp bỏ qua thư mục con', async () => {
+    const raw197 = 'G00 X0.0 Y0.0\r\n; RAW_197\r\nM03\r\n';
+    const opt197 = 'G00 X0.0 Y0.0\r\n; OPT_197\r\nM03\r\n';
+
+    const cutDir = createMockDirectoryHandle('LSX_03', {
+      '197.CNC': raw197,
+      '.hidden.CNC': raw197,
+      'TaiLieu.PDF': '%PDF',
+    });
+    const ignoredSubdir = createMockDirectoryHandle('ThuMucCon_Khac', {
+      '999.CNC': raw197,
+    });
+    cutDir._addSubdir(ignoredSubdir);
+
+    const opened = await openCncDirectory({ dirHandle: cutDir });
+    expect(opened.files.map((f) => f.name)).toEqual(['197.CNC']);
+
+    // Xóa thư mục con giả lập để kiểm tra sau overwriteCncDirectory không phát sinh bất kỳ thư mục con hay file .json nào
+    const cleanCutDir = createMockDirectoryHandle('LSX_03_Clean', {
+      '197.CNC': raw197,
+      'TaiLieu.PDF': '%PDF',
+    });
     const backupRoot = createMockDirectoryHandle(BACKUP_ROOT_DIR_NAME);
 
-    // Lần 1: lưu đè từ bản gốc V1 (16617.CNC bị khóa đồng bộ vẫn lưu thành công 197.CNC)
-    const res1 = await overwriteCncDirectory(cutDir, backupRoot, [
-      { filename: '197.CNC', content: optV1, rawText: rawV1 },
-      { filename: '16617.CNC', content: optV1, rawText: rawV1 },
+    await overwriteCncDirectory(cleanCutDir, backupRoot, [
+      { filename: '197.CNC', content: opt197, rawText: raw197 },
     ]);
-    expect(res1.savedFiles).toEqual(['197.CNC']);
-    expect(res1.failedFiles).toHaveLength(1);
-    expect(res1.failedFiles[0].filename).toBe('16617.CNC');
-    expect(res1.backedUpFiles).toContain('197.CNC');
-    expect(cutDir._getText('197.CNC')).toBe(optV1);
 
-    const backupSub = backupRoot._getSubdir('04_DonHang_BaoVeGoc_Rebuild');
-    expect(backupSub._getText('197.CNC')).toBe(rawV1);
+    expect(cleanCutDir._listSubdirNames()).toEqual([]);
+    expect(cleanCutDir._listFileNames()).toEqual(['197_Rebuild.CNC', 'TaiLieu.PDF']);
+    expect(cleanCutDir._listFileNames().some((n) => n.toLowerCase().endsWith('.json'))).toBe(false);
 
-    // Lần 2: người dùng ép chạy lại tối ưu từ OPT_V1 ra OPT_V2 -> tuyệt đối KHÔNG ghi đè OPT_V1 lên bản gốc
+    const backupSub = backupRoot._getSubdir('LSX_03_Clean_Backup');
+    expect(backupSub._listFileNames()).toEqual(['197.CNC']);
+    expect(backupSub._listFileNames().some((n) => n.toLowerCase().endsWith('.json'))).toBe(false);
+  });
+
+  it('Ca 4: Chặn tuyệt đối chọn BackupOriginal trùng hoặc nằm bên trong thư mục cắt đang mở', async () => {
+    const raw273 = 'G00 X0.0 Y0.0\r\n; RAW_273\r\nM03\r\n';
+    const opt273 = 'G00 X0.0 Y0.0\r\n; OPT_273\r\nM03\r\n';
+
+    const cutDir = createMockDirectoryHandle('LSX_04', { '273.CNC': raw273 });
+    const nestedDir = createMockDirectoryHandle('BackupOriginal');
+    cutDir._addSubdir(nestedDir);
+
+    // Trường hợp A: chọn trùng chính thư mục cắt LSX_04
+    await expect(
+      overwriteCncDirectory(cutDir, cutDir, [
+        { filename: '273.CNC', content: opt273, rawText: raw273 },
+      ]),
+    ).rejects.toMatchObject({ code: BACKUP_INSIDE_SOURCE_ERROR_CODE });
+
+    // Trường hợp B: chọn thư mục con nằm bên trong LSX_04
+    await expect(
+      overwriteCncDirectory(cutDir, nestedDir, [
+        { filename: '273.CNC', content: opt273, rawText: raw273 },
+      ]),
+    ).rejects.toMatchObject({ code: BACKUP_INSIDE_SOURCE_ERROR_CODE });
+
+    // Thư mục cắt không bị thay đổi gì
+    expect(cutDir._getText('273.CNC')).toBe(raw273);
+    expect(cutDir._getText('273_Rebuild.CNC')).toBeNull();
+  });
+
+  it('Ca 5: Lưu lần 2 trên tệp *_Rebuild.CNC ghi đè đúng tên đó, tuyệt đối không sinh _Rebuild_Rebuild.CNC và không ghi đè mất bản gốc', async () => {
+    const raw273 = 'G00 X0.0 Y0.0\r\n; RAW_273_GOC\r\nM03\r\n';
+    const optV1 = 'G00 X0.0 Y0.0\r\n; OPT_273_V1\r\nM03\r\n';
+    const optV2 = 'G00 X0.0 Y0.0\r\n; OPT_273_V2_CHINH_TAY\r\nM03\r\n';
+
+    const cutDir = createMockDirectoryHandle('LSX_05', { '273.CNC': raw273 });
+    const backupRoot = createMockDirectoryHandle(BACKUP_ROOT_DIR_NAME);
+
+    // Lần 1: 273.CNC -> sao lưu sang BackupOriginal/LSX_05_Backup/273.CNC, tạo 273_Rebuild.CNC và xóa 273.CNC
+    await overwriteCncDirectory(cutDir, backupRoot, [
+      { filename: '273.CNC', content: optV1, rawText: raw273 },
+    ]);
+    expect(cutDir._listFileNames()).toEqual(['273_Rebuild.CNC']);
+    expect(backupRoot._getSubdir('LSX_05_Backup')._getText('273.CNC')).toBe(raw273);
+
+    // Lần 2: người dùng mở lại hoặc chỉnh tay rồi lưu lại tệp 273_Rebuild.CNC
     const res2 = await overwriteCncDirectory(cutDir, backupRoot, [
-      { filename: '197.CNC', content: optV2, rawText: optV1 },
+      { filename: '273_Rebuild.CNC', content: optV2, rawText: optV1 },
     ]);
-    expect(res2.savedFiles).toEqual(['197.CNC']);
+    expect(res2.savedFiles).toEqual([
+      { originalName: '273_Rebuild.CNC', outputName: '273_Rebuild.CNC', movedOriginal: false },
+    ]);
     expect(res2.backedUpFiles).toEqual([]);
-    expect(res2.skippedBackupFiles).toEqual(['197.CNC']);
-    expect(cutDir._getText('197.CNC')).toBe(optV2);
-    expect(backupSub._getText('197.CNC')).toBe(rawV1);
+    expect(res2.skippedBackupFiles).toEqual(['273_Rebuild.CNC']);
 
-    // Lần 3: KTH vừa xuất bản CAMduct mới (RAW_V2 khác mã xuất OPT_V2) -> cập nhật bản gốc mới RAW_V2
-    cutDir._setText('197.CNC', rawV2);
-    const res3 = await overwriteCncDirectory(cutDir, backupRoot, [
-      { filename: '197.CNC', content: optV3, rawText: rawV2 },
-    ]);
-    expect(res3.savedFiles).toEqual(['197.CNC']);
-    expect(res3.backedUpFiles).toEqual(['197.CNC']);
-    expect(cutDir._getText('197.CNC')).toBe(optV3);
-    expect(backupSub._getText('197.CNC')).toBe(rawV2);
+    // Tuyệt đối không sinh 273_Rebuild_Rebuild.CNC và bản gốc trong BackupOriginal/LSX_05_Backup/273.CNC vẫn nguyên vẹn RAW_273_GOC
+    expect(cutDir._listFileNames()).toEqual(['273_Rebuild.CNC']);
+    expect(cutDir._getText('273_Rebuild.CNC')).toBe(optV2);
+    expect(cutDir._getText('273_Rebuild_Rebuild.CNC')).toBeNull();
+    expect(backupRoot._getSubdir('LSX_05_Backup')._getText('273.CNC')).toBe(raw273);
   });
 });
+
 
 

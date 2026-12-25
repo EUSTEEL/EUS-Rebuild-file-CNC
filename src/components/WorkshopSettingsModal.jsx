@@ -376,8 +376,9 @@ export function WorkshopSettingsModal({
                   </div>
                 </div>
                 <p className="field-note">
-                  Mỗi khi bấm Lưu đè thư mục, bản gốc chưa tối ưu và nhật ký chống chạy lặp được tách riêng vào{' '}
-                  <code>{BACKUP_ROOT_DIR_NAME}/&lt;TênThưMục&gt;_Rebuild</code> để giữ sạch 100% thư mục cắt CNC.
+                  Mỗi khi bấm Lưu đè thư mục, bản gốc chưa tối ưu được di chuyển nguyên tên sang{' '}
+                  <code>{BACKUP_ROOT_DIR_NAME}/&lt;TênThưMục&gt;_Backup</code> và tệp thành phẩm lưu dưới tên{' '}
+                  <code>*_Rebuild.CNC</code> (giữ sạch 100% thư mục cắt CNC, không được chọn trùng hoặc nằm trong thư mục cắt).
                 </p>
               </fieldset>
             )}

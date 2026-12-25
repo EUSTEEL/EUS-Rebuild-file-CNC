@@ -212,7 +212,7 @@ export function SheetListPanel({
                         {isAlreadyOptimized && (
                           <span
                             className="status-pill status-optimized"
-                            title="Tệp khớp mã nội dung đã xuất trước đó, mặc định giữ Tệp gốc để tránh chạy lặp"
+                            title="Tệp đã có đuôi _Rebuild.CNC, mặc định giữ Tệp gốc để tránh chạy lặp"
                           >
                             Đã tối ưu
                           </span>

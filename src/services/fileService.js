@@ -111,8 +111,9 @@ export async function splitCamductPdf(_file) {
 }
 
 export const BACKUP_ROOT_DIR_NAME = 'BackupOriginal';
-export const REBUILD_SUBDIR_SUFFIX = '_Rebuild';
-export const REBUILD_LOG_FILENAME = '.eus-rebuild-log.json';
+export const BACKUP_SUBDIR_SUFFIX = '_Backup';
+export const REBUILD_FILE_SUFFIX = '_Rebuild.CNC';
+export const BACKUP_INSIDE_SOURCE_ERROR_CODE = 'BACKUP_INSIDE_SOURCE';
 
 const HANDLE_DB_NAME = 'eus-rebuild-cnc-handles';
 const HANDLE_STORE_NAME = 'directory-handles';
@@ -129,40 +130,29 @@ export function isDirectoryAccessSupported() {
 }
 
 /**
- * Tạo mã nhận diện nội dung tệp .CNC xác định (chuẩn hóa xuống dòng, không phụ thuộc Web Crypto).
+ * Kiểm tra tệp .CNC đã có đuôi `_Rebuild.CNC` (không phân biệt hoa/thường) hay chưa.
  */
-export function computeCncContentSignature(text) {
-  const normalized = String(text ?? '').replace(/\r\n/g, '\n');
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b1;
-  for (let i = 0; i < normalized.length; i += 1) {
-    const code = normalized.charCodeAt(i);
-    h1 ^= code;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= code + ((i + 1) & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
-    h2 = (h2 << 13) | (h2 >>> 19);
+export function isRebuiltCncFilename(filename) {
+  return /_rebuild\.cnc$/i.test(String(filename || '').trim());
+}
+
+/**
+ * Tạo tên tệp thành phẩm khi lưu trực tiếp trong thư mục cắt:
+ * - Tệp gốc `273.CNC` -> `273_Rebuild.CNC`
+ * - Tệp đã có đuôi `_Rebuild.CNC` -> giữ nguyên tên đó, tuyệt đối không sinh `_Rebuild_Rebuild.CNC`.
+ */
+export function buildRebuildOutputFilename(originalName) {
+  const trimmed = String(originalName || '').trim() || 'output.CNC';
+  if (isRebuiltCncFilename(trimmed)) {
+    return trimmed;
   }
-  const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
-  const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
-  return `v1-${normalized.length}-${hex1}${hex2}`;
-}
-
-function normalizeLogKey(filename) {
-  return String(filename || '').trim().toLowerCase();
-}
-
-function createEmptyRebuildLog() {
-  return {
-    version: 1,
-    updatedAt: null,
-    files: {},
-  };
+  const base = trimmed.replace(/\.cnc$/i, '');
+  return `${base}${REBUILD_FILE_SUFFIX}`;
 }
 
 export function buildBackupSubdirName(sourceDirName) {
   const base = String(sourceDirName || '').trim() || 'ThuMuc';
-  return `${base}${REBUILD_SUBDIR_SUFFIX}`;
+  return `${base}${BACKUP_SUBDIR_SUFFIX}`;
 }
 
 export function isBackupRootDirName(dirName) {
@@ -286,6 +276,38 @@ async function iterateDirectoryEntries(dirHandle) {
 }
 
 /**
+ * Kiểm tra `backupBaseDirHandle` có trùng hoặc nằm bên trong `sourceDirHandle` hay không
+ * (dùng `isSameEntry` và `resolve` của File System Access).
+ */
+export async function isBackupLocationInsideSource(sourceDirHandle, backupBaseDirHandle) {
+  if (!sourceDirHandle || !backupBaseDirHandle) return false;
+  if (sourceDirHandle === backupBaseDirHandle) return true;
+
+  if (typeof sourceDirHandle.isSameEntry === 'function') {
+    try {
+      if (await sourceDirHandle.isSameEntry(backupBaseDirHandle)) {
+        return true;
+      }
+    } catch {
+      // Bỏ qua nếu khác gốc hệ thống tệp
+    }
+  }
+
+  if (typeof sourceDirHandle.resolve === 'function') {
+    try {
+      const relativePath = await sourceDirHandle.resolve(backupBaseDirHandle);
+      if (Array.isArray(relativePath)) {
+        return true;
+      }
+    } catch {
+      // Bỏ qua nếu khác gốc hệ thống tệp
+    }
+  }
+
+  return false;
+}
+
+/**
  * Xác định thư mục gốc `BackupOriginal`:
  * - Nếu người dùng chọn đúng thư mục tên `BackupOriginal` -> dùng trực tiếp (không lồng đôi).
  * - Nếu tên khác -> lấy/tạo thư mục con `BackupOriginal` bên trong.
@@ -303,58 +325,6 @@ export async function resolveBackupOriginalDir(baseDirHandle, options = {}) {
   }
 }
 
-export async function resolveBackupSubdir(baseDirHandle, sourceDirName, options = {}) {
-  const create = Boolean(options.create);
-  const backupRoot = await resolveBackupOriginalDir(baseDirHandle, { create });
-  if (!backupRoot) return null;
-  const subdirName = buildBackupSubdirName(sourceDirName);
-  try {
-    return await backupRoot.getDirectoryHandle(subdirName, { create });
-  } catch {
-    return null;
-  }
-}
-
-export async function readRebuildLog(dirHandle) {
-  if (!dirHandle) return createEmptyRebuildLog();
-  try {
-    const raw = await readTextIfFileExists(dirHandle, REBUILD_LOG_FILENAME);
-    if (!raw) return createEmptyRebuildLog();
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || typeof parsed.files !== 'object') {
-      return createEmptyRebuildLog();
-    }
-    const normalizedFiles = {};
-    for (const [k, v] of Object.entries(parsed.files)) {
-      if (!v || typeof v !== 'object') continue;
-      normalizedFiles[normalizeLogKey(k)] = {
-        filename: v.filename || k,
-        exportedSignature: typeof v.exportedSignature === 'string' ? v.exportedSignature : null,
-        originalSignature: typeof v.originalSignature === 'string' ? v.originalSignature : null,
-        updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : null,
-      };
-    }
-    return {
-      version: Number(parsed.version) || 1,
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
-      files: normalizedFiles,
-    };
-  } catch {
-    return createEmptyRebuildLog();
-  }
-}
-
-export async function writeRebuildLog(dirHandle, logData) {
-  const payload = {
-    version: 1,
-    updatedAt: new Date().toISOString(),
-    files: logData?.files || {},
-  };
-  const fileHandle = await dirHandle.getFileHandle(REBUILD_LOG_FILENAME, { create: true });
-  await writeTextToFileHandle(fileHandle, `${JSON.stringify(payload, null, 2)}\n`);
-  return payload;
-}
-
 export async function pickTargetDirectory() {
   if (!isDirectoryAccessSupported()) {
     throw new Error('Trình duyệt hiện tại không hỗ trợ chọn thư mục trực tiếp. Vui lòng dùng Chrome hoặc Edge.');
@@ -370,9 +340,8 @@ export async function pickTargetDirectory() {
 }
 
 /**
- * Mở thư mục chứa tệp .CNC (chỉ đọc các tệp .CNC ở cấp thư mục đó, bỏ qua tệp ẩn và thư mục con).
- * Đối chiếu nhật ký `.eus-rebuild-log.json` nằm trong `BackupOriginal/<TênThưMụcĐangMở>_Rebuild/`
- * để gắn nhãn `alreadyOptimized`, tuyệt đối không đọc/ghi gì thêm vào thư mục cắt CNC.
+ * Mở thư mục chứa tệp .CNC (chỉ quét tệp .CNC trực tiếp ở cấp thư mục đó, bỏ qua mọi thư mục con và tệp ẩn).
+ * Tệp có đuôi `_Rebuild.CNC` (không phân biệt hoa/thường) tự gắn `alreadyOptimized: true` để tránh chạy lặp.
  */
 export async function openCncDirectory(options = {}) {
   let dirHandle = options?.dirHandle || null;
@@ -383,28 +352,6 @@ export async function openCncDirectory(options = {}) {
 
   const directoryName = dirHandle.name || '';
   const backupSubdirName = buildBackupSubdirName(directoryName);
-  const backupBaseHandle =
-    options && Object.prototype.hasOwnProperty.call(options, 'backupRootHandle')
-      ? options.backupRootHandle
-      : await loadSavedBackupRootHandle();
-
-  let log = createEmptyRebuildLog();
-  if (backupBaseHandle) {
-    try {
-      const canRead = await ensureDirectoryPermission(backupBaseHandle, 'read', true);
-      if (canRead) {
-        const backupSubdir = await resolveBackupSubdir(backupBaseHandle, directoryName, {
-          create: false,
-        });
-        if (backupSubdir) {
-          log = await readRebuildLog(backupSubdir);
-        }
-      }
-    } catch {
-      // Không chặn mở thư mục cắt CNC nếu chưa cấp quyền đọc lại thư mục bản gốc
-    }
-  }
-
   const entries = await iterateDirectoryEntries(dirHandle);
   const cncEntries = entries
     .filter((entry) => {
@@ -422,17 +369,11 @@ export async function openCncDirectory(options = {}) {
   for (const entry of cncEntries) {
     const file = await entry.getFile();
     const rawText = await file.text();
-    const contentSignature = computeCncContentSignature(rawText);
-    const logEntry = log.files[normalizeLogKey(entry.name)] || null;
-    const alreadyOptimized = Boolean(
-      logEntry?.exportedSignature && logEntry.exportedSignature === contentSignature,
-    );
+    const alreadyOptimized = isRebuiltCncFilename(entry.name);
     files.push({
       name: entry.name,
       rawText,
-      contentSignature,
       alreadyOptimized,
-      logEntry,
     });
   }
 
@@ -441,16 +382,19 @@ export async function openCncDirectory(options = {}) {
     directoryName,
     backupSubdirName,
     files,
-    log,
   };
 }
 
 /**
- * Lưu đè các tệp .CNC có thay đổi vào thư mục cắt đang mở, đồng thời tách hoàn toàn bản gốc & nhật ký ra ngoài:
- * - Tự tạo `BackupOriginal/<TênThưMụcĐangMở>_Rebuild/` bên ngoài (không lồng đôi nếu đã chọn đúng `BackupOriginal`).
- * - Sao lưu bản gốc `.CNC` vào đó trước khi ghi đè lên thư mục cắt.
- * - Tuyệt đối không lấy bản đã tối ưu ghi đè lên bản gốc đã sao lưu (chỉ cập nhật bản gốc nếu KTH xuất bản CAMduct mới).
- * - Ghi `.eus-rebuild-log.json` ngay trong `BackupOriginal/<TênThưMụcĐangMở>_Rebuild/`, giữ sạch 100% thư mục cắt CNC.
+ * Lưu đè thư mục cắt đang mở theo quy ước di chuyển bản gốc & đổi tên `*_Rebuild.CNC`:
+ * - Cấm tuyệt đối `backupBaseDirHandle` trùng hoặc nằm bên trong `sourceDirHandle`.
+ * - Với tệp gốc (chưa có đuôi `_Rebuild.CNC`, ví dụ `273.CNC`):
+ *   1. Sao lưu nguyên tên cũ (`273.CNC`) sang `BackupOriginal/<TênThưMụcĐangMở>_Backup/`.
+ *   2. Ghi tệp thành phẩm vào thư mục cắt với tên mới `273_Rebuild.CNC`.
+ *   3. CHỈ xóa tệp gốc `273.CNC` khỏi thư mục cắt sau khi cả bước (1) và (2) đều thành công.
+ * - Với tệp đã có đuôi `_Rebuild.CNC`: ghi đè đúng tên đó (không sinh `_Rebuild_Rebuild.CNC`),
+ *   không ghi đè mất bản gốc đã sao lưu.
+ * - Giữ sạch 100% thư mục cắt (0 thư mục con, 0 tệp nhật ký phụ, không đụng tới tệp ngoài `.CNC`).
  */
 export async function overwriteCncDirectory(sourceDirHandle, backupBaseDirHandle, items) {
   if (!sourceDirHandle) {
@@ -458,6 +402,15 @@ export async function overwriteCncDirectory(sourceDirHandle, backupBaseDirHandle
   }
   if (!backupBaseDirHandle) {
     throw new Error('Chưa chọn vị trí lưu bản gốc ngoài (BackupOriginal).');
+  }
+
+  const isInside = await isBackupLocationInsideSource(sourceDirHandle, backupBaseDirHandle);
+  if (isInside) {
+    const err = new Error(
+      `Vị trí lưu bản gốc (${BACKUP_ROOT_DIR_NAME}) không được trùng hoặc nằm bên trong thư mục cắt đang mở. Vui lòng chọn một thư mục khác ở bên ngoài.`,
+    );
+    err.code = BACKUP_INSIDE_SOURCE_ERROR_CODE;
+    throw err;
   }
 
   const sourceGranted = await ensureDirectoryPermission(sourceDirHandle, 'readwrite', true);
@@ -472,69 +425,80 @@ export async function overwriteCncDirectory(sourceDirHandle, backupBaseDirHandle
 
   const directoryName = sourceDirHandle.name || '';
   const backupSubdirName = buildBackupSubdirName(directoryName);
-  const backupRootDir = await resolveBackupOriginalDir(backupBaseDirHandle, { create: true });
-  if (!backupRootDir) {
-    throw new Error('Không thể khởi tạo thư mục lưu bản gốc BackupOriginal.');
-  }
-  const backupSubdir = await backupRootDir.getDirectoryHandle(backupSubdirName, { create: true });
+  let backupRootDir = null;
+  let backupSubdir = null;
 
-  const log = await readRebuildLog(backupSubdir);
   const savedFiles = [];
   const failedFiles = [];
   const backedUpFiles = [];
+  const removedOriginals = [];
   const skippedBackupFiles = [];
 
   for (const item of items || []) {
     if (!item || !item.filename || typeof item.content !== 'string') continue;
-    const filename = item.filename;
-    const key = normalizeLogKey(filename);
+    const originalName = item.filename;
+    const isAlreadyRebuilt = isRebuiltCncFilename(originalName);
+    const outputName = buildRebuildOutputFilename(originalName);
+
     try {
-      const diskText = await readTextIfFileExists(sourceDirHandle, filename);
-      const sourceTextBeforeWrite =
-        diskText !== null ? diskText : typeof item.rawText === 'string' ? item.rawText : '';
-      const existingSig = computeCncContentSignature(sourceTextBeforeWrite);
-      const prevLog = log.files[key] || null;
-      const isDiskAlreadyOurExport = Boolean(
-        prevLog?.exportedSignature && prevLog.exportedSignature === existingSig,
-      );
+      if (!isAlreadyRebuilt) {
+        // 1. Khởi tạo thư mục sao lưu ngoài BackupOriginal/<TênThưMục>_Backup
+        if (!backupRootDir) {
+          backupRootDir = await resolveBackupOriginalDir(backupBaseDirHandle, { create: true });
+          if (!backupRootDir) {
+            throw new Error(`Không thể khởi tạo thư mục lưu bản gốc ${BACKUP_ROOT_DIR_NAME}.`);
+          }
+          const rootInside = await isBackupLocationInsideSource(sourceDirHandle, backupRootDir);
+          if (rootInside) {
+            const err = new Error(
+              `Vị trí lưu bản gốc (${BACKUP_ROOT_DIR_NAME}) không được trùng hoặc nằm bên trong thư mục cắt đang mở.`,
+            );
+            err.code = BACKUP_INSIDE_SOURCE_ERROR_CODE;
+            throw err;
+          }
+          backupSubdir = await backupRootDir.getDirectoryHandle(backupSubdirName, { create: true });
+        }
 
-      let nextOriginalSignature = prevLog?.originalSignature || null;
+        // 2. Đọc tệp gốc thực tế trên đĩa và ghi bản gốc nguyên tên cũ sang thư mục sao lưu ngoài
+        const diskText = await readTextIfFileExists(sourceDirHandle, originalName);
+        const originalContent =
+          diskText !== null ? diskText : typeof item.rawText === 'string' ? item.rawText : '';
+        const backupFileHandle = await backupSubdir.getFileHandle(originalName, { create: true });
+        await writeTextToFileHandle(backupFileHandle, originalContent);
+        backedUpFiles.push(originalName);
 
-      if (!isDiskAlreadyOurExport) {
-        const backupFileHandle = await backupSubdir.getFileHandle(filename, { create: true });
-        await writeTextToFileHandle(backupFileHandle, sourceTextBeforeWrite);
-        backedUpFiles.push(filename);
-        nextOriginalSignature = existingSig;
+        // 3. Ghi tệp thành phẩm <TênGốc>_Rebuild.CNC vào thư mục cắt
+        const targetFileHandle = await sourceDirHandle.getFileHandle(outputName, { create: true });
+        await writeTextToFileHandle(targetFileHandle, item.content);
+
+        // 4. CHỈ xóa tệp gốc khỏi thư mục cắt sau khi cả bản sao lưu lẫn tệp *_Rebuild.CNC đã ghi xong
+        if (
+          outputName.toLowerCase() !== originalName.toLowerCase() &&
+          typeof sourceDirHandle.removeEntry === 'function'
+        ) {
+          await sourceDirHandle.removeEntry(originalName);
+          removedOriginals.push(originalName);
+        }
       } else {
-        skippedBackupFiles.push(filename);
+        // Tệp đã là *_Rebuild.CNC: ghi đè đúng tên đó, không ghi đè mất bản gốc đã sao lưu
+        const targetFileHandle = await sourceDirHandle.getFileHandle(outputName, { create: true });
+        await writeTextToFileHandle(targetFileHandle, item.content);
+        skippedBackupFiles.push(originalName);
       }
 
-      const targetFileHandle = await sourceDirHandle.getFileHandle(filename, { create: true });
-      await writeTextToFileHandle(targetFileHandle, item.content);
-
-      const exportedSignature = computeCncContentSignature(item.content);
-      log.files[key] = {
-        filename,
-        exportedSignature,
-        originalSignature: nextOriginalSignature,
-        updatedAt: new Date().toISOString(),
-      };
-      savedFiles.push(filename);
+      savedFiles.push({
+        originalName,
+        outputName,
+        movedOriginal: !isAlreadyRebuilt,
+      });
     } catch (err) {
+      if (err?.code === BACKUP_INSIDE_SOURCE_ERROR_CODE) {
+        throw err;
+      }
       failedFiles.push({
-        filename,
+        filename: originalName,
         message: err?.message || 'Không thể ghi tệp (có thể đang bị khóa đồng bộ).',
       });
-    }
-  }
-
-  let logError = null;
-  let updatedLog = log;
-  if (savedFiles.length > 0) {
-    try {
-      updatedLog = await writeRebuildLog(backupSubdir, log);
-    } catch (err) {
-      logError = err?.message || 'Không thể cập nhật tệp nhật ký chống chạy lặp.';
     }
   }
 
@@ -547,9 +511,8 @@ export async function overwriteCncDirectory(sourceDirHandle, backupBaseDirHandle
     savedFiles,
     failedFiles,
     backedUpFiles,
+    removedOriginals,
     skippedBackupFiles,
-    log: updatedLog,
-    logError,
   };
 }
 
