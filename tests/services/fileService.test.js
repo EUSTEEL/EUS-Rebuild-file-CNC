@@ -13,7 +13,16 @@ import {
   overwriteCncDirectory,
 } from '../../src/services/fileService.js';
 import { createInitialSheetConfig } from '../../src/App.jsx';
-import { CNC_GUARDRAILS, OPTIMIZE_MODES, REMNANT_MODES } from '../../src/core/index.js';
+import {
+  CNC_GUARDRAILS,
+  OPTIMIZE_MODES,
+  REMNANT_MODES,
+  adjustRipCut,
+  generateSeYoungCnc,
+  optimizeCuttingPath,
+  parseSeYoungCnc,
+  validateSheet,
+} from '../../src/core/index.js';
 
 /**
  * Tạo mock FileSystemDirectoryHandle lưu trữ trong bộ nhớ (hỗ trợ removeEntry, isSameEntry, resolve).
@@ -201,7 +210,7 @@ describe('fileService — Đọc & lưu đè thư mục .CNC (di chuyển bản 
     });
     const backupRoot = createMockDirectoryHandle(BACKUP_ROOT_DIR_NAME);
 
-    const opened = await openCncDirectory({ dirHandle: cutDir });
+    const opened = await openCncDirectory({ dirHandle: cutDir, includeRebuilt: true });
     const item197 = opened.files.find((f) => f.name === '197.CNC');
     const item16617 = opened.files.find((f) => f.name === '16617_Rebuild.CNC');
     expect(item197.alreadyOptimized).toBe(false);
@@ -373,6 +382,83 @@ describe('fileService — Đọc & lưu đè thư mục .CNC (di chuyển bản 
     expect(cutDir._getText('273_Rebuild.CNC')).toBe(optV2);
     expect(cutDir._getText('273_Rebuild_Rebuild.CNC')).toBeNull();
     expect(backupRoot._getSubdir('LSX_05_Backup')._getText('273.CNC')).toBe(raw273);
+  });
+
+  it('Ca 6 (TDD): openCncDirectory mặc định lọc bỏ hoàn toàn tệp *_Rebuild.CNC và trả về đúng số lượng bỏ qua; includeRebuilt=true cho phép xem lại', async () => {
+    const f1 = await loadSampleCncFile('197.CNC');
+    const f2 = await loadSampleCncFile('16617.CNC');
+
+    const cutDir = createMockDirectoryHandle('9925', {
+      '197.CNC': f1.rawText,
+      '16617_Rebuild.CNC': f2.rawText,
+      '273_rebuild.cnc': f1.rawText,
+    });
+
+    // Mặc định chỉ nạp tệp gốc chưa tối ưu, bỏ qua toàn bộ *_Rebuild.CNC
+    const openedDefault = await openCncDirectory({ dirHandle: cutDir });
+    expect(openedDefault.files.map((f) => f.name)).toEqual(['197.CNC']);
+    expect(openedDefault.skippedRebuiltCount).toBe(2);
+    expect(openedDefault.totalCncCount).toBe(3);
+
+    // Khi 100% tệp trong thư mục đã là *_Rebuild.CNC
+    const allRebuiltDir = createMockDirectoryHandle('9925_Done', {
+      '197_Rebuild.CNC': f1.rawText,
+      '16617_Rebuild.CNC': f2.rawText,
+    });
+    const openedAllDone = await openCncDirectory({ dirHandle: allRebuiltDir });
+    expect(openedAllDone.files).toEqual([]);
+    expect(openedAllDone.skippedRebuiltCount).toBe(2);
+    expect(openedAllDone.totalCncCount).toBe(2);
+
+    // Khi người dùng chủ động bấm Xem lại tệp đã tối ưu (onlyRebuilt: true)
+    const reopenedView = await openCncDirectory({ dirHandle: allRebuiltDir, onlyRebuilt: true });
+    expect(reopenedView.files.map((f) => f.name)).toEqual(['197_Rebuild.CNC', '16617_Rebuild.CNC']);
+    expect(reopenedView.files.every((f) => f.isRebuiltFile === true && f.alreadyOptimized === true)).toBe(true);
+  });
+
+  it('Ca 7 (TDD): Nạp ngược tệp *_Rebuild.CNC xuất từ generateSeYoungCnc (có nối cầu, xẻ nửa, Gap, tôn thừa) đạt 0 lỗi CAMduct giả', async () => {
+    const sample = await loadSampleCncFile('16617.CNC');
+    const parsed = parseSeYoungCnc(sample.rawText);
+    const adjusted = adjustRipCut(parsed, {
+      actualSheetWidthMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.ACTUAL_SHEET_WIDTH_MM,
+      edgeSeekOffsetY: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.EDGE_SEEK_OFFSET_Y_MM,
+      overcutMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.OVERCUT_MM,
+      clampYToZero: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.CLAMP_Y_TO_ZERO,
+    });
+
+    const opt = optimizeCuttingPath(adjusted.program, {
+      mode: OPTIMIZE_MODES.OPTIMAL,
+      safeCutEnabled: true,
+      holeCutMode: 'before',
+      microJointEnabled: true,
+      microJointMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.WIDTH_MM,
+      bridgeCutEnabled: true,
+      bridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
+      skeletonBridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_DISTANCE_MM,
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+    });
+
+    const rebuiltCncText = generateSeYoungCnc(opt.program);
+    const reparsed = parseSeYoungCnc(rebuiltCncText);
+
+    // Xác nhận nếu kiểm tra như tệp CAMduct gốc thì sẽ phát sinh lỗi giả (do nối cầu/Gap/tôn thừa)
+    const valAsRaw = validateSheet(reparsed, {
+      maxY: CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      excludeRipCutFromYCheck: true,
+    });
+    expect(valAsRaw.camductErrors.length).toBeGreaterThan(0);
+
+    // Khi nhận diện là tệp đã hậu kỳ (isRebuiltFile: true): đạt 0 lỗi CAMduct giả, không tô đỏ phôi
+    const valAsRebuilt = validateSheet(reparsed, {
+      maxY: CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      excludeRipCutFromYCheck: true,
+      isRebuiltFile: true,
+    });
+    expect(valAsRebuilt.isRebuiltFile).toBe(true);
+    expect(valAsRebuilt.hasCamductErrors).toBe(false);
+    expect(valAsRebuilt.camductErrors).toEqual([]);
+    expect(valAsRebuilt.errorContourIds).toEqual([]);
   });
 });
 

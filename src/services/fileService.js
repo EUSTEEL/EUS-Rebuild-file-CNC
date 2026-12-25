@@ -16,9 +16,12 @@ export async function readCncFile(file) {
     throw new Error('Không có tệp đầu vào.');
   }
   const rawText = await file.text();
+  const isRebuiltFile = isRebuiltCncFilename(file.name);
   return {
     name: file.name,
     rawText,
+    isRebuiltFile,
+    alreadyOptimized: isRebuiltFile,
   };
 }
 
@@ -341,7 +344,10 @@ export async function pickTargetDirectory() {
 
 /**
  * Mở thư mục chứa tệp .CNC (chỉ quét tệp .CNC trực tiếp ở cấp thư mục đó, bỏ qua mọi thư mục con và tệp ẩn).
- * Tệp có đuôi `_Rebuild.CNC` (không phân biệt hoa/thường) tự gắn `alreadyOptimized: true` để tránh chạy lặp.
+ * - Mặc định (`includeRebuilt: false`, `onlyRebuilt: false`): BỎ QUA hoàn toàn mọi tệp đã có đuôi `_Rebuild.CNC`,
+ *   chỉ nạp các tệp `.CNC` gốc chưa tối ưu và trả về `skippedRebuiltCount` + `totalCncCount`.
+ * - Khi người dùng chủ động muốn xem lại (`onlyRebuilt: true` hoặc `includeRebuilt: true`): nạp tệp `*_Rebuild.CNC`
+ *   kèm cờ `isRebuiltFile: true`, `alreadyOptimized: true`.
  */
 export async function openCncDirectory(options = {}) {
   let dirHandle = options?.dirHandle || null;
@@ -350,10 +356,12 @@ export async function openCncDirectory(options = {}) {
     if (!dirHandle) return null;
   }
 
+  const includeRebuilt = Boolean(options?.includeRebuilt);
+  const onlyRebuilt = Boolean(options?.onlyRebuilt);
   const directoryName = dirHandle.name || '';
   const backupSubdirName = buildBackupSubdirName(directoryName);
   const entries = await iterateDirectoryEntries(dirHandle);
-  const cncEntries = entries
+  const allCncEntries = entries
     .filter((entry) => {
       if (!entry || typeof entry.name !== 'string') return false;
       const name = entry.name;
@@ -365,15 +373,37 @@ export async function openCncDirectory(options = {}) {
       a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }),
     );
 
+  const originalEntries = [];
+  const rebuiltEntries = [];
+  for (const entry of allCncEntries) {
+    if (isRebuiltCncFilename(entry.name)) {
+      rebuiltEntries.push(entry);
+    } else {
+      originalEntries.push(entry);
+    }
+  }
+
+  let selectedEntries;
+  let skippedRebuiltCount = 0;
+  if (onlyRebuilt) {
+    selectedEntries = rebuiltEntries;
+  } else if (includeRebuilt) {
+    selectedEntries = allCncEntries;
+  } else {
+    selectedEntries = originalEntries;
+    skippedRebuiltCount = rebuiltEntries.length;
+  }
+
   const files = [];
-  for (const entry of cncEntries) {
+  for (const entry of selectedEntries) {
     const file = await entry.getFile();
     const rawText = await file.text();
-    const alreadyOptimized = isRebuiltCncFilename(entry.name);
+    const isRebuiltFile = isRebuiltCncFilename(entry.name);
     files.push({
       name: entry.name,
       rawText,
-      alreadyOptimized,
+      isRebuiltFile,
+      alreadyOptimized: isRebuiltFile,
     });
   }
 
@@ -382,6 +412,9 @@ export async function openCncDirectory(options = {}) {
     directoryName,
     backupSubdirName,
     files,
+    skippedRebuiltCount,
+    rebuiltCount: rebuiltEntries.length,
+    totalCncCount: allCncEntries.length,
   };
 }
 

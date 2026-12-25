@@ -20,9 +20,11 @@ export function SheetListPanel({
   supportsDirectoryAccess = false,
   activeDirectoryName = '',
   hasActiveDirectory = false,
+  skippedRebuiltCount = 0,
   isOpeningDir = false,
   isSavingDir = false,
   onOpenDirectory,
+  onViewRebuiltFiles,
   onOverwriteDirectory,
   onSelectSheet,
   onRemoveSheet,
@@ -128,6 +130,17 @@ export function SheetListPanel({
                 <strong>{activeDirectoryName}</strong>
               </div>
             )}
+            {hasActiveDirectory && skippedRebuiltCount > 0 && (
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                disabled={isOpeningDir || isSavingDir}
+                onClick={onViewRebuiltFiles}
+                title="Mở xem mô phỏng các tệp đã có đuôi _Rebuild.CNC trong thư mục đang chọn"
+              >
+                Xem lại tệp đã tối ưu ({skippedRebuiltCount})
+              </button>
+            )}
           </div>
         )}
 
@@ -161,7 +174,8 @@ export function SheetListPanel({
             <ul className="sheet-items">
               {sheets.map((item) => {
                 const isSelected = item.id === selectedId;
-                const hasCamductErr = item.validation.hasCamductErrors;
+                const isRebuiltFile = Boolean(item.isRebuiltFile || item.alreadyOptimized);
+                const hasCamductErr = !isRebuiltFile && item.validation.hasCamductErrors;
                 const isOverY = item.validation.exceedsMaxY;
                 const statusClass =
                   hasCamductErr || isOverY ? 'status-danger' : 'status-ok';
@@ -177,9 +191,8 @@ export function SheetListPanel({
                 const sheetRemnantMode = cfg?.remnantMode ?? defaultRemnantMode;
                 const remnantLabel = REMNANT_BADGE_MAP[sheetRemnantMode] || 'Tắt';
                 const hasGapOnSheet = Boolean(cfg?.microJointEnabled);
-                const isUnsafe = cfg ? cfg.safeCutEnabled === false : false;
-                const isPendingAuto = cfg?.autoPilotStatus === 'pending';
-                const isAlreadyOptimized = Boolean(item.alreadyOptimized);
+                const isUnsafe = !isRebuiltFile && (cfg ? cfg.safeCutEnabled === false : false);
+                const isPendingAuto = !isRebuiltFile && cfg?.autoPilotStatus === 'pending';
                 const holeLabel = cfg?.holeCutMode === 'after' ? 'Sau' : 'Trước';
                 const hasBridge = Boolean(cfg?.bridgeCutEnabled);
                 const dividerCount = item.validation.dividers?.length ?? 0;
@@ -208,11 +221,13 @@ export function SheetListPanel({
                         {item.name}
                       </span>
                       <div className="sheet-card-actions">
-                        <span className={`status-pill ${statusClass}`}>{statusText}</span>
-                        {isAlreadyOptimized && (
+                        {(!isRebuiltFile || isOverY) && (
+                          <span className={`status-pill ${statusClass}`}>{statusText}</span>
+                        )}
+                        {isRebuiltFile && (
                           <span
                             className="status-pill status-optimized"
-                            title="Tệp đã có đuôi _Rebuild.CNC, mặc định giữ Tệp gốc để tránh chạy lặp"
+                            title="Tệp đã có đuôi _Rebuild.CNC — chế độ chỉ xem mô phỏng, không chạy lại Tối Ưu"
                           >
                             Đã tối ưu
                           </span>

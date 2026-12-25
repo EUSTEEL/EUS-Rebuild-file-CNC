@@ -909,6 +909,7 @@ export function validateSheet(programOrContours, options = {}) {
   const maxY = options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
   const maxX = options.maxX ?? CNC_GUARDRAILS.DEFAULT_MAX_X_MM;
   const excludeRipCutFromYCheck = Boolean(options.excludeRipCutFromYCheck);
+  const isRebuiltFile = Boolean(options.isRebuiltFile);
 
   const bounds = computeSheetBounds(contours);
   const classifiedContours = classifyContours(contours);
@@ -947,7 +948,9 @@ export function validateSheet(programOrContours, options = {}) {
     });
   }
 
-  const camductErrors = detectCamductErrors(classifiedContours);
+  // Tệp đã hậu kỳ (*_Rebuild.CNC) có đường nối cầu / xẻ nửa / Gap giữ phôi / tôn thừa / xẻ khung:
+  // bỏ qua bộ soi lỗi CAMduct để tránh báo lỗi giả, chỉ giữ kiểm tra giới hạn khổ tôn Y, X.
+  const camductErrors = isRebuiltFile ? [] : detectCamductErrors(classifiedContours);
   for (const err of camductErrors) {
     warnings.push(err);
   }
@@ -968,6 +971,7 @@ export function validateSheet(programOrContours, options = {}) {
     warnings,
     camductErrors,
     errorContourIds,
+    isRebuiltFile,
     hasCamductErrors: camductErrors.length > 0,
     exceedsMaxY: warnings.some((w) => w.code === 'EXCEEDS_MAX_Y'),
     exceedsMaxX: warnings.some((w) => w.code === 'EXCEEDS_MAX_X'),

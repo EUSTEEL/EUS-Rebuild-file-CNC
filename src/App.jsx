@@ -28,6 +28,7 @@ import {
   isBackupLocationInsideSource,
   isBackupRootDirName,
   isDirectoryAccessSupported,
+  isRebuiltCncFilename,
   loadSampleCncFile,
   loadSavedBackupRootHandle,
   openCncDirectory,
@@ -192,7 +193,18 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
 
   let sheetCfg =
     sheetConfigsById?.[sheetItem.id] ??
-    createInitialSheetConfig(params, sheetItem.validation);
+    createInitialSheetConfig(params, sheetItem.validation, {
+      alreadyOptimized: Boolean(sheetItem.isRebuiltFile || sheetItem.alreadyOptimized),
+    });
+
+  if (sheetItem.isRebuiltFile) {
+    return {
+      finalProgram: sheetItem.parsed,
+      outputCnc: originalCnc,
+      hasChanges: false,
+      resolvedConfig: sheetCfg,
+    };
+  }
 
   if (options.finishPendingAutoPilot && sheetCfg.autoPilotStatus === 'pending') {
     const resolvedAuto = runAutoPilotForSheet(
@@ -302,6 +314,7 @@ export function computeCanDownloadBatch(sheetsWithValidation, selectedSheet, sel
   const { sheetConfigsById } = ctx;
   for (const s of sheetsWithValidation) {
     if (s.id === selectedSheet?.id) continue;
+    if (s.isRebuiltFile) continue;
     const cfg = sheetConfigsById?.[s.id];
     const mode = cfg?.selectedMode ?? OPTIMIZE_MODES.OPTIMAL;
     if (mode === OPTIMIZE_MODES.OPTIMAL) {
@@ -331,6 +344,7 @@ export function App() {
   const [isSavingDir, setIsSavingDir] = useState(false);
   const [activeDirHandle, setActiveDirHandle] = useState(null);
   const [activeDirectoryName, setActiveDirectoryName] = useState('');
+  const [skippedRebuiltCount, setSkippedRebuiltCount] = useState(0);
   const [backupRootHandle, setBackupRootHandle] = useState(null);
   const [backupRootName, setBackupRootName] = useState('');
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
@@ -363,18 +377,21 @@ export function App() {
     const prepared = filesData.map((file) => {
       const key = (file.name || '').trim().toLowerCase();
       const existing = existingMap.get(key);
+      const isRebuiltFile = Boolean(file.isRebuiltFile || isRebuiltCncFilename(file.name));
       const parsed = parseSeYoungCnc(file.rawText);
       const val = validateSheet(parsed, {
         maxY: params.maxY,
         maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
         excludeRipCutFromYCheck: true,
+        isRebuiltFile,
       });
-      const alreadyOptimized = Boolean(file.alreadyOptimized);
+      const alreadyOptimized = Boolean(file.alreadyOptimized || isRebuiltFile);
       return {
         id: existing ? existing.id : `sheet-${sheetSeq++}`,
         name: file.name,
         rawText: file.rawText,
         parsed,
+        isRebuiltFile,
         alreadyOptimized,
         initialConfig: createInitialSheetConfig(params, val, { alreadyOptimized }),
       };
@@ -387,6 +404,7 @@ export function App() {
           name: item.name,
           rawText: item.rawText,
           parsed: item.parsed,
+          isRebuiltFile: item.isRebuiltFile,
           alreadyOptimized: item.alreadyOptimized,
         })),
       );
@@ -417,6 +435,7 @@ export function App() {
           name: item.name,
           rawText: item.rawText,
           parsed: item.parsed,
+          isRebuiltFile: item.isRebuiltFile,
           alreadyOptimized: item.alreadyOptimized,
         };
         if (idx !== -1) {
@@ -518,6 +537,8 @@ export function App() {
       if (!result) return;
       setActiveDirHandle(result.dirHandle);
       setActiveDirectoryName(result.directoryName || 'Thư mục đã chọn');
+      setSkippedRebuiltCount(result.skippedRebuiltCount || 0);
+
       if (result.files.length === 0) {
         setRawSheets([]);
         setSelectedId(null);
@@ -525,20 +546,53 @@ export function App() {
         setMicroJointOverridesBySheet({});
         setCustomStartPointsBySheet({});
         setCustomRemnantRectsBySheet({});
-        setErrorMsg(`Không tìm thấy tệp .CNC nào trong thư mục "${result.directoryName}".`);
+        if (result.skippedRebuiltCount > 0) {
+          setNoticeMsg(
+            `Thư mục ${result.directoryName} đã tối ưu đủ ${result.skippedRebuiltCount}/${result.totalCncCount} tấm (không có tệp gốc mới).`,
+          );
+        } else {
+          setErrorMsg(`Không tìm thấy tệp .CNC nào trong thư mục "${result.directoryName}".`);
+        }
         return;
       }
+
       addParsedSheets(result.files, { replaceAll: true });
-      const alreadyCount = result.files.filter((f) => f.alreadyOptimized).length;
-      if (alreadyCount > 0) {
+      if (result.skippedRebuiltCount > 0) {
         setNoticeMsg(
-          `Đã mở thư mục "${result.directoryName}" (${result.files.length} tấm · ${alreadyCount} tấm đã có đuôi _Rebuild.CNC, giữ nguyên Tệp gốc).`,
+          `Đã mở thư mục ${result.directoryName}: nạp ${result.files.length} tấm mới, bỏ qua ${result.skippedRebuiltCount} tấm đã tối ưu.`,
         );
       } else {
         setNoticeMsg(`Đã mở thư mục "${result.directoryName}" (${result.files.length} tấm).`);
       }
     } catch (err) {
       setErrorMsg(err?.message || 'Không thể mở thư mục .CNC.');
+    } finally {
+      setIsOpeningDir(false);
+    }
+  };
+
+  const handleViewRebuiltFiles = async () => {
+    if (!activeDirHandle || isOpeningDir || isSavingDir) return;
+    setIsOpeningDir(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const result = await openCncDirectory({
+        dirHandle: activeDirHandle,
+        onlyRebuilt: true,
+      });
+      if (!result || result.files.length === 0) {
+        setNoticeMsg(`Không có tệp đã tối ưu (_Rebuild.CNC) nào trong thư mục "${activeDirectoryName}".`);
+        setSkippedRebuiltCount(0);
+        return;
+      }
+      addParsedSheets(result.files, { replaceAll: true });
+      setSkippedRebuiltCount(0);
+      setNoticeMsg(
+        `Đang xem lại ${result.files.length} tệp đã tối ưu trong thư mục ${result.directoryName} (chế độ chỉ xem mô phỏng).`,
+      );
+    } catch (err) {
+      setErrorMsg(err?.message || 'Không thể mở lại tệp đã tối ưu.');
     } finally {
       setIsOpeningDir(false);
     }
@@ -606,12 +660,14 @@ export function App() {
       ...saved,
     }));
 
-    // Nếu thay đổi ngưỡng tự động tối ưu trong Cài đặt xưởng, chạy lại Auto-Pilot cho các tấm chưa chỉnh tay
+    // Nếu thay đổi ngưỡng tự động tối ưu trong Cài đặt xưởng, chạy lại Auto-Pilot cho các tấm gốc chưa chỉnh tay
     if (autoPilotParamsChanged) {
+      const rebuiltIds = new Set(rawSheets.filter((s) => s.isRebuiltFile).map((s) => s.id));
       setSheetConfigsById((prev) => {
         const next = { ...prev };
         let changed = false;
         for (const [id, cfg] of Object.entries(next)) {
+          if (rebuiltIds.has(id)) continue;
           if (cfg && cfg.autoPilotStatus === 'done') {
             next[id] = { ...cfg, autoPilotStatus: 'pending' };
             changed = true;
@@ -630,6 +686,7 @@ export function App() {
           maxY: params.maxY,
           maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
           excludeRipCutFromYCheck: true,
+          isRebuiltFile: Boolean(s.isRebuiltFile),
         }),
       })),
     [rawSheets, params.maxY],
@@ -792,13 +849,14 @@ export function App() {
 
   // Tính Tầng 1 Tôn thừa duy nhất 1 lần khi tấm / tham số tôn thừa đổi (cache theo pocket.id cho mọi tổ hợp)
   const tier1RemnantPlan = useMemo(() => {
-    if (!adjustedResult) return null;
+    if (!adjustedResult || selectedSheet?.isRebuiltFile) return null;
     return computeTier1RemnantPlan(
       adjustedResult.program,
       buildRemnantOptions(params, activeConfig.remnantMode, currentCustomRemnantRects),
     );
   }, [
     adjustedResult,
+    selectedSheet?.isRebuiltFile,
     activeConfig.remnantMode,
     params,
     currentCustomRemnantRects,
@@ -806,6 +864,16 @@ export function App() {
 
   const comparison = useMemo(() => {
     if (!adjustedResult) return null;
+    if (selectedSheet?.isRebuiltFile) {
+      return compareCuttingModes(selectedSheet.parsed, {
+        safeCutEnabled: true,
+        holeCutMode: 'before',
+        microJointEnabled: false,
+        bridgeCutEnabled: false,
+        remnantMode: REMNANT_MODES.OFF,
+        maxY: params.maxY,
+      });
+    }
     return compareCuttingModes(adjustedResult.program, {
       safeCutEnabled: activeConfig.safeCutEnabled,
       holeCutMode: activeConfig.holeCutMode,
@@ -824,6 +892,7 @@ export function App() {
     });
   }, [
     adjustedResult,
+    selectedSheet,
     activeConfig.safeCutEnabled,
     activeConfig.holeCutMode,
     activeConfig.microJointEnabled,
@@ -838,21 +907,28 @@ export function App() {
 
   const activePlan = useMemo(() => {
     if (!comparison) return null;
+    if (selectedSheet?.isRebuiltFile) {
+      return comparison.original;
+    }
     if (activeConfig.selectedMode === OPTIMIZE_MODES.OPTIMAL) {
       return comparison.optimized;
     }
     return comparison.original;
-  }, [comparison, activeConfig.selectedMode]);
+  }, [comparison, selectedSheet?.isRebuiltFile, activeConfig.selectedMode]);
 
   const effectiveRemnantPlan = useMemo(
-    () => activePlan?.remnantPlan ?? comparison?.remnantPlan ?? null,
-    [activePlan, comparison],
+    () =>
+      selectedSheet?.isRebuiltFile
+        ? null
+        : activePlan?.remnantPlan ?? comparison?.remnantPlan ?? null,
+    [selectedSheet?.isRebuiltFile, activePlan, comparison],
   );
 
   const activeModeLabel = useMemo(() => {
     if (!comparison) return null;
+    if (selectedSheet?.isRebuiltFile) return 'Đã tối ưu (chỉ xem)';
     return activeConfig.selectedMode === OPTIMIZE_MODES.OPTIMAL ? 'Tối Ưu' : 'Tệp gốc';
-  }, [comparison, activeConfig.selectedMode]);
+  }, [comparison, selectedSheet?.isRebuiltFile, activeConfig.selectedMode]);
 
   const exportCtx = useMemo(
     () => ({
@@ -892,7 +968,7 @@ export function App() {
   );
 
   const handleUpdateActiveSheetConfig = (patch) => {
-    if (!selectedSheet) return;
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
     setSheetConfigsById((prev) => {
       const cur =
         prev[selectedSheet.id] ??
@@ -909,7 +985,7 @@ export function App() {
   };
 
   const handleTogglePartMicroJoint = (partId) => {
-    if (!selectedSheet) return;
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
     const currentlyActive = activeMicroJointIds.has(partId);
     setMicroJointOverridesBySheet((prev) => ({
       ...prev,
@@ -922,7 +998,7 @@ export function App() {
   };
 
   const handleResetMicroJointOverrides = () => {
-    if (!selectedSheet) return;
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
     setMicroJointOverridesBySheet((prev) => {
       const copy = { ...prev };
       delete copy[selectedSheet.id];
@@ -931,7 +1007,7 @@ export function App() {
   };
 
   const handleSetPartStartPoint = (partId, point) => {
-    if (!selectedSheet || !point) return;
+    if (!selectedSheet || selectedSheet.isRebuiltFile || !point) return;
     setCustomStartPointsBySheet((prev) => ({
       ...prev,
       [selectedSheet.id]: {
@@ -943,7 +1019,7 @@ export function App() {
   };
 
   const handleClearPartStartPoint = (partId) => {
-    if (!selectedSheet) return;
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
     setCustomStartPointsBySheet((prev) => {
       const sheetStarts = prev[selectedSheet.id];
       if (!sheetStarts || !sheetStarts[partId]) return prev;
@@ -958,6 +1034,7 @@ export function App() {
 
   const handleSelectRemnantMode = (modeId) => {
     if (selectedSheet) {
+      if (selectedSheet.isRebuiltFile) return;
       handleUpdateActiveSheetConfig({ remnantMode: modeId });
       setCustomRemnantRectsBySheet((prev) => {
         if (!prev[selectedSheet.id]) return prev;
@@ -971,7 +1048,7 @@ export function App() {
   };
 
   const handleUpdateCustomRemnantRects = (nextRects) => {
-    if (!selectedSheet) return;
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
     setCustomRemnantRectsBySheet((prev) => ({
       ...prev,
       [selectedSheet.id]: nextRects,
@@ -980,7 +1057,7 @@ export function App() {
   };
 
   const handleResetCustomRemnantRects = () => {
-    if (!selectedSheet) return;
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
     setCustomRemnantRectsBySheet((prev) => {
       if (!prev[selectedSheet.id]) return prev;
       const copy = { ...prev };
@@ -1111,17 +1188,30 @@ export function App() {
         effectiveBackupHandle,
         changedEntries,
       );
+      const savedEntryMap = new Map(
+        changedEntries.map((item) => [item.filename.toLowerCase(), item.content]),
+      );
       const renamedMap = new Map(
-        result.savedFiles.map((entry) => [entry.originalName.toLowerCase(), entry.outputName]),
+        result.savedFiles.map((entry) => [
+          entry.originalName.toLowerCase(),
+          {
+            outputName: entry.outputName,
+            content: savedEntryMap.get(entry.originalName.toLowerCase()) ?? null,
+          },
+        ]),
       );
       if (renamedMap.size > 0) {
         setRawSheets((prev) =>
           prev.map((s) => {
-            const nextName = renamedMap.get((s.name || '').toLowerCase());
-            if (!nextName) return s;
+            const savedInfo = renamedMap.get((s.name || '').toLowerCase());
+            if (!savedInfo) return s;
+            const nextRawText = savedInfo.content ?? s.rawText;
             return {
               ...s,
-              name: nextName,
+              name: savedInfo.outputName,
+              rawText: nextRawText,
+              parsed: savedInfo.content ? parseSeYoungCnc(savedInfo.content) : s.parsed,
+              isRebuiltFile: true,
               alreadyOptimized: true,
             };
           }),
@@ -1172,6 +1262,16 @@ export function App() {
           {noticeMsg && (
             <span className="header-notice">
               {noticeMsg}
+              {supportsDirectoryAccess && activeDirHandle && skippedRebuiltCount > 0 && (
+                <button
+                  type="button"
+                  className="btn-link-inline"
+                  disabled={isOpeningDir || isSavingDir}
+                  onClick={handleViewRebuiltFiles}
+                >
+                  Xem lại tệp đã tối ưu
+                </button>
+              )}
               <button
                 type="button"
                 className="btn-dismiss-msg"
@@ -1280,9 +1380,11 @@ export function App() {
           supportsDirectoryAccess={supportsDirectoryAccess}
           activeDirectoryName={activeDirectoryName}
           hasActiveDirectory={Boolean(activeDirHandle)}
+          skippedRebuiltCount={skippedRebuiltCount}
           isOpeningDir={isOpeningDir}
           isSavingDir={isSavingDir}
           onOpenDirectory={handleOpenDirectory}
+          onViewRebuiltFiles={handleViewRebuiltFiles}
           onOverwriteDirectory={handleRequestOverwriteDirectory}
           onSelectSheet={setSelectedId}
           onRemoveSheet={handleRemoveSheet}

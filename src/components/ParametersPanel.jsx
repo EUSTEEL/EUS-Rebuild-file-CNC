@@ -61,6 +61,7 @@ export function ParametersPanel({
   onDownloadBatchZip,
 }) {
   const selectedMode = activeConfig?.selectedMode ?? 'optimal';
+  const isRebuiltSheet = Boolean(sheet?.isRebuiltFile);
   const currentRemnantMode = activeConfig?.remnantMode ?? params.remnantMode;
   const currentSafeCutEnabled = activeConfig?.safeCutEnabled ?? true;
   const currentHoleCutMode = activeConfig?.holeCutMode ?? 'before';
@@ -98,6 +99,12 @@ export function ParametersPanel({
             <p className="section-title">So sánh &amp; chọn phương án cắt</p>
           </div>
 
+          {isRebuiltSheet && (
+            <p className="autopilot-note-box">
+              <strong>Tệp đã tối ưu (_Rebuild.CNC):</strong> Đang khóa ở chế độ chỉ xem mô phỏng (không chạy lại Tối Ưu hay lưu đè trùng).
+            </p>
+          )}
+
           {!sheet || !comparison ? (
             <p className="empty-hint">Nạp tệp .CNC để tự động đánh giá 8 tổ hợp cắt và so sánh với Tệp gốc.</p>
           ) : (
@@ -114,59 +121,71 @@ export function ParametersPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    {comparison.comparisonRows.map((row) => {
-                      const isSelected = selectedMode === row.id;
-                      const isOriginal = row.id === 'original';
-                      const diffPct = row.totalDiffPercent ?? -row.totalReductionPercent;
-                      const pctText = isOriginal
-                        ? 'Gốc'
-                        : `${diffPct > 0 ? '+' : ''}${diffPct.toFixed(1)}%`;
+                    {comparison.comparisonRows
+                      .filter((row) => !isRebuiltSheet || row.id === 'original')
+                      .map((row) => {
+                        const isSelected = selectedMode === row.id;
+                        const isOriginal = row.id === 'original';
+                        const diffPct = row.totalDiffPercent ?? -row.totalReductionPercent;
+                        const pctText = isOriginal
+                          ? isRebuiltSheet
+                            ? 'Đã tối ưu'
+                            : 'Gốc'
+                          : `${diffPct > 0 ? '+' : ''}${diffPct.toFixed(1)}%`;
 
-                      return (
-                        <tr
-                          key={row.id}
-                          className={`compare-row ${isSelected ? 'compare-row-selected' : ''}`}
-                          onClick={() => onUpdateSheetConfig?.({ selectedMode: row.id })}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
+                        return (
+                          <tr
+                            key={row.id}
+                            className={`compare-row ${isSelected ? 'compare-row-selected' : ''}`}
+                            onClick={() => {
+                              if (isRebuiltSheet) return;
                               onUpdateSheetConfig?.({ selectedMode: row.id });
-                            }
-                          }}
-                        >
-                          <td className="compare-mode-cell" title={row.label}>
-                            <span
-                              className={`radio-dot ${isSelected ? 'radio-dot-active' : ''}`}
-                              aria-hidden="true"
-                            />
-                            <span>{COMPACT_MODE_LABELS[row.id] ?? row.shortLabel}</span>
-                          </td>
-                          <td>{formatMetersOrMm(row.metrics.rapidDistance)}</td>
-                          <td>{formatMetersOrMm(row.metrics.totalDistance)}</td>
-                          <td>{row.metrics.pierceCount}</td>
-                          <td
-                            className={
-                              isOriginal
-                                ? 'text-muted'
-                                : diffPct < 0
-                                  ? 'text-ok'
-                                  : diffPct > 0
-                                    ? 'text-warn'
-                                    : 'text-muted'
-                            }
+                            }}
+                            role="button"
+                            tabIndex={isRebuiltSheet ? -1 : 0}
+                            onKeyDown={(e) => {
+                              if (isRebuiltSheet) return;
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                onUpdateSheetConfig?.({ selectedMode: row.id });
+                              }
+                            }}
                           >
-                            <strong>{pctText}</strong>
-                          </td>
-                        </tr>
-                      );
-                    })}
+                            <td className="compare-mode-cell" title={row.label}>
+                              <span
+                                className={`radio-dot ${isSelected ? 'radio-dot-active' : ''}`}
+                                aria-hidden="true"
+                              />
+                              <span>
+                                {isRebuiltSheet && isOriginal
+                                  ? 'Đã tối ưu (chỉ xem)'
+                                  : COMPACT_MODE_LABELS[row.id] ?? row.shortLabel}
+                              </span>
+                            </td>
+                            <td>{formatMetersOrMm(row.metrics.rapidDistance)}</td>
+                            <td>{formatMetersOrMm(row.metrics.totalDistance)}</td>
+                            <td>{row.metrics.pierceCount}</td>
+                            <td
+                              className={
+                                isOriginal
+                                  ? 'text-muted'
+                                  : diffPct < 0
+                                    ? 'text-ok'
+                                    : diffPct > 0
+                                      ? 'text-warn'
+                                      : 'text-muted'
+                              }
+                            >
+                              <strong>{pctText}</strong>
+                            </td>
+                          </tr>
+                        );
+                      })}
                   </tbody>
                 </table>
               </div>
 
-              {activeRow && (
+              {activeRow && !isRebuiltSheet && (
                 <p className="mode-desc-box">
                   <strong>Đang chọn:</strong> {activeRow.label}
                   {activeRow.bridgeCount > 0 && (
@@ -245,6 +264,7 @@ export function ParametersPanel({
                   type="button"
                   role="radio"
                   aria-checked={isActive}
+                  disabled={isRebuiltSheet}
                   className={`btn-remnant-mode ${isActive ? 'btn-remnant-mode-active' : ''}`}
                   title={opt.hint}
                   onClick={() => onSelectRemnantMode(opt.id)}
@@ -387,7 +407,7 @@ export function ParametersPanel({
             <input
               id="param-safe-cut"
               type="checkbox"
-              disabled={!sheet}
+              disabled={!sheet || isRebuiltSheet}
               checked={currentSafeCutEnabled}
               onChange={(e) =>
                 onUpdateSheetConfig?.({ safeCutEnabled: e.target.checked })
@@ -412,7 +432,7 @@ export function ParametersPanel({
                     type="button"
                     role="radio"
                     aria-checked={isActive}
-                    disabled={!sheet}
+                    disabled={!sheet || isRebuiltSheet}
                     className={`btn-hole-mode ${isActive ? 'btn-hole-mode-active' : ''}`}
                     title={m.label}
                     onClick={() => onUpdateSheetConfig?.({ holeCutMode: m.id })}
@@ -430,7 +450,7 @@ export function ParametersPanel({
             <input
               id="param-micro-joint"
               type="checkbox"
-              disabled={!sheet}
+              disabled={!sheet || isRebuiltSheet}
               checked={currentMicroJointEnabled}
               onChange={(e) =>
                 onUpdateSheetConfig?.({ microJointEnabled: e.target.checked })
@@ -442,7 +462,7 @@ export function ParametersPanel({
             </span>
           </label>
 
-          {(currentMicroJointEnabled || activeMicroJointCount > 0 || hasMicroJointOverrides) && sheet && (
+          {(currentMicroJointEnabled || activeMicroJointCount > 0 || hasMicroJointOverrides) && sheet && !isRebuiltSheet && (
             <div className="sub-param-box">
               <div className="micro-joint-status">
                 <span>
@@ -468,7 +488,7 @@ export function ParametersPanel({
             <input
               id="param-bridge-cut"
               type="checkbox"
-              disabled={!sheet}
+              disabled={!sheet || isRebuiltSheet}
               checked={currentBridgeCutEnabled}
               onChange={(e) =>
                 onUpdateSheetConfig?.({ bridgeCutEnabled: e.target.checked })
@@ -517,9 +537,11 @@ export function ParametersPanel({
                     validation.hasCamductErrors ? 'text-danger' : 'text-ok'
                   }
                 >
-                  {validation.hasCamductErrors
-                    ? `Phát hiện ${validation.camductErrors.length} lỗi!`
-                    : 'Sạch (0 lỗi)'}
+                  {isRebuiltSheet
+                    ? 'Đã hậu kỳ (bỏ qua soi CAMduct)'
+                    : validation.hasCamductErrors
+                      ? `Phát hiện ${validation.camductErrors.length} lỗi!`
+                      : 'Sạch (0 lỗi)'}
                 </strong>
               </div>
               <div className="summary-row">
