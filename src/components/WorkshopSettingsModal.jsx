@@ -1,8 +1,18 @@
 import { useEffect, useState } from 'react';
 import { CNC_GUARDRAILS } from '../core/index.js';
 import { DEFAULT_WORKSHOP_SETTINGS, sanitizeWorkshopSettings } from '../services/settingsService.js';
+import { BACKUP_ROOT_DIR_NAME, isBackupRootDirName } from '../services/fileService.js';
 
-export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
+export function WorkshopSettingsModal({
+  isOpen,
+  settings,
+  onSave,
+  onClose,
+  supportsDirectoryAccess = false,
+  backupRootName = '',
+  onPickBackupRootDirectory,
+  onClearBackupRootDirectory,
+}) {
   const [draft, setDraft] = useState(settings);
 
   useEffect(() => {
@@ -323,6 +333,54 @@ export function WorkshopSettingsModal({ isOpen, settings, onSave, onClose }) {
                 Khi nạp tệp, phần mềm tự đánh giá đủ 8 tổ hợp cắt sau khi ghép tôn thừa cuốn chiếu và chỉ tự bỏ tích Cắt An Toàn nếu tổng quãng đường giảm thêm từ ngưỡng % trên trở lên.
               </p>
             </fieldset>
+
+            {supportsDirectoryAccess && (
+              <fieldset className="modal-group">
+                <legend>4. Thư mục lưu bản gốc ngoài ({BACKUP_ROOT_DIR_NAME})</legend>
+                <div className="backup-dir-setting-row">
+                  <div className="backup-dir-status">
+                    {backupRootName ? (
+                      <>
+                        <span>
+                          Đã chọn: <strong>{backupRootName}</strong>
+                        </span>
+                        <span className="field-note">
+                          {isBackupRootDirName(backupRootName)
+                            ? `Dùng trực tiếp thư mục ${BACKUP_ROOT_DIR_NAME} (không lồng đôi).`
+                            : `Tự tạo thư mục con ${BACKUP_ROOT_DIR_NAME} bên trong "${backupRootName}".`}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="field-note">
+                        Chưa chọn vị trí lưu bản gốc ngoài (phần mềm sẽ tự hỏi ở lần lưu đè đầu tiên).
+                      </span>
+                    )}
+                  </div>
+                  <div className="backup-dir-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      onClick={onPickBackupRootDirectory}
+                    >
+                      {backupRootName ? 'Đổi thư mục gốc' : 'Chọn thư mục gốc'}
+                    </button>
+                    {backupRootName && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={onClearBackupRootDirectory}
+                      >
+                        Xóa
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <p className="field-note">
+                  Mỗi khi bấm Lưu đè thư mục, bản gốc chưa tối ưu và nhật ký chống chạy lặp được tách riêng vào{' '}
+                  <code>{BACKUP_ROOT_DIR_NAME}/&lt;TênThưMục&gt;_Rebuild</code> để giữ sạch 100% thư mục cắt CNC.
+                </p>
+              </fieldset>
+            )}
           </div>
 
           <div className="workshop-modal-footer">

@@ -24,7 +24,6 @@ export function SheetListPanel({
   isSavingDir = false,
   onOpenDirectory,
   onOverwriteDirectory,
-  onSaveToOtherDirectory,
   onSelectSheet,
   onRemoveSheet,
   onUploadFiles,
@@ -299,25 +298,15 @@ export function SheetListPanel({
               })}
             </ul>
 
-            {supportsDirectoryAccess && (
+            {supportsDirectoryAccess && hasActiveDirectory && (
               <div className="dir-batch-actions">
-                {hasActiveDirectory && (
-                  <button
-                    type="button"
-                    className="btn-dir-overwrite btn-batch-list"
-                    disabled={!canDownloadBatch || isSavingDir}
-                    onClick={onOverwriteDirectory}
-                  >
-                    {isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}
-                  </button>
-                )}
                 <button
                   type="button"
-                  className="btn-secondary btn-batch-list"
-                  disabled={isSavingDir}
-                  onClick={onSaveToOtherDirectory}
+                  className="btn-dir-overwrite btn-batch-list"
+                  disabled={!canDownloadBatch || isSavingDir}
+                  onClick={onOverwriteDirectory}
                 >
-                  {isSavingDir ? 'Đang lưu...' : 'Lưu sang thư mục...'}
+                  {isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}
                 </button>
               </div>
             )}
