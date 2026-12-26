@@ -4,16 +4,25 @@ import {
   OPTIMIZE_MODES,
   REMNANT_MODES,
   adjustRipCut,
+  applyAutoShiftRipCutIfNeeded,
   autoPilotOptimizeSheet,
+  cloneProgram,
   compareCuttingModes,
   computeRemnantPlan,
   computeTier1RemnantPlan,
+  deleteProgramContours,
   detectSmallPartIds,
   generateSeYoungCnc,
+  getDeletableCamductStrayIds,
+  hasProgramGeometryChanged,
   optimizeCuttingPath,
   parseSeYoungCnc,
+  resolveActiveBridgePartIds,
   resolveActiveMicroJointIds,
+  rotateProgramContours,
   scheduleSynchronizedCycle,
+  translateProgramContours,
+  updateRipCutX,
   validateSheet,
 } from './core/index.js';
 import {
@@ -182,12 +191,14 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
     hasManualRipCutEdit,
     sheetConfigsById,
     microJointOverridesBySheet,
+    bridgeCutOverridesBySheet,
     customStartPointsBySheet,
     customRemnantRectsBySheet,
   } = ctx;
 
-  const originalCnc = generateSeYoungCnc(sheetItem.parsed);
+  const originalCnc = generateSeYoungCnc(sheetItem.originalParsed ?? sheetItem.parsed);
   const sheetMicroJointOverrides = microJointOverridesBySheet?.[sheetItem.id] ?? {};
+  const sheetBridgeCutOverrides = bridgeCutOverridesBySheet?.[sheetItem.id] ?? {};
   const sheetCustomStarts = customStartPointsBySheet?.[sheetItem.id] ?? {};
   const sheetCustomRects = customRemnantRectsBySheet?.[sheetItem.id] ?? null;
 
@@ -251,6 +262,7 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
       smallPartBothMaxMm: params.smallPartBothLtMm,
       microJointOverrides: sheetMicroJointOverrides,
       bridgeCutEnabled: sheetBridgeCutEnabled,
+      bridgeCutOverrides: sheetBridgeCutOverrides,
       bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
       skeletonBridgeMaxDistanceMm: params.skeletonBridgeMaxDistanceMm,
       customStartPoints: sheetCustomStarts,
@@ -336,8 +348,13 @@ export function App() {
   // Cấu hình độc lập theo từng tệp (Auto-Pilot khi nạp + cho phép chỉnh tay từng tệp)
   const [sheetConfigsById, setSheetConfigsById] = useState({});
   const [microJointOverridesBySheet, setMicroJointOverridesBySheet] = useState({});
+  const [bridgeCutOverridesBySheet, setBridgeCutOverridesBySheet] = useState({});
   const [customStartPointsBySheet, setCustomStartPointsBySheet] = useState({});
   const [customRemnantRectsBySheet, setCustomRemnantRectsBySheet] = useState({});
+  const [editHistoryBySheet, setEditHistoryBySheet] = useState({});
+  const [isEdit2DMode, setIsEdit2DMode] = useState(false);
+  const [autoShiftRipCut, setAutoShiftRipCut] = useState(true);
+  const [selectedEditCount, setSelectedEditCount] = useState(0);
   const [loadingSample, setLoadingSample] = useState(null);
   const [isExportingBatch, setIsExportingBatch] = useState(false);
   const [isOpeningDir, setIsOpeningDir] = useState(false);
@@ -390,6 +407,7 @@ export function App() {
         id: existing ? existing.id : `sheet-${sheetSeq++}`,
         name: file.name,
         rawText: file.rawText,
+        originalParsed: parsed,
         parsed,
         isRebuiltFile,
         alreadyOptimized,
@@ -403,6 +421,7 @@ export function App() {
           id: item.id,
           name: item.name,
           rawText: item.rawText,
+          originalParsed: item.originalParsed,
           parsed: item.parsed,
           isRebuiltFile: item.isRebuiltFile,
           alreadyOptimized: item.alreadyOptimized,
@@ -414,8 +433,11 @@ export function App() {
       }
       setSheetConfigsById(nextConfigs);
       setMicroJointOverridesBySheet({});
+      setBridgeCutOverridesBySheet({});
       setCustomStartPointsBySheet({});
       setCustomRemnantRectsBySheet({});
+      setEditHistoryBySheet({});
+      setIsEdit2DMode(false);
       setSelectedId(prepared[0].id);
       setErrorMsg(null);
       return;
@@ -434,6 +456,7 @@ export function App() {
           id: item.id,
           name: item.name,
           rawText: item.rawText,
+          originalParsed: item.originalParsed,
           parsed: item.parsed,
           isRebuiltFile: item.isRebuiltFile,
           alreadyOptimized: item.alreadyOptimized,
@@ -455,7 +478,7 @@ export function App() {
       return next;
     });
 
-    // Dọn sạch state chỉnh tay cũ của các tệp bị nạp đè trùng tên (tránh rò rỉ khung tôn thừa / Gap / điểm mở cắt cũ)
+    // Dọn sạch state chỉnh tay & lịch sử 2D cũ của các tệp bị nạp đè trùng tên
     if (overwrittenIds.length > 0) {
       const clearOverwritten = (setter) => {
         setter((prev) => {
@@ -471,8 +494,10 @@ export function App() {
         });
       };
       clearOverwritten(setMicroJointOverridesBySheet);
+      clearOverwritten(setBridgeCutOverridesBySheet);
       clearOverwritten(setCustomStartPointsBySheet);
       clearOverwritten(setCustomRemnantRectsBySheet);
+      clearOverwritten(setEditHistoryBySheet);
     }
 
     setSelectedId(prepared[0].id);
@@ -544,8 +569,11 @@ export function App() {
         setSelectedId(null);
         setSheetConfigsById({});
         setMicroJointOverridesBySheet({});
+        setBridgeCutOverridesBySheet({});
         setCustomStartPointsBySheet({});
         setCustomRemnantRectsBySheet({});
+        setEditHistoryBySheet({});
+        setIsEdit2DMode(false);
         if (result.skippedRebuiltCount > 0) {
           setNoticeMsg(
             `Thư mục ${result.directoryName} đã tối ưu đủ ${result.skippedRebuiltCount}/${result.totalCncCount} tấm (không có tệp gốc mới).`,
@@ -627,8 +655,10 @@ export function App() {
     };
     cleanupSheetMap(setSheetConfigsById);
     cleanupSheetMap(setMicroJointOverridesBySheet);
+    cleanupSheetMap(setBridgeCutOverridesBySheet);
     cleanupSheetMap(setCustomStartPointsBySheet);
     cleanupSheetMap(setCustomRemnantRectsBySheet);
+    cleanupSheetMap(setEditHistoryBySheet);
   };
 
   const handleSaveWorkshopSettings = (nextWorkshop) => {
@@ -682,6 +712,7 @@ export function App() {
     () =>
       rawSheets.map((s) => ({
         ...s,
+        hasGeometryEdits: hasProgramGeometryChanged(s.originalParsed, s.parsed),
         validation: validateSheet(s.parsed, {
           maxY: params.maxY,
           maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
@@ -741,8 +772,16 @@ export function App() {
   ]);
 
   // Điều hướng phím mũi tên Danh sách tấm (↓/→ tấm kế, ↑/← tấm trước)
+  // Khi đang bật Chỉnh sửa 2D và có phôi đang chọn, nhường phím mũi tên cho đẩy tinh phôi
   useEffect(() => {
-    if (isSettingsOpen || confirmOverwriteOpen || sheetsWithValidation.length <= 1) return undefined;
+    if (
+      isSettingsOpen ||
+      confirmOverwriteOpen ||
+      sheetsWithValidation.length <= 1 ||
+      (isEdit2DMode && selectedEditCount > 0)
+    ) {
+      return undefined;
+    }
     const onKeyDown = (e) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
       const target = e.target;
@@ -774,12 +813,26 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isSettingsOpen, confirmOverwriteOpen, sheetsWithValidation, selectedId]);
+  }, [
+    isSettingsOpen,
+    confirmOverwriteOpen,
+    sheetsWithValidation,
+    selectedId,
+    isEdit2DMode,
+    selectedEditCount,
+  ]);
 
   const selectedSheet = useMemo(
     () => sheetsWithValidation.find((s) => s.id === selectedId) ?? null,
     [sheetsWithValidation, selectedId],
   );
+
+  // Tự động tắt Chỉnh sửa 2D nếu chuyển sang tệp chỉ xem (*_Rebuild.CNC) hoặc không có tấm chọn
+  useEffect(() => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) {
+      setIsEdit2DMode(false);
+    }
+  }, [selectedSheet]);
 
   const activeConfig = useMemo(() => {
     if (!selectedSheet) {
@@ -805,6 +858,11 @@ export function App() {
     [selectedSheet, microJointOverridesBySheet],
   );
 
+  const currentBridgeOverrides = useMemo(
+    () => (selectedSheet ? bridgeCutOverridesBySheet[selectedSheet.id] ?? {} : {}),
+    [selectedSheet, bridgeCutOverridesBySheet],
+  );
+
   const currentCustomStarts = useMemo(
     () => (selectedSheet ? customStartPointsBySheet[selectedSheet.id] ?? {} : {}),
     [selectedSheet, customStartPointsBySheet],
@@ -813,6 +871,11 @@ export function App() {
   const currentCustomRemnantRects = useMemo(
     () => (selectedSheet ? customRemnantRectsBySheet[selectedSheet.id] ?? null : null),
     [selectedSheet, customRemnantRectsBySheet],
+  );
+
+  const currentEditHistory = useMemo(
+    () => (selectedSheet ? editHistoryBySheet[selectedSheet.id] ?? { past: [], future: [] } : { past: [], future: [] }),
+    [selectedSheet, editHistoryBySheet],
   );
 
   const adjustedResult = useMemo(() => {
@@ -846,6 +909,14 @@ export function App() {
     params.smallPartBothLtMm,
     currentSheetOverrides,
   ]);
+
+  const activeBridgePartIds = useMemo(() => {
+    if (!selectedSheet) return new Set();
+    return resolveActiveBridgePartIds(selectedSheet.validation, {
+      bridgeCutEnabled: activeConfig.bridgeCutEnabled,
+      bridgeCutOverrides: currentBridgeOverrides,
+    });
+  }, [selectedSheet, activeConfig.bridgeCutEnabled, currentBridgeOverrides]);
 
   // Tính Tầng 1 Tôn thừa duy nhất 1 lần khi tấm / tham số tôn thừa đổi (cache theo pocket.id cho mọi tổ hợp)
   const tier1RemnantPlan = useMemo(() => {
@@ -884,6 +955,7 @@ export function App() {
       smallPartBothMaxMm: params.smallPartBothLtMm,
       microJointOverrides: currentSheetOverrides,
       bridgeCutEnabled: activeConfig.bridgeCutEnabled,
+      bridgeCutOverrides: currentBridgeOverrides,
       bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
       skeletonBridgeMaxDistanceMm: params.skeletonBridgeMaxDistanceMm,
       customStartPoints: currentCustomStarts,
@@ -900,6 +972,7 @@ export function App() {
     activeConfig.remnantMode,
     params,
     currentSheetOverrides,
+    currentBridgeOverrides,
     currentCustomStarts,
     currentCustomRemnantRects,
     tier1RemnantPlan,
@@ -936,6 +1009,7 @@ export function App() {
       hasManualRipCutEdit,
       sheetConfigsById,
       microJointOverridesBySheet,
+      bridgeCutOverridesBySheet,
       customStartPointsBySheet,
       customRemnantRectsBySheet,
     }),
@@ -944,6 +1018,7 @@ export function App() {
       hasManualRipCutEdit,
       sheetConfigsById,
       microJointOverridesBySheet,
+      bridgeCutOverridesBySheet,
       customStartPointsBySheet,
       customRemnantRectsBySheet,
     ],
@@ -984,6 +1059,270 @@ export function App() {
     });
   };
 
+  const commitGeometryChange = (
+    nextProgram,
+    label,
+    { affectedPartIds = [], deletedContourIds = [] } = {},
+  ) => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile || !nextProgram) return;
+    const sheetId = selectedSheet.id;
+    const prevProgramSnapshot = cloneProgram(selectedSheet.parsed);
+
+    setEditHistoryBySheet((prev) => {
+      const cur = prev[sheetId] ?? { past: [], future: [] };
+      const nextPast = [...cur.past, { program: prevProgramSnapshot, label }];
+      return {
+        ...prev,
+        [sheetId]: {
+          past: nextPast.length > 50 ? nextPast.slice(nextPast.length - 50) : nextPast,
+          future: [],
+        },
+      };
+    });
+
+    setRawSheets((prev) =>
+      prev.map((s) => (s.id === sheetId ? { ...s, parsed: nextProgram } : s)),
+    );
+
+    // Dọn customStartPoints của các phôi bị dời/xoay/xóa để bộ tối ưu chọn lại điểm mở tối ưu theo vị trí mới
+    const idsToClearStarts = new Set([...affectedPartIds, ...deletedContourIds]);
+    if (idsToClearStarts.size > 0) {
+      setCustomStartPointsBySheet((prev) => {
+        const sheetStarts = prev[sheetId];
+        if (!sheetStarts) return prev;
+        let changed = false;
+        const nextStarts = { ...sheetStarts };
+        for (const id of idsToClearStarts) {
+          if (Object.prototype.hasOwnProperty.call(nextStarts, id)) {
+            delete nextStarts[id];
+            changed = true;
+          }
+        }
+        return changed ? { ...prev, [sheetId]: nextStarts } : prev;
+      });
+    }
+
+    // Dọn customRemnantRects kéo tay để tôn thừa tự tính sạch theo bố trí phôi mới
+    setCustomRemnantRectsBySheet((prev) => {
+      if (!prev[sheetId]) return prev;
+      const copy = { ...prev };
+      delete copy[sheetId];
+      return copy;
+    });
+
+    // Dọn override Gap / Nối cầu cho các contour đã bị xóa
+    if (deletedContourIds.length > 0) {
+      const removeDeletedKeys = (setter) => {
+        setter((prev) => {
+          const map = prev[sheetId];
+          if (!map) return prev;
+          let changed = false;
+          const copy = { ...map };
+          for (const id of deletedContourIds) {
+            if (Object.prototype.hasOwnProperty.call(copy, id)) {
+              delete copy[id];
+              changed = true;
+            }
+          }
+          return changed ? { ...prev, [sheetId]: copy } : prev;
+        });
+      };
+      removeDeletedKeys(setMicroJointOverridesBySheet);
+      removeDeletedKeys(setBridgeCutOverridesBySheet);
+    }
+
+    handleUpdateActiveSheetConfig({});
+  };
+
+  const handleTranslateSelection = (selectedIds, dx, dy) => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const res = translateProgramContours(
+      selectedSheet.parsed,
+      selectedSheet.validation,
+      selectedIds,
+      dx,
+      dy,
+    );
+    if (!res.movedContourIds.length) return;
+
+    let finalProgram = res.program;
+    if (autoShiftRipCut) {
+      const ripShift = applyAutoShiftRipCutIfNeeded(
+        finalProgram,
+        selectedSheet.validation?.ripCut?.id ?? null,
+      );
+      finalProgram = ripShift.program;
+    }
+
+    commitGeometryChange(finalProgram, 'Di chuyển chi tiết', {
+      affectedPartIds: res.movedContourIds,
+    });
+  };
+
+  const handleRotateSelection = (selectedIds, angleDeg) => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const res = rotateProgramContours(
+      selectedSheet.parsed,
+      selectedSheet.validation,
+      selectedIds,
+      angleDeg,
+    );
+    if (!res.rotatedContourIds.length) return;
+
+    let finalProgram = res.program;
+    if (autoShiftRipCut) {
+      const ripShift = applyAutoShiftRipCutIfNeeded(
+        finalProgram,
+        selectedSheet.validation?.ripCut?.id ?? null,
+      );
+      finalProgram = ripShift.program;
+    }
+
+    commitGeometryChange(finalProgram, `Xoay ${angleDeg}°`, {
+      affectedPartIds: res.rotatedContourIds,
+    });
+  };
+
+  const handleDeleteSelection = (targetIds) => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const res = deleteProgramContours(
+      selectedSheet.parsed,
+      selectedSheet.validation,
+      targetIds,
+    );
+    if (!res.deletedContourIds.length) return;
+    commitGeometryChange(res.program, 'Xóa đối tượng', {
+      deletedContourIds: res.deletedContourIds,
+    });
+  };
+
+  const handleDeleteAllStrayCuts = () => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const strayIds = getDeletableCamductStrayIds(selectedSheet.validation);
+    if (!strayIds.length) return;
+    const res = deleteProgramContours(
+      selectedSheet.parsed,
+      selectedSheet.validation,
+      strayIds,
+      { includeDescendants: false },
+    );
+    if (!res.deletedContourIds.length) return;
+    commitGeometryChange(res.program, 'Xóa nét cắt lạ CAMduct', {
+      deletedContourIds: res.deletedContourIds,
+    });
+  };
+
+  const handleUpdateRipCutX = (newX) => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const res = updateRipCutX(selectedSheet.parsed, newX, {
+      ripCutId: selectedSheet.validation?.ripCut?.id ?? null,
+    });
+    if (!res.updated) return;
+    commitGeometryChange(res.program, `Cập nhật cắt đứt X${res.x.toFixed(1)}`);
+  };
+
+  const handleUndoGeometry = () => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const sheetId = selectedSheet.id;
+    const hist = editHistoryBySheet[sheetId];
+    if (!hist?.past?.length) return;
+
+    const prevEntry = hist.past[hist.past.length - 1];
+    const currentSnapshot = cloneProgram(selectedSheet.parsed);
+
+    setEditHistoryBySheet((prev) => {
+      const cur = prev[sheetId];
+      if (!cur?.past?.length) return prev;
+      return {
+        ...prev,
+        [sheetId]: {
+          past: cur.past.slice(0, -1),
+          future: [{ program: currentSnapshot, label: prevEntry.label }, ...cur.future],
+        },
+      };
+    });
+
+    setRawSheets((prev) =>
+      prev.map((s) => (s.id === sheetId ? { ...s, parsed: cloneProgram(prevEntry.program) } : s)),
+    );
+    setCustomRemnantRectsBySheet((prev) => {
+      if (!prev[sheetId]) return prev;
+      const copy = { ...prev };
+      delete copy[sheetId];
+      return copy;
+    });
+  };
+
+  const handleRedoGeometry = () => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const sheetId = selectedSheet.id;
+    const hist = editHistoryBySheet[sheetId];
+    if (!hist?.future?.length) return;
+
+    const nextEntry = hist.future[0];
+    const currentSnapshot = cloneProgram(selectedSheet.parsed);
+
+    setEditHistoryBySheet((prev) => {
+      const cur = prev[sheetId];
+      if (!cur?.future?.length) return prev;
+      return {
+        ...prev,
+        [sheetId]: {
+          past: [...cur.past, { program: currentSnapshot, label: nextEntry.label }],
+          future: cur.future.slice(1),
+        },
+      };
+    });
+
+    setRawSheets((prev) =>
+      prev.map((s) => (s.id === sheetId ? { ...s, parsed: cloneProgram(nextEntry.program) } : s)),
+    );
+    setCustomRemnantRectsBySheet((prev) => {
+      if (!prev[sheetId]) return prev;
+      const copy = { ...prev };
+      delete copy[sheetId];
+      return copy;
+    });
+  };
+
+  const handleResetGeometryToOriginal = () => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile || !selectedSheet.originalParsed) return;
+    if (!hasProgramGeometryChanged(selectedSheet.originalParsed, selectedSheet.parsed)) return;
+    commitGeometryChange(cloneProgram(selectedSheet.originalParsed), 'Khôi phục bố trí gốc', {
+      affectedPartIds: (selectedSheet.validation?.parts || []).map((p) => p.id),
+    });
+  };
+
+  // Phím tắt Hoàn tác (Ctrl+Z) & Làm lại (Ctrl+Y / Ctrl+Shift+Z) trong chế độ Chỉnh sửa 2D
+  useEffect(() => {
+    if (!isEdit2DMode || !selectedSheet || selectedSheet.isRebuiltFile || isSettingsOpen || confirmOverwriteOpen) {
+      return undefined;
+    }
+    const onUndoRedoKey = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const target = e.target;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndoGeometry();
+      } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
+        e.preventDefault();
+        handleRedoGeometry();
+      }
+    };
+    window.addEventListener('keydown', onUndoRedoKey);
+    return () => window.removeEventListener('keydown', onUndoRedoKey);
+  });
+
   const handleTogglePartMicroJoint = (partId) => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
     const currentlyActive = activeMicroJointIds.has(partId);
@@ -997,9 +1336,61 @@ export function App() {
     handleUpdateActiveSheetConfig({});
   };
 
+  const handleBatchSetMicroJoint = (partIds, enabled) => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile || !partIds?.length) return;
+    setMicroJointOverridesBySheet((prev) => {
+      const nextMap = { ...(prev[selectedSheet.id] ?? {}) };
+      for (const id of partIds) {
+        nextMap[id] = Boolean(enabled);
+      }
+      return {
+        ...prev,
+        [selectedSheet.id]: nextMap,
+      };
+    });
+    handleUpdateActiveSheetConfig({});
+  };
+
   const handleResetMicroJointOverrides = () => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
     setMicroJointOverridesBySheet((prev) => {
+      const copy = { ...prev };
+      delete copy[selectedSheet.id];
+      return copy;
+    });
+  };
+
+  const handleTogglePartBridgeCut = (partId) => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const currentlyActive = activeBridgePartIds.has(partId);
+    setBridgeCutOverridesBySheet((prev) => ({
+      ...prev,
+      [selectedSheet.id]: {
+        ...(prev[selectedSheet.id] ?? {}),
+        [partId]: !currentlyActive,
+      },
+    }));
+    handleUpdateActiveSheetConfig({});
+  };
+
+  const handleBatchSetBridgeCut = (partIds, enabled) => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile || !partIds?.length) return;
+    setBridgeCutOverridesBySheet((prev) => {
+      const nextMap = { ...(prev[selectedSheet.id] ?? {}) };
+      for (const id of partIds) {
+        nextMap[id] = Boolean(enabled);
+      }
+      return {
+        ...prev,
+        [selectedSheet.id]: nextMap,
+      };
+    });
+    handleUpdateActiveSheetConfig({});
+  };
+
+  const handleResetBridgeCutOverrides = () => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    setBridgeCutOverridesBySheet((prev) => {
       const copy = { ...prev };
       delete copy[selectedSheet.id];
       return copy;
@@ -1201,21 +1592,30 @@ export function App() {
         ]),
       );
       if (renamedMap.size > 0) {
+        const savedSheetIds = new Set();
         setRawSheets((prev) =>
           prev.map((s) => {
             const savedInfo = renamedMap.get((s.name || '').toLowerCase());
             if (!savedInfo) return s;
+            savedSheetIds.add(s.id);
             const nextRawText = savedInfo.content ?? s.rawText;
+            const nextParsed = savedInfo.content ? parseSeYoungCnc(savedInfo.content) : s.parsed;
             return {
               ...s,
               name: savedInfo.outputName,
               rawText: nextRawText,
-              parsed: savedInfo.content ? parseSeYoungCnc(savedInfo.content) : s.parsed,
+              originalParsed: nextParsed,
+              parsed: nextParsed,
               isRebuiltFile: true,
               alreadyOptimized: true,
             };
           }),
         );
+        setEditHistoryBySheet((prev) => {
+          const copy = { ...prev };
+          for (const sid of savedSheetIds) delete copy[sid];
+          return copy;
+        });
       }
 
       const dirLabel = result.directoryName || activeDirectoryName || 'thư mục hiện tại';
@@ -1258,7 +1658,7 @@ export function App() {
       <header className="app-header">
         <div className="app-brand">
           <h1>Tối ưu đường cắt CNC</h1>
-          <span className="phase-tag">Tự động tối ưu · Tôn thừa &amp; Khung chữ L · Soi lỗi CAMduct</span>
+          <span className="phase-tag">Tự động tối ưu · Chỉnh sửa 2D · Tôn thừa &amp; Khung chữ L · Soi lỗi CAMduct</span>
           {noticeMsg && (
             <span className="header-notice">
               {noticeMsg}
@@ -1403,8 +1803,29 @@ export function App() {
           bridges={activePlan?.bridges ?? []}
           remnantPlan={effectiveRemnantPlan}
           activeMicroJointIds={activeMicroJointIds}
+          activeBridgePartIds={activeBridgePartIds}
           customStartPoints={currentCustomStarts}
+          isEdit2DMode={isEdit2DMode}
+          onToggleEdit2DMode={setIsEdit2DMode}
+          autoShiftRipCut={autoShiftRipCut}
+          onToggleAutoShiftRipCut={setAutoShiftRipCut}
+          canUndo={currentEditHistory.past.length > 0}
+          canRedo={currentEditHistory.future.length > 0}
+          undoCount={currentEditHistory.past.length}
+          hasGeometryEdits={Boolean(selectedSheet?.hasGeometryEdits)}
+          onSelectionCountChange={setSelectedEditCount}
+          onTranslateSelection={handleTranslateSelection}
+          onRotateSelection={handleRotateSelection}
+          onDeleteSelection={handleDeleteSelection}
+          onDeleteAllStrayCuts={handleDeleteAllStrayCuts}
+          onUpdateRipCutX={handleUpdateRipCutX}
+          onUndoGeometry={handleUndoGeometry}
+          onRedoGeometry={handleRedoGeometry}
+          onResetGeometryToOriginal={handleResetGeometryToOriginal}
           onTogglePartMicroJoint={handleTogglePartMicroJoint}
+          onBatchSetMicroJoint={handleBatchSetMicroJoint}
+          onTogglePartBridgeCut={handleTogglePartBridgeCut}
+          onBatchSetBridgeCut={handleBatchSetBridgeCut}
           onSetPartStartPoint={handleSetPartStartPoint}
           onClearPartStartPoint={handleClearPartStartPoint}
           onUpdateCustomRemnantRects={handleUpdateCustomRemnantRects}
@@ -1429,6 +1850,12 @@ export function App() {
           activeMicroJointCount={activeMicroJointIds.size}
           hasMicroJointOverrides={Object.keys(currentSheetOverrides).length > 0}
           onResetMicroJointOverrides={handleResetMicroJointOverrides}
+          activeBridgePartCount={activeBridgePartIds.size}
+          hasBridgeCutOverrides={Object.keys(currentBridgeOverrides).length > 0}
+          onResetBridgeCutOverrides={handleResetBridgeCutOverrides}
+          hasGeometryEdits={Boolean(selectedSheet?.hasGeometryEdits)}
+          onResetGeometryToOriginal={handleResetGeometryToOriginal}
+          onDeleteAllStrayCuts={handleDeleteAllStrayCuts}
           params={params}
           onOpenWorkshopSettings={() => setIsSettingsOpen(true)}
           sheetCount={sheetsWithValidation.length}

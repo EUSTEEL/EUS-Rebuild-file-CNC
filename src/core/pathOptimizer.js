@@ -998,6 +998,29 @@ export function resolveActiveMicroJointIds(validation, options = {}) {
 }
 
 /**
+ * Tổng hợp tập chi tiết được phép tham gia "Cắt nối cầu" (công tắc chung của tấm + ghi đè từng phôi).
+ * - overrides[id] === false: cấm nối cầu trên phôi này.
+ * - overrides[id] === true: bật nối cầu riêng cho phôi này kể cả khi công tắc chung đang tắt.
+ * - Phôi đang bật Gap giữ phôi vẫn luôn bị loại ở bước ghép cầu nối theo Rào chắn #5.
+ */
+export function resolveActiveBridgePartIds(validation, options = {}) {
+  const enabled = options.bridgeCutEnabled ?? CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.ENABLED;
+  if (!validation) return new Set();
+
+  const overrides = options.bridgeCutOverrides || {};
+  const active = new Set();
+  for (const part of validation.parts) {
+    if (Object.prototype.hasOwnProperty.call(overrides, part.id)) {
+      if (overrides[part.id]) active.add(part.id);
+    } else if (enabled) {
+      active.add(part.id);
+    }
+  }
+
+  return active;
+}
+
+/**
  * Tính các chỉ số quãng đường của 1 chương trình CNC (không tính đoạn về gốc).
  */
 export function computeProgramMetrics(programOrContours) {
@@ -2968,6 +2991,14 @@ function planAndApplySkeletonBridges(
     // Khóa Gap đồng nhất #1: tuyệt đối không chạm bất kỳ phôi nào đang có Gap giữ phôi
     if (activeGapPartIds.has(fromPartId) || activeGapPartIds.has(toPartId)) return null;
 
+    // Tôn trọng override bật/tắt Cắt nối cầu theo từng phôi
+    if (
+      options.activeBridgePartIds &&
+      (!options.activeBridgePartIds.has(fromPartId) || !options.activeBridgePartIds.has(toPartId))
+    ) {
+      return null;
+    }
+
     const cA = working[idxA];
     const cB = working[idxB];
     if (!cA || !cB || cA.role !== 'part' || cB.role !== 'part') return null;
@@ -3337,6 +3368,7 @@ function applyBridgeCuts(
   precomputedScene = null,
   existingBridges = [],
   maxY = CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+  activeBridgePartIds = null,
 ) {
   const bridges = [];
   if (contours.length < 2) return { contours, bridges };
@@ -3363,7 +3395,9 @@ function applyBridgeCuts(
       !prev.hasMicroJoint &&
       !curr.hasMicroJoint &&
       !activeGapPartIds.has(prevLastPartId) &&
-      !activeGapPartIds.has(curr.partId);
+      !activeGapPartIds.has(curr.partId) &&
+      (!activeBridgePartIds ||
+        (activeBridgePartIds.has(prevLastPartId) && activeBridgePartIds.has(curr.partId)));
 
     if (canBridge) {
       // Bước 1: Thử nối trực tiếp tại điểm kết thúc hiện tại của prev -> điểm đầu curr
@@ -3872,6 +3906,10 @@ export function optimizeCuttingPath(program, options = {}) {
     smallPartBothMaxMm: options.smallPartBothMaxMm ?? options.smallPartBothLtMm,
     microJointOverrides: options.microJointOverrides,
   });
+  const activeBridgePartIds = resolveActiveBridgePartIds(validation, {
+    bridgeCutEnabled,
+    bridgeCutOverrides: options.bridgeCutOverrides,
+  });
 
   // 1. KHÓA THỨ TỰ: Tính Tôn thừa giữ lại (Tầng 1) TRƯỚC khi tính cầu nối
   const remnantMode = options.remnantMode ?? REMNANT_MODES.OFF;
@@ -3926,7 +3964,7 @@ export function optimizeCuttingPath(program, options = {}) {
   let bridges = [];
   let handledPocketIds = new Set();
 
-  if (bridgeCutEnabled) {
+  if (activeBridgePartIds.size > 0) {
     const skelRes = tier1Plan
       ? planAndApplySkeletonBridges(
           afterGap,
@@ -3934,7 +3972,7 @@ export function optimizeCuttingPath(program, options = {}) {
           activeMicroJointPartIds,
           tier1Plan,
           bridgeScene,
-          { skeletonBridgeMaxDistanceMm, safeCutEnabled },
+          { skeletonBridgeMaxDistanceMm, safeCutEnabled, activeBridgePartIds },
         )
       : { contours: afterGap, bridges: [], handledPocketIds: new Set() };
     handledPocketIds = skelRes.handledPocketIds;
@@ -3948,6 +3986,7 @@ export function optimizeCuttingPath(program, options = {}) {
       bridgeScene,
       skelRes.bridges,
       sheetMaxY,
+      activeBridgePartIds,
     );
     afterBridge = stdRes.contours;
     bridges = [...skelRes.bridges, ...stdRes.bridges];
@@ -4013,6 +4052,7 @@ export function optimizeCuttingPath(program, options = {}) {
     bridges,
     remnantPlan,
     activeMicroJointPartIds: Array.from(activeMicroJointPartIds),
+    activeBridgePartIds: Array.from(activeBridgePartIds),
   };
 }
 

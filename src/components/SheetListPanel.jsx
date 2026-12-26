@@ -232,6 +232,14 @@ export function SheetListPanel({
                             Đã tối ưu
                           </span>
                         )}
+                        {!isRebuiltFile && item.hasGeometryEdits && (
+                          <span
+                            className="status-pill status-edited"
+                            title="Bố trí hình học 2D của tấm này đã được chỉnh sửa tay"
+                          >
+                            Đã sửa 2D
+                          </span>
+                        )}
                         {isPendingAuto ? (
                           <span
                             className="status-pill status-pending"

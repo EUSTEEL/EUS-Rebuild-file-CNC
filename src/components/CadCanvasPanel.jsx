@@ -1,11 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CNC_GUARDRAILS,
   REMNANT_MODES,
+  buildCollisionContext,
   buildSimulationTimeline,
+  checkDragCollisions,
+  checkEditCollisions,
   clampRemnantRectEdge,
+  collectSubtreeContourIds,
   computeArcGeometry,
+  computeRecommendedRipCutX,
+  computeSelectionPivot,
+  computeSheetBounds,
   findNearestStartPointOnPart,
   findPartAtPoint,
+  findPartsInSelectionBox,
+  findStrayOrErrorContourAtPoint,
+  getDeletableCamductStrayIds,
+  round1,
   sampleStepPoint,
   sampleTimelineAtDistance,
 } from '../core/index.js';
@@ -177,6 +189,7 @@ function drawRemnantOverlayLayer(
   isRemnantView,
   hoveredEdge,
   activeDragEdge,
+  hideHandles = false,
 ) {
   if (!remnantPlan || remnantPlan.effectiveMode === REMNANT_MODES.OFF) return;
 
@@ -192,9 +205,11 @@ function drawRemnantOverlayLayer(
       const w = Math.abs(pTR.sx - pBL.sx);
       const h = Math.abs(pBL.sy - pTR.sy);
 
-      ctx.fillStyle = isRemnantView
-        ? 'rgba(16, 185, 129, 0.34)'
-        : 'rgba(16, 185, 129, 0.16)';
+      ctx.fillStyle = hideHandles
+        ? 'rgba(16, 185, 129, 0.08)'
+        : isRemnantView
+          ? 'rgba(16, 185, 129, 0.34)'
+          : 'rgba(16, 185, 129, 0.16)';
       ctx.fillRect(x, y, w, h);
 
       if (isRemnantView && w > 12 && h > 12) {
@@ -213,12 +228,13 @@ function drawRemnantOverlayLayer(
         ctx.restore();
       }
 
-      ctx.strokeStyle = '#10b981';
-      ctx.lineWidth = isRemnantView ? 2.4 : 1.9;
+      ctx.strokeStyle = hideHandles ? 'rgba(16, 185, 129, 0.45)' : '#10b981';
+      ctx.lineWidth = isRemnantView ? 2.4 : hideHandles ? 1.2 : 1.9;
       ctx.strokeRect(x, y, w, h);
 
-      const highlightKey =
-        activeDragEdge?.rectId === rect.id
+      const highlightKey = hideHandles
+        ? null
+        : activeDragEdge?.rectId === rect.id
           ? activeDragEdge.edgeKey
           : hoveredEdge?.rectId === rect.id
             ? hoveredEdge.edgeKey
@@ -245,7 +261,7 @@ function drawRemnantOverlayLayer(
         ctx.restore();
       }
 
-      if (w > 22 && h > 22) {
+      if (!hideHandles && w > 22 && h > 22) {
         const handles = [
           { key: 'x1', hx: x, hy: y + h / 2, hw: 6, hh: 18 },
           { key: 'x2', hx: x + w, hy: y + h / 2, hw: 6, hh: 18 },
@@ -798,8 +814,29 @@ export function CadCanvasPanel({
   bridges,
   remnantPlan,
   activeMicroJointIds,
+  activeBridgePartIds,
   customStartPoints,
+  isEdit2DMode = false,
+  onToggleEdit2DMode,
+  autoShiftRipCut = true,
+  onToggleAutoShiftRipCut,
+  canUndo = false,
+  canRedo = false,
+  undoCount = 0,
+  hasGeometryEdits = false,
+  onSelectionCountChange,
+  onTranslateSelection,
+  onRotateSelection,
+  onDeleteSelection,
+  onDeleteAllStrayCuts,
+  onUpdateRipCutX,
+  onUndoGeometry,
+  onRedoGeometry,
+  onResetGeometryToOriginal,
   onTogglePartMicroJoint,
+  onBatchSetMicroJoint,
+  onTogglePartBridgeCut,
+  onBatchSetBridgeCut,
   onSetPartStartPoint,
   onClearPartStartPoint,
   onUpdateCustomRemnantRects,
@@ -822,6 +859,24 @@ export function CadCanvasPanel({
     edgeKey: null,
     workingRects: null,
   });
+  const editDragRef = useRef({
+    active: false,
+    startWorld: { x: 0, y: 0 },
+    selectedIds: [],
+    subtreeIds: new Set(),
+    collisionContext: null,
+    dx: 0,
+    dy: 0,
+    moved: false,
+  });
+  const marqueeRef = useRef({
+    active: false,
+    startWorld: { x: 0, y: 0 },
+    currentWorld: { x: 0, y: 0 },
+    additive: false,
+    moved: false,
+  });
+  const spacePanRef = useRef(false);
 
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [cursorWorld, setCursorWorld] = useState(null);
@@ -834,11 +889,21 @@ export function CadCanvasPanel({
   const [zoomPercent, setZoomPercent] = useState(100);
   const [renderTick, setRenderTick] = useState(0);
 
+  // Trạng thái Chỉnh sửa 2D
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [freeAngleInput, setFreeAngleInput] = useState('45');
+  const [liveDragPreview, setLiveDragPreview] = useState(null);
+  const [marqueeBox, setMarqueeBox] = useState(null);
+  const [isSpacePanning, setIsSpacePanning] = useState(false);
+
   // Trạng thái trình mô phỏng đường cắt 2D
   const [isPlaying, setIsPlaying] = useState(false);
   const [simSpeed, setSimSpeed] = useState(10);
   const [simDistance, setSimDistance] = useState(0);
   const [showRapidArrows, setShowRapidArrows] = useState(true);
+
+  const isRebuiltSheet = Boolean(sheet?.isRebuiltFile);
+  const edit2DActive = Boolean(isEdit2DMode && sheet && !isRebuiltSheet);
 
   const timeline = useMemo(
     () => (activeProgram ? buildSimulationTimeline(activeProgram) : null),
@@ -852,10 +917,94 @@ export function CadCanvasPanel({
     setContextMenu(null);
   }, [sheet?.id, timeline]);
 
-  // Đóng hộp thoại đúp chuột khi đổi tấm
+  // Đóng hộp thoại đúp chuột và xóa sạch danh sách chọn khi đổi tấm
   useEffect(() => {
     setQuickEditPartInfo(null);
+    setSelectedIds([]);
+    setLiveDragPreview(null);
+    setMarqueeBox(null);
   }, [sheet?.id]);
+
+  // Khi bật Chỉnh sửa 2D: tắt mô phỏng, tắt chế độ Tôn thừa sau lấy phôi và đóng menu nổi
+  useEffect(() => {
+    if (edit2DActive) {
+      setIsPlaying(false);
+      setShowRemnantView(false);
+      setContextMenu(null);
+      setQuickEditPartInfo(null);
+      setHoveredEdge(null);
+      setActiveDragEdge(null);
+    } else {
+      setSelectedIds([]);
+      setLiveDragPreview(null);
+      setMarqueeBox(null);
+    }
+  }, [edit2DActive]);
+
+  // Tự loại bỏ ID đã bị xóa khỏi danh sách chọn sau mỗi lần validation cập nhật
+  useEffect(() => {
+    if (!validation?.classifiedContours?.length) {
+      setSelectedIds((prev) => (prev.length ? [] : prev));
+      return;
+    }
+    const validIdSet = new Set(
+      validation.classifiedContours.filter((c) => c.role !== 'rip_cut').map((c) => c.id),
+    );
+    setSelectedIds((prev) => {
+      if (prev.length === 0) return prev;
+      const filtered = prev.filter((id) => validIdSet.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [validation]);
+
+  // Báo số lượng đối tượng đang chọn lên App.jsx để phối hợp phím mũi tên
+  useEffect(() => {
+    onSelectionCountChange?.(edit2DActive ? selectedIds.length : 0);
+  }, [edit2DActive, selectedIds.length, onSelectionCountChange]);
+
+  const selectedSubtreeIds = useMemo(
+    () => (edit2DActive && validation ? collectSubtreeContourIds(validation, selectedIds) : new Set()),
+    [edit2DActive, validation, selectedIds],
+  );
+
+  const selectedPartIds = useMemo(() => {
+    if (!edit2DActive || !validation || selectedIds.length === 0) return [];
+    const partSet = new Set((validation.parts || []).map((p) => p.id));
+    return selectedIds.filter((id) => partSet.has(id));
+  }, [edit2DActive, validation, selectedIds]);
+
+  const selectionPivot = useMemo(() => {
+    if (!edit2DActive || !sheet?.parsed || selectedSubtreeIds.size === 0) return null;
+    return computeSelectionPivot(sheet.parsed, selectedSubtreeIds);
+  }, [edit2DActive, sheet?.parsed, selectedSubtreeIds]);
+
+  const strayCutIds = useMemo(
+    () => (validation && !isRebuiltSheet ? getDeletableCamductStrayIds(validation) : []),
+    [validation, isRebuiltSheet],
+  );
+
+  const staticEditCollision = useMemo(() => {
+    if (!edit2DActive || !sheet?.parsed || !validation) return null;
+    return checkEditCollisions(sheet.parsed, {
+      validation,
+      maxY: params.maxY,
+      maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+    });
+  }, [edit2DActive, sheet?.parsed, validation, params.maxY]);
+
+  const activeEditCollision = liveDragPreview?.collision ?? staticEditCollision;
+
+  const recommendedRipCutX = useMemo(
+    () => (validation && !isRebuiltSheet ? computeRecommendedRipCutX(validation) : null),
+    [validation, isRebuiltSheet],
+  );
+
+  const currentRipCutX = validation?.ripCut?.contour?.startPoint?.x ?? null;
+  const showUpdateRipCutBtn =
+    edit2DActive &&
+    currentRipCutX !== null &&
+    recommendedRipCutX !== null &&
+    Math.abs(recommendedRipCutX - currentRipCutX) >= 1.0;
 
   // Đóng menu chuột phải / hộp thoại đúp chuột khi bấm phím Esc
   useEffect(() => {
@@ -869,6 +1018,96 @@ export function CadCanvasPanel({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [contextMenu, quickEditPartInfo]);
+
+  // Phím tắt chế độ Chỉnh sửa 2D: đẩy tinh (ArrowUp=+Y, ArrowDown=-Y, ArrowRight=+X, ArrowLeft=-X),
+  // Delete xóa đối tượng chọn, Esc hủy/bỏ chọn, Space giữ để kéo bản vẽ (chặn hoàn toàn trong INPUT/TEXTAREA)
+  useEffect(() => {
+    if (!edit2DActive) return undefined;
+
+    const isEditableTarget = (target) => {
+      const tag = target?.tagName;
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable)
+      );
+    };
+
+    const onKeyDown = (e) => {
+      if (isEditableTarget(e.target)) return;
+
+      if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (!spacePanRef.current) {
+          spacePanRef.current = true;
+          setIsSpacePanning(true);
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (editDragRef.current.active) {
+          editDragRef.current.active = false;
+          setLiveDragPreview(null);
+        } else if (marqueeRef.current.active) {
+          marqueeRef.current.active = false;
+          setMarqueeBox(null);
+        } else {
+          setSelectedIds([]);
+        }
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.length > 0) {
+        e.preventDefault();
+        const toRemove = [...selectedIds];
+        setSelectedIds([]);
+        onDeleteSelection?.(toRemove);
+        return;
+      }
+
+      if (selectedIds.length > 0) {
+        const step = e.shiftKey ? 10 : 1;
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          onTranslateSelection?.(selectedIds, 0, step);
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          onTranslateSelection?.(selectedIds, 0, -step);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          onTranslateSelection?.(selectedIds, step, 0);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          onTranslateSelection?.(selectedIds, -step, 0);
+        }
+      }
+    };
+
+    const onKeyUp = (e) => {
+      if (e.code === 'Space') {
+        spacePanRef.current = false;
+        setIsSpacePanning(false);
+      }
+    };
+
+    const onBlur = () => {
+      spacePanRef.current = false;
+      setIsSpacePanning(false);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [edit2DActive, selectedIds, onDeleteSelection, onTranslateSelection]);
 
   // Vòng lặp animation mô phỏng ở tốc độ 1x–50x (dừng tại cuối tấm, không quay về gốc)
   useEffect(() => {
@@ -985,10 +1224,12 @@ export function CadCanvasPanel({
 
   /**
    * Kiểm tra chuột có đang trỏ vào 1 trong 4 cạnh của khung chữ nhật tôn thừa không.
+   * Khi đang bật Chỉnh sửa 2D, luôn trả null để không xung đột chuột kéo phôi.
    */
   const hitTestRemnantRectEdge = useCallback(
     (sx, sy) => {
       if (
+        edit2DActive ||
         !remnantPlan ||
         remnantPlan.effectiveMode === REMNANT_MODES.OFF ||
         !remnantPlan.rects?.length ||
@@ -1044,7 +1285,7 @@ export function CadCanvasPanel({
 
       return best;
     },
-    [remnantPlan],
+    [edit2DActive, remnantPlan],
   );
 
   /**
@@ -1194,7 +1435,7 @@ export function CadCanvasPanel({
         Math.max(RULER_TOP + 14, pMax.sy - 6),
       );
 
-      // Lớp nền Tôn thừa & Bảo toàn Khung chữ L (kèm tay nắm kéo chỉnh 4 cạnh)
+      // Lớp nền Tôn thừa & Bảo toàn Khung chữ L (ẩn tay nắm kéo 4 cạnh khi đang ở chế độ Chỉnh sửa 2D)
       drawRemnantOverlayLayer(
         ctx,
         remnantPlan,
@@ -1202,32 +1443,68 @@ export function CadCanvasPanel({
         false,
         hoveredEdge,
         activeDragEdge,
+        edit2DActive,
       );
 
-      // Lớp nền phôi & chi tiết (tô đỏ nổi bật các đối tượng lỗi CAMduct hoặc vượt khổ Y)
-      const isMidSim = timeline && simDistance < timeline.totalLength - 1e-3;
+      // Lớp nền phôi & chi tiết (tô đỏ nổi bật các đối tượng lỗi CAMduct, vượt khổ Y, hoặc va chạm 2D)
+      const isMidSim = !edit2DActive && timeline && simDistance < timeline.totalLength - 1e-3;
       const errorIdSet = new Set(validation.errorContourIds || []);
+      const editViolationIds = new Set(
+        edit2DActive && activeEditCollision
+          ? [
+              ...(activeEditCollision.collidingPartIds || []),
+              ...(activeEditCollision.outOfBoundsPartIds || []),
+              ...(activeEditCollision.ripCutConflictPartIds || []),
+            ]
+          : [],
+      );
+      const isDraggingSelection = Boolean(edit2DActive && liveDragPreview);
+
       for (const item of validation.classifiedContours) {
         if (item.role === 'rip_cut') continue;
 
         const isCamductErr = errorIdSet.has(item.id);
         const isOverY = item.bounds.maxY > params.maxY + 1e-4;
+        const isEditViolation = editViolationIds.has(item.id);
+        const isSelected = edit2DActive && selectedSubtreeIds.has(item.id);
+        const isBeingDragged = isDraggingSelection && liveDragPreview.subtreeIds.has(item.id);
         const hasGap = activeMicroJointIds?.has(item.id);
         const isHovered = hoveredPartId === item.id;
         const isFocused = quickEditPartInfo?.part?.id === item.id;
 
+        ctx.save();
+        if (isBeingDragged) {
+          ctx.globalAlpha = 0.25;
+        }
+
         ctx.beginPath();
         traceContourPath(ctx, item.contour, worldToScreen);
 
-        if (isCamductErr || isOverY) {
+        if ((isEditViolation && !isBeingDragged) || isCamductErr || isOverY) {
           if (item.role !== 'internal_divider') {
-            ctx.fillStyle = isCamductErr
-              ? 'rgba(239, 68, 68, 0.24)'
-              : 'rgba(239, 68, 68, 0.16)';
+            ctx.fillStyle =
+              isCamductErr || isEditViolation
+                ? 'rgba(239, 68, 68, 0.24)'
+                : 'rgba(239, 68, 68, 0.16)';
             ctx.fill();
           }
           ctx.strokeStyle = '#ef4444';
-          ctx.lineWidth = isCamductErr ? 2.8 : 2;
+          ctx.lineWidth = isCamductErr || isEditViolation ? 2.6 : 2;
+        } else if (isSelected) {
+          if (item.role !== 'internal_divider') {
+            ctx.fillStyle =
+              item.role === 'hole'
+                ? 'rgba(251, 191, 36, 0.20)'
+                : 'rgba(59, 130, 246, 0.24)';
+            ctx.fill();
+          }
+          ctx.strokeStyle =
+            item.role === 'internal_divider'
+              ? '#a5b4fc'
+              : item.role === 'hole'
+                ? '#fcd34d'
+                : '#60a5fa';
+          ctx.lineWidth = item.role === 'part' ? 2.2 : 1.7;
         } else if (item.role === 'internal_divider') {
           ctx.strokeStyle = isMidSim ? 'rgba(129, 140, 248, 0.35)' : '#818cf8';
           ctx.lineWidth = 1.5;
@@ -1244,7 +1521,7 @@ export function CadCanvasPanel({
           } else if (hasGap) {
             ctx.fillStyle = 'rgba(239, 68, 68, 0.10)';
           } else {
-            ctx.fillStyle = 'rgba(56, 189, 248, 0.06)';
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
           }
           ctx.fill();
           ctx.strokeStyle = isFocused
@@ -1255,10 +1532,13 @@ export function CadCanvasPanel({
                 ? 'rgba(248, 113, 113, 0.55)'
                 : isMidSim
                   ? 'rgba(148, 163, 184, 0.35)'
-                  : 'rgba(56, 189, 248, 0.45)';
-          ctx.lineWidth = isFocused || isHovered ? 1.8 : 1.1;
+                  : edit2DActive
+                    ? '#38bdf8'
+                    : 'rgba(56, 189, 248, 0.45)';
+          ctx.lineWidth = isFocused || isHovered ? 1.8 : edit2DActive ? 1.5 : 1.1;
         }
         ctx.stroke();
+        ctx.restore();
       }
 
       // Đánh dấu vòng tròn đỏ "!" tại mọi điểm hở / điểm giao cắt / đường cắt lạ do Bộ soi lỗi CAMduct phát hiện
@@ -1296,9 +1576,9 @@ export function CadCanvasPanel({
         const origA = worldToScreen(orig.startPoint.x, orig.startPoint.y);
         const origB = worldToScreen(orig.endPoint.x, orig.endPoint.y);
         ctx.save();
-        ctx.strokeStyle = 'rgba(167, 139, 250, 0.55)';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = edit2DActive ? '#f97316' : 'rgba(167, 139, 250, 0.55)';
+        ctx.lineWidth = edit2DActive ? 2.2 : 1.5;
+        if (!edit2DActive) ctx.setLineDash([5, 4]);
         ctx.beginPath();
         ctx.moveTo(origA.sx, origA.sy);
         ctx.lineTo(origB.sx, origB.sy);
@@ -1317,8 +1597,8 @@ export function CadCanvasPanel({
         }
       }
 
-      // Lớp Mô phỏng đường cắt & Đường chạy không tải mũi tên vàng (không còn bước về gốc)
-      if (timeline && timeline.steps.length > 0) {
+      // Lớp Mô phỏng đường cắt & Đường chạy không tải mũi tên vàng (tạm ẩn khi đang Chỉnh sửa 2D để bản vẽ gọn sạch)
+      if (!edit2DActive && timeline && timeline.steps.length > 0) {
         if (showRapidArrows && isMidSim) {
           ctx.save();
           ctx.strokeStyle = 'rgba(250, 204, 21, 0.22)';
@@ -1455,6 +1735,115 @@ export function CadCanvasPanel({
         }
       }
 
+      // Lớp phủ Chỉnh sửa 2D: khung bao vùng chọn + tâm xoay + bóng xem trước khi kéo + khung quét chọn
+      if (edit2DActive) {
+        // 1. Khung bao chung & dấu thập tâm xoay khi có vùng chọn (và chưa kéo)
+        if (!liveDragPreview && selectedSubtreeIds.size > 0 && sheet?.parsed?.contours) {
+          const selContours = sheet.parsed.contours.filter((c) => selectedSubtreeIds.has(c.id));
+          if (selContours.length > 0) {
+            const sb = computeSheetBounds(selContours);
+            const pBL = worldToScreen(sb.minX, sb.minY);
+            const pTR = worldToScreen(sb.maxX, sb.maxY);
+            ctx.save();
+            ctx.strokeStyle = '#60a5fa';
+            ctx.lineWidth = 1.3;
+            ctx.setLineDash([5, 4]);
+            ctx.strokeRect(
+              Math.min(pBL.sx, pTR.sx) - 3,
+              Math.min(pBL.sy, pTR.sy) - 3,
+              Math.abs(pTR.sx - pBL.sx) + 6,
+              Math.abs(pBL.sy - pTR.sy) + 6,
+            );
+            ctx.restore();
+
+            if (selectionPivot) {
+              const pvS = worldToScreen(selectionPivot.x, selectionPivot.y);
+              ctx.save();
+              ctx.strokeStyle = '#93c5fd';
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.moveTo(pvS.sx - 7, pvS.sy);
+              ctx.lineTo(pvS.sx + 7, pvS.sy);
+              ctx.moveTo(pvS.sx, pvS.sy - 7);
+              ctx.lineTo(pvS.sx, pvS.sy + 7);
+              ctx.stroke();
+              ctx.fillStyle = '#3b82f6';
+              ctx.beginPath();
+              ctx.arc(pvS.sx, pvS.sy, 3, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.restore();
+            }
+          }
+        }
+
+        // 2. Bóng xem trước 60 FPS khi kéo thả cụm phôi (đỏ rực khi va chạm/vượt khổ, xanh khi hợp lệ)
+        if (liveDragPreview && sheet?.parsed?.contours) {
+          const { dx, dy, subtreeIds, collision } = liveDragPreview;
+          const hasErr = Boolean(collision?.hasViolation);
+          const worldToShiftedScreen = (wx, wy) => worldToScreen(wx + dx, wy + dy);
+
+          ctx.save();
+          for (const item of validation.classifiedContours) {
+            if (!subtreeIds.has(item.id)) continue;
+            ctx.beginPath();
+            traceContourPath(ctx, item.contour, worldToShiftedScreen);
+            if (item.role !== 'internal_divider') {
+              ctx.fillStyle = hasErr
+                ? 'rgba(239, 68, 68, 0.28)'
+                : item.role === 'hole'
+                  ? 'rgba(251, 191, 36, 0.20)'
+                  : 'rgba(59, 130, 246, 0.28)';
+              ctx.fill();
+            }
+            ctx.strokeStyle = hasErr ? '#ef4444' : '#60a5fa';
+            ctx.lineWidth = item.role === 'part' ? 2.4 : 1.6;
+            ctx.stroke();
+          }
+
+          // Nhãn độ dịch chuyển ΔX · ΔY
+          const selContours = sheet.parsed.contours.filter((c) => subtreeIds.has(c.id));
+          if (selContours.length > 0) {
+            const sb = computeSheetBounds(selContours);
+            const topCenter = worldToScreen((sb.minX + sb.maxX) / 2 + dx, sb.maxY + dy);
+            const deltaText = `ΔX ${dx >= 0 ? '+' : ''}${dx.toFixed(1)} · ΔY ${dy >= 0 ? '+' : ''}${dy.toFixed(1)} mm`;
+            ctx.font = 'bold 11px system-ui, sans-serif';
+            const tw = ctx.measureText(deltaText).width;
+            const bx = topCenter.sx - tw / 2 - 8;
+            const by = Math.max(RULER_TOP + 8, topCenter.sy - 28);
+            ctx.fillStyle = hasErr ? 'rgba(127, 29, 29, 0.92)' : 'rgba(15, 23, 42, 0.92)';
+            ctx.strokeStyle = hasErr ? '#ef4444' : '#60a5fa';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.roundRect(bx, by, tw + 16, 22, 5);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = hasErr ? '#fecaca' : '#bfdbfe';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(deltaText, topCenter.sx, by + 11);
+          }
+          ctx.restore();
+        }
+
+        // 3. Khung quét chọn nhiều phôi (Marquee)
+        if (marqueeBox) {
+          const pA = worldToScreen(marqueeBox.x1, marqueeBox.y1);
+          const pB = worldToScreen(marqueeBox.x2, marqueeBox.y2);
+          const mx = Math.min(pA.sx, pB.sx);
+          const my = Math.min(pA.sy, pB.sy);
+          const mw = Math.abs(pB.sx - pA.sx);
+          const mh = Math.abs(pB.sy - pA.sy);
+          ctx.save();
+          ctx.fillStyle = 'rgba(59, 130, 246, 0.16)';
+          ctx.fillRect(mx, my, mw, mh);
+          ctx.strokeStyle = '#60a5fa';
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([5, 3]);
+          ctx.strokeRect(mx, my, mw, mh);
+          ctx.restore();
+        }
+      }
+
       drawOriginMarker(ctx, p00);
     }
 
@@ -1521,6 +1910,12 @@ export function CadCanvasPanel({
     isPlaying,
     showRapidArrows,
     showRemnantView,
+    edit2DActive,
+    selectedSubtreeIds,
+    selectionPivot,
+    activeEditCollision,
+    liveDragPreview,
+    marqueeBox,
     microJoints,
     bridges,
     remnantPlan,
@@ -1558,7 +1953,7 @@ export function CadCanvasPanel({
     setRenderTick((t) => t + 1);
   };
 
-  // Kéo thả 4 cạnh khung chữ nhật tôn thừa (ưu tiên) hoặc Pan bản vẽ bằng Chuột trái / Chuột giữa
+  // Kéo thả phôi / quét khung (Chỉnh sửa 2D) HOẶC kéo 4 cạnh khung tôn thừa / Pan bản vẽ (Chế độ Xem)
   const handlePointerDown = (e) => {
     if (!sheet || !canvasRef.current) return;
     if (e.button === 2) return;
@@ -1569,7 +1964,99 @@ export function CadCanvasPanel({
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
+    // 1. Chế độ Chỉnh sửa 2D — tách hoàn toàn khỏi kéo 4 cạnh khung tôn thừa
+    if (edit2DActive && validation) {
+      // Chuột giữa hoặc giữ phím Cách + Chuột trái => kéo di chuyển góc nhìn bản vẽ
+      if (e.button === 1 || spacePanRef.current) {
+        dragRef.current = {
+          active: true,
+          startX: e.clientX,
+          startY: e.clientY,
+          lastX: e.clientX,
+          lastY: e.clientY,
+          moved: false,
+        };
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+
+      if (e.button === 0 && sx > RULER_LEFT && sy > RULER_TOP) {
+        const { scale, offsetX, offsetY } = viewRef.current;
+        const wx = (sx - offsetX) / scale;
+        const wy = (offsetY - sy) / scale;
+        const isToggleKey = e.ctrlKey || e.metaKey || e.shiftKey;
+
+        // Ưu tiên 1: Bấm trực tiếp vào nét cắt lạ / lỗi CAMduct để chọn & xóa nhanh
+        const strayTolMm = Math.max(4, 10 / scale);
+        const strayHit = findStrayOrErrorContourAtPoint(validation, wx, wy, strayTolMm);
+        if (strayHit) {
+          setSelectedIds((prev) => {
+            if (isToggleKey) {
+              return prev.includes(strayHit.id)
+                ? prev.filter((id) => id !== strayHit.id)
+                : [...prev, strayHit.id];
+            }
+            return [strayHit.id];
+          });
+          return;
+        }
+
+        // Ưu tiên 2: Bấm vào chi tiết -> chọn đơn / Ctrl+Click chọn nhiều / kéo thả cụm phôi
+        const partHit = findPartAtPoint(validation, wx, wy);
+        if (partHit) {
+          let nextSelected;
+          if (isToggleKey) {
+            nextSelected = selectedIds.includes(partHit.id)
+              ? selectedIds.filter((id) => id !== partHit.id)
+              : [...selectedIds, partHit.id];
+            setSelectedIds(nextSelected);
+            return;
+          }
+
+          if (selectedIds.includes(partHit.id)) {
+            nextSelected = selectedIds;
+          } else {
+            nextSelected = [partHit.id];
+            setSelectedIds(nextSelected);
+          }
+
+          const subtreeIds = collectSubtreeContourIds(validation, nextSelected);
+          const collisionContext = buildCollisionContext(validation, subtreeIds, {
+            maxY: params.maxY,
+            maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+            ripCutX: validation.ripCut?.contour?.startPoint?.x ?? null,
+          });
+          editDragRef.current = {
+            active: true,
+            startWorld: { x: wx, y: wy },
+            selectedIds: nextSelected,
+            subtreeIds,
+            collisionContext,
+            dx: 0,
+            dy: 0,
+            moved: false,
+          };
+          e.currentTarget.setPointerCapture(e.pointerId);
+          return;
+        }
+
+        // Ưu tiên 3: Kéo trên nền trống -> quét khung chọn nhiều phôi
+        marqueeRef.current = {
+          active: true,
+          startWorld: { x: wx, y: wy },
+          currentWorld: { x: wx, y: wy },
+          additive: isToggleKey,
+          moved: false,
+        };
+        setMarqueeBox({ x1: wx, y1: wy, x2: wx, y2: wy });
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+    }
+
+    // 2. Chế độ Xem / Mô phỏng: ưu tiên kéo 4 cạnh khung tôn thừa, sau đó kéo di chuyển bản vẽ
     if (
+      !edit2DActive &&
       e.button === 0 &&
       remnantPlan?.effectiveMode !== REMNANT_MODES.OFF &&
       remnantPlan?.rects?.length > 0
@@ -1610,7 +2097,45 @@ export function CadCanvasPanel({
     const wy = (offsetY - sy) / scale;
     setCursorWorld({ x: wx, y: wy });
 
-    // Đang kéo chỉnh 1 cạnh khung chữ nhật tôn thừa (khóa cứng >= 4 mm và không vượt khổ)
+    // 1. Đang kéo thả cụm phôi trong chế độ Chỉnh sửa 2D (cảnh báo đỏ tức thì, không chặn kéo qua)
+    if (editDragRef.current.active) {
+      const st = editDragRef.current;
+      const dx = round1(wx - st.startWorld.x);
+      const dy = round1(wy - st.startWorld.y);
+      if (!st.moved && Math.hypot(dx, dy) * scale > 3) {
+        st.moved = true;
+      }
+      if (st.moved) {
+        st.dx = dx;
+        st.dy = dy;
+        const collision = checkDragCollisions(st.collisionContext, dx, dy);
+        setLiveDragPreview({
+          dx,
+          dy,
+          subtreeIds: st.subtreeIds,
+          collision,
+        });
+      }
+      return;
+    }
+
+    // 2. Đang quét khung chọn nhiều phôi
+    if (marqueeRef.current.active) {
+      const m = marqueeRef.current;
+      m.currentWorld = { x: wx, y: wy };
+      if (!m.moved && Math.hypot(wx - m.startWorld.x, wy - m.startWorld.y) * scale > 4) {
+        m.moved = true;
+      }
+      setMarqueeBox({
+        x1: m.startWorld.x,
+        y1: m.startWorld.y,
+        x2: wx,
+        y2: wy,
+      });
+      return;
+    }
+
+    // 3. Đang kéo chỉnh 1 cạnh khung chữ nhật tôn thừa (khóa cứng >= 4 mm và không vượt khổ)
     if (rectDragRef.current.active && validation) {
       const { rectId, edgeKey, workingRects } = rectDragRef.current;
       const targetRect = workingRects.find((r) => r.id === rectId);
@@ -1628,6 +2153,7 @@ export function CadCanvasPanel({
       return;
     }
 
+    // 4. Đang kéo di chuyển góc nhìn bản vẽ (Pan)
     if (dragRef.current.active) {
       const dx = e.clientX - dragRef.current.lastX;
       const dy = e.clientY - dragRef.current.lastY;
@@ -1648,7 +2174,7 @@ export function CadCanvasPanel({
       return;
     }
 
-    // Không kéo -> kiểm tra hover cạnh khung chữ nhật tôn thừa trước, rồi đến hover chi tiết
+    // Không kéo -> kiểm tra hover cạnh khung chữ nhật tôn thừa (chỉ ngoài Chỉnh sửa 2D), rồi hover chi tiết
     const edgeHit = hitTestRemnantRectEdge(sx, sy);
     setHoveredEdge(edgeHit ? { rectId: edgeHit.rectId, edgeKey: edgeHit.edgeKey } : null);
 
@@ -1661,6 +2187,46 @@ export function CadCanvasPanel({
   };
 
   const handlePointerUp = (e) => {
+    if (editDragRef.current.active) {
+      const st = editDragRef.current;
+      editDragRef.current.active = false;
+      setLiveDragPreview(null);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Bỏ qua nếu chưa capture
+      }
+      if (st.moved && (Math.abs(st.dx) >= 0.1 || Math.abs(st.dy) >= 0.1)) {
+        onTranslateSelection?.(st.selectedIds, st.dx, st.dy);
+      }
+      return;
+    }
+
+    if (marqueeRef.current.active) {
+      const m = marqueeRef.current;
+      marqueeRef.current.active = false;
+      setMarqueeBox(null);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Bỏ qua nếu chưa capture
+      }
+      if (m.moved && validation) {
+        const hitIds = findPartsInSelectionBox(validation, {
+          x1: m.startWorld.x,
+          y1: m.startWorld.y,
+          x2: m.currentWorld.x,
+          y2: m.currentWorld.y,
+        });
+        setSelectedIds((prev) =>
+          m.additive ? Array.from(new Set([...prev, ...hitIds])) : hitIds,
+        );
+      } else if (!m.additive) {
+        setSelectedIds([]);
+      }
+      return;
+    }
+
     if (rectDragRef.current.active) {
       rectDragRef.current.active = false;
       setActiveDragEdge(null);
@@ -1684,7 +2250,7 @@ export function CadCanvasPanel({
   // Chuột phải: bắt trúng chi tiết/đỉnh và mở menu chỉnh nhanh
   const handleContextMenu = (e) => {
     e.preventDefault();
-    if (!sheet || !canvasRef.current) return;
+    if (!sheet || !canvasRef.current || isRebuiltSheet) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -1695,8 +2261,8 @@ export function CadCanvasPanel({
       return;
     }
 
-    const menuW = 225;
-    const menuH = 148;
+    const menuW = 232;
+    const menuH = 186;
     const left = Math.max(8, Math.min(rect.width - menuW - 8, sx));
     const top = Math.max(8, Math.min(rect.height - menuH - 8, sy));
 
@@ -1708,9 +2274,9 @@ export function CadCanvasPanel({
     });
   };
 
-  // Đúp chuột: mở hộp thoại chỉnh nhanh chi tiết (Gap giữ phôi, điểm bắt đầu, kích thước khung bao)
+  // Đúp chuột: mở hộp thoại chỉnh nhanh chi tiết (tắt khi đang ở Chỉnh sửa 2D để tránh bật hộp thoại khi bấm nhanh)
   const handleDoubleClick = (e) => {
-    if (!sheet || !canvasRef.current) return;
+    if (!sheet || !canvasRef.current || edit2DActive || isRebuiltSheet) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -1724,6 +2290,13 @@ export function CadCanvasPanel({
       ...hit,
       cornerCandidates: extractCornerStartCandidates(hit.part),
     });
+  };
+
+  const handleApplyFreeRotate = () => {
+    if (!edit2DActive || selectedIds.length === 0) return;
+    const parsedAngle = Number.parseFloat(String(freeAngleInput).replace(',', '.'));
+    if (!Number.isFinite(parsedAngle) || Math.abs(parsedAngle % 360) < 1e-6) return;
+    onRotateSelection?.(selectedIds, parsedAngle);
   };
 
   const zoomStep = (multiplier) => {
@@ -1755,24 +2328,34 @@ export function CadCanvasPanel({
   );
 
   const menuPartHasGap = contextMenu ? activeMicroJointIds?.has(contextMenu.part.id) : false;
+  const menuPartHasBridge = contextMenu ? activeBridgePartIds?.has(contextMenu.part.id) : false;
   const menuPartHasCustomStart = contextMenu
     ? Boolean(customStartPoints?.[contextMenu.part.id])
     : false;
 
   const quickPart = quickEditPartInfo?.part ?? null;
   const quickPartHasGap = quickPart ? activeMicroJointIds?.has(quickPart.id) : false;
+  const quickPartHasBridge = quickPart ? activeBridgePartIds?.has(quickPart.id) : false;
   const quickPartCustomStart = quickPart ? customStartPoints?.[quickPart.id] ?? null : null;
 
-  const activeEdgeForCursor = activeDragEdge || hoveredEdge;
+  const activeEdgeForCursor = edit2DActive ? null : activeDragEdge || hoveredEdge;
   const canvasCursorClass = !sheet
     ? ''
-    : activeEdgeForCursor
-      ? activeEdgeForCursor.edgeKey === 'x1' || activeEdgeForCursor.edgeKey === 'x2'
-        ? 'cad-canvas-ew-resize'
-        : 'cad-canvas-ns-resize'
-      : hoveredPartId
-        ? 'cad-canvas-pointer'
-        : 'cad-canvas-interactive';
+    : edit2DActive
+      ? isSpacePanning
+        ? 'cad-canvas-interactive'
+        : liveDragPreview
+          ? 'cad-canvas-move'
+          : hoveredPartId
+            ? 'cad-canvas-pointer'
+            : 'cad-canvas-crosshair'
+      : activeEdgeForCursor
+        ? activeEdgeForCursor.edgeKey === 'x1' || activeEdgeForCursor.edgeKey === 'x2'
+          ? 'cad-canvas-ew-resize'
+          : 'cad-canvas-ns-resize'
+        : hoveredPartId
+          ? 'cad-canvas-pointer'
+          : 'cad-canvas-interactive';
 
   const remnantBannerDetail = useMemo(() => {
     if (!remnantPlan || remnantPlan.effectiveMode === REMNANT_MODES.OFF) {
@@ -1818,8 +2401,24 @@ export function CadCanvasPanel({
         <div className="sim-toolbar">
           <button
             type="button"
+            className={`btn-edit2d-toggle ${edit2DActive ? 'btn-edit2d-toggle-active' : ''}`}
+            disabled={!sheet || isRebuiltSheet}
+            onClick={() => {
+              if (!sheet || isRebuiltSheet) return;
+              onToggleEdit2DMode?.(!edit2DActive);
+            }}
+            title={
+              isRebuiltSheet
+                ? 'Tệp đã tối ưu (_Rebuild.CNC) đang khóa ở chế độ chỉ xem mô phỏng'
+                : 'Bật chế độ Chỉnh sửa 2D: chọn, kéo thả, xoay 90°/180°/góc tự do, xóa nét lạ CAMduct và áp dụng hàng loạt Gap / Cắt nối cầu'
+            }
+          >
+            {edit2DActive ? 'Đang Chỉnh sửa 2D' : 'Chỉnh sửa 2D'}
+          </button>
+          <button
+            type="button"
             className={`btn-remnant-toggle ${showRemnantView ? 'btn-remnant-toggle-active' : ''}`}
-            disabled={!sheet}
+            disabled={!sheet || edit2DActive}
             onClick={() => {
               setIsPlaying(false);
               setContextMenu(null);
@@ -1859,80 +2458,274 @@ export function CadCanvasPanel({
         </div>
       </div>
 
-      {/* Thanh điều khiển Mô phỏng đường cắt 2D */}
-      <div className="sim-control-bar" aria-label="Điều khiển mô phỏng đường cắt">
-        <div className="sim-buttons">
-          <button
-            type="button"
-            className="btn-primary btn-sim"
-            disabled={!sheet || !timeline}
-            onClick={handleTogglePlay}
-          >
-            {isPlaying ? 'Tạm dừng' : 'Phát'}
-          </button>
-          <button
-            type="button"
-            className="btn-secondary btn-sim"
-            disabled={!sheet || !timeline}
-            onClick={handleRestart}
-          >
-            Chạy lại
-          </button>
-        </div>
-
-        <div className="sim-scrubber-group">
-          <input
-            type="range"
-            aria-label="Thanh tua mô phỏng đường cắt"
-            className="sim-scrubber"
-            min={0}
-            max={timeline?.totalLength || 1}
-            step={1}
-            value={Math.min(simDistance, timeline?.totalLength || 0)}
-            disabled={!sheet || !timeline}
-            onChange={handleScrub}
-          />
-          <span className="sim-percent">{progressPct}%</span>
-          <span
-            className={`sim-status-tag ${
-              simState?.currentKind === 'rapid'
-                ? 'sim-status-rapid'
-                : simState?.currentKind === 'cut' || simState?.currentKind === 'bridge'
-                  ? 'sim-status-cut'
-                  : ''
-            }`}
-          >
-            {statusText}
-          </span>
-        </div>
-
-        <div className="sim-speed-group">
-          <span className="sim-speed-label">Tốc độ:</span>
-          <div className="speed-pills" role="group" aria-label="Chọn tốc độ mô phỏng">
-            {SPEED_PRESETS.map((sp) => (
+      {/* Thanh công cụ Chỉnh sửa 2D (thuần Việt, thay thế thanh mô phỏng khi đang chỉnh sửa) */}
+      {edit2DActive ? (
+        <div className="edit2d-toolbar" aria-label="Thanh công cụ chỉnh sửa 2D">
+          <div className="edit2d-group">
+            <span className="edit2d-selection-pill">
+              {selectedIds.length > 0
+                ? `Đang chọn: ${selectedIds.length} đối tượng`
+                : 'Chưa chọn phôi (bấm chọn · Ctrl+Bấm · kéo quét khung)'}
+            </span>
+            {selectedIds.length > 0 && (
               <button
-                key={sp}
                 type="button"
-                className={`btn-speed ${simSpeed === sp ? 'btn-speed-active' : ''}`}
-                disabled={!sheet}
-                onClick={() => setSimSpeed(sp)}
+                className="btn-ghost btn-xs"
+                onClick={() => setSelectedIds([])}
               >
-                {sp}x
+                Bỏ chọn
               </button>
-            ))}
+            )}
           </div>
-          <label className="sim-rapid-toggle" htmlFor="toggle-rapid-arrows">
-            <input
-              id="toggle-rapid-arrows"
-              type="checkbox"
-              checked={showRapidArrows}
-              disabled={!sheet || showRemnantView}
-              onChange={(e) => setShowRapidArrows(e.target.checked)}
-            />
-            <span>Mũi tên không tải</span>
-          </label>
+
+          <div className="edit2d-group">
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              disabled={selectedIds.length === 0}
+              onClick={() => onRotateSelection?.(selectedIds, 90)}
+              title="Xoay ngược chiều kim đồng hồ 90° quanh tâm cụm chọn (bảo toàn cung tròn & cây lồng phôi)"
+            >
+              Xoay 90°
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              disabled={selectedIds.length === 0}
+              onClick={() => onRotateSelection?.(selectedIds, 180)}
+              title="Xoay 180° quanh tâm cụm chọn"
+            >
+              Xoay 180°
+            </button>
+            <div className="edit2d-angle-box">
+              <input
+                type="number"
+                className="edit2d-angle-input"
+                aria-label="Góc xoay tự do (độ)"
+                step="1"
+                value={freeAngleInput}
+                disabled={selectedIds.length === 0}
+                onChange={(e) => setFreeAngleInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleApplyFreeRotate();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                disabled={selectedIds.length === 0}
+                onClick={handleApplyFreeRotate}
+                title="Xoay theo góc tự do đã nhập (độ)"
+              >
+                Xoay góc
+              </button>
+            </div>
+          </div>
+
+          <div className="edit2d-group">
+            <button
+              type="button"
+              className="btn-danger-outline btn-xs"
+              disabled={selectedIds.length === 0}
+              onClick={() => {
+                const toDel = [...selectedIds];
+                setSelectedIds([]);
+                onDeleteSelection?.(toDel);
+              }}
+              title="Xóa chi tiết hoặc nét cắt lạ đang chọn (phím Delete)"
+            >
+              Xóa chọn
+            </button>
+            {strayCutIds.length > 0 && (
+              <button
+                type="button"
+                className="btn-danger-solid btn-xs"
+                onClick={() => {
+                  setSelectedIds([]);
+                  onDeleteAllStrayCuts?.();
+                }}
+                title="Xóa toàn bộ nét cắt lạ CAMduct nằm trong lòng chi tiết"
+              >
+                Xóa nét lạ ({strayCutIds.length})
+              </button>
+            )}
+          </div>
+
+          <div className="edit2d-group">
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={selectedPartIds.length === 0}
+              onClick={() => onBatchSetMicroJoint?.(selectedPartIds, true)}
+              title="Bật Gap giữ phôi cho tất cả chi tiết đang chọn"
+            >
+              Bật Gap
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={selectedPartIds.length === 0}
+              onClick={() => onBatchSetMicroJoint?.(selectedPartIds, false)}
+              title="Tắt Gap giữ phôi cho tất cả chi tiết đang chọn"
+            >
+              Tắt Gap
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={selectedPartIds.length === 0}
+              onClick={() => onBatchSetBridgeCut?.(selectedPartIds, true)}
+              title="Bật Cắt nối cầu cho các chi tiết đang chọn (phôi có Gap vẫn tự bỏ qua)"
+            >
+              Bật Nối cầu
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={selectedPartIds.length === 0}
+              onClick={() => onBatchSetBridgeCut?.(selectedPartIds, false)}
+              title="Tắt Cắt nối cầu cho các chi tiết đang chọn"
+            >
+              Tắt Nối cầu
+            </button>
+          </div>
+
+          <div className="edit2d-group">
+            <label className="edit2d-check" htmlFor="toggle-auto-shift-rip">
+              <input
+                id="toggle-auto-shift-rip"
+                type="checkbox"
+                checked={autoShiftRipCut}
+                onChange={(e) => onToggleAutoShiftRipCut?.(e.target.checked)}
+              />
+              <span>Tự đẩy cắt đứt</span>
+            </label>
+            {showUpdateRipCutBtn && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => onUpdateRipCutX?.(recommendedRipCutX)}
+                title="Cập nhật tọa độ X của đường cắt đứt cuối tấm cách biên phôi 4.0 mm"
+              >
+                {recommendedRipCutX < currentRipCutX
+                  ? `Thu gọn cắt đứt X${recommendedRipCutX.toFixed(1)}`
+                  : `Đẩy cắt đứt X${recommendedRipCutX.toFixed(1)}`}
+              </button>
+            )}
+          </div>
+
+          <div className="edit2d-group edit2d-group-right">
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={!canUndo}
+              onClick={onUndoGeometry}
+              title="Hoàn tác thao tác chỉnh sửa 2D gần nhất (Ctrl+Z)"
+            >
+              Hoàn tác{undoCount > 0 ? ` (${undoCount})` : ''}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={!canRedo}
+              onClick={onRedoGeometry}
+              title="Làm lại thao tác vừa hoàn tác (Ctrl+Y)"
+            >
+              Làm lại
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={!hasGeometryEdits}
+              onClick={() => {
+                setSelectedIds([]);
+                onResetGeometryToOriginal?.();
+              }}
+              title="Khôi phục lại toàn bộ vị trí & chi tiết về đúng bản gốc ban đầu"
+            >
+              Khôi phục bố trí gốc
+            </button>
+          </div>
         </div>
-      </div>
+      ) : (
+        /* Thanh điều khiển Mô phỏng đường cắt 2D */
+        <div className="sim-control-bar" aria-label="Điều khiển mô phỏng đường cắt">
+          <div className="sim-buttons">
+            <button
+              type="button"
+              className="btn-primary btn-sim"
+              disabled={!sheet || !timeline}
+              onClick={handleTogglePlay}
+            >
+              {isPlaying ? 'Tạm dừng' : 'Phát'}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-sim"
+              disabled={!sheet || !timeline}
+              onClick={handleRestart}
+            >
+              Chạy lại
+            </button>
+          </div>
+
+          <div className="sim-scrubber-group">
+            <input
+              type="range"
+              aria-label="Thanh tua mô phỏng đường cắt"
+              className="sim-scrubber"
+              min={0}
+              max={timeline?.totalLength || 1}
+              step={1}
+              value={Math.min(simDistance, timeline?.totalLength || 0)}
+              disabled={!sheet || !timeline}
+              onChange={handleScrub}
+            />
+            <span className="sim-percent">{progressPct}%</span>
+            <span
+              className={`sim-status-tag ${
+                simState?.currentKind === 'rapid'
+                  ? 'sim-status-rapid'
+                  : simState?.currentKind === 'cut' || simState?.currentKind === 'bridge'
+                    ? 'sim-status-cut'
+                    : ''
+              }`}
+            >
+              {statusText}
+            </span>
+          </div>
+
+          <div className="sim-speed-group">
+            <span className="sim-speed-label">Tốc độ:</span>
+            <div className="speed-pills" role="group" aria-label="Chọn tốc độ mô phỏng">
+              {SPEED_PRESETS.map((sp) => (
+                <button
+                  key={sp}
+                  type="button"
+                  className={`btn-speed ${simSpeed === sp ? 'btn-speed-active' : ''}`}
+                  disabled={!sheet}
+                  onClick={() => setSimSpeed(sp)}
+                >
+                  {sp}x
+                </button>
+              ))}
+            </div>
+            <label className="sim-rapid-toggle" htmlFor="toggle-rapid-arrows">
+              <input
+                id="toggle-rapid-arrows"
+                type="checkbox"
+                checked={showRapidArrows}
+                disabled={!sheet || showRemnantView}
+                onChange={(e) => setShowRapidArrows(e.target.checked)}
+              />
+              <span>Mũi tên không tải</span>
+            </label>
+          </div>
+        </div>
+      )}
 
       <div ref={containerRef} className="canvas-stage">
         <canvas
@@ -1956,8 +2749,24 @@ export function CadCanvasPanel({
             <p className="empty-title">Chưa chọn tấm cắt</p>
             <p className="empty-hint">
               Nạp tệp <code>.CNC</code> hoặc chọn nhanh <code>197.CNC</code> /{' '}
-              <code>16617.CNC</code> ở cột trái để xem bản vẽ 2D, so sánh Tối Ưu với Tệp gốc, giữ tôn thừa và mô phỏng đường cắt.
+              <code>16617.CNC</code> ở cột trái để xem bản vẽ 2D, chỉnh sửa 2D, so sánh Tối Ưu với Tệp gốc, giữ tôn thừa và mô phỏng đường cắt.
             </p>
+          </div>
+        )}
+
+        {/* Cảnh báo va chạm / vượt khổ trực quan theo thời gian thực khi Chỉnh sửa 2D */}
+        {edit2DActive && activeEditCollision?.hasViolation && (
+          <div className="edit2d-collision-banner" role="alert">
+            <strong>Cảnh báo va chạm / vượt khổ ({activeEditCollision.issues.length}):</strong>
+            <span>
+              {activeEditCollision.issues
+                .slice(0, 2)
+                .map((it) => it.message)
+                .join(' · ')}
+              {activeEditCollision.issues.length > 2
+                ? ` (+${activeEditCollision.issues.length - 2} cảnh báo khác)`
+                : ''}
+            </span>
           </div>
         )}
 
@@ -1983,6 +2792,17 @@ export function CadCanvasPanel({
               }}
             >
               {menuPartHasGap ? 'Tắt Gap giữ phôi' : 'Bật Gap giữ phôi'}
+            </button>
+            <button
+              type="button"
+              className="context-menu-item"
+              role="menuitem"
+              onClick={() => {
+                onTogglePartBridgeCut?.(contextMenu.part.id);
+                setContextMenu(null);
+              }}
+            >
+              {menuPartHasBridge ? 'Tắt Cắt nối cầu phôi này' : 'Bật Cắt nối cầu phôi này'}
             </button>
             <button
               type="button"
@@ -2078,6 +2898,21 @@ export function CadCanvasPanel({
                     onClick={() => onTogglePartMicroJoint?.(quickPart.id)}
                   >
                     {quickPartHasGap ? 'Tắt Gap' : 'Bật Gap giữ phôi'}
+                  </button>
+                </div>
+                <div className="quick-section-row">
+                  <span>
+                    Cắt nối cầu:{' '}
+                    <strong className={quickPartHasBridge ? 'text-ok' : 'text-muted'}>
+                      {quickPartHasBridge ? 'Cho phép nối cầu' : 'Đang tắt'}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    className={quickPartHasBridge ? 'btn-secondary btn-sm' : 'btn-primary btn-sm'}
+                    onClick={() => onTogglePartBridgeCut?.(quickPart.id)}
+                  >
+                    {quickPartHasBridge ? 'Tắt nối cầu' : 'Bật nối cầu'}
                   </button>
                 </div>
               </div>
@@ -2214,13 +3049,15 @@ export function CadCanvasPanel({
             : 'Chưa có dữ liệu'}
         </span>
         <span>
-          {activeEdgeForCursor
-            ? 'Đang kéo chỉnh cạnh khung tôn thừa (khóa an toàn ≥ 4 mm & không vượt khổ)'
-            : hoveredPartId
-              ? `Chi tiết #${hoveredPartId} — Đúp chuột mở chỉnh nhanh · Chuột phải mở menu`
-              : ripCutInfo
-                ? `Cắt đứt cuối tấm X${ripCutInfo.x.toFixed(1)}: Y${ripCutInfo.adjustedStartY.toFixed(1)} → Y${ripCutInfo.adjustedEndY.toFixed(1)}`
-                : 'Đường cắt đứt cuối tấm: —'}
+          {edit2DActive
+            ? 'Chỉnh sửa 2D: kéo phôi để dời · phím ↑↓←→ đẩy 1 mm (Shift: 10 mm) · giữ phím Cách/chuột giữa để kéo bản vẽ'
+            : activeEdgeForCursor
+              ? 'Đang kéo chỉnh cạnh khung tôn thừa (khóa an toàn ≥ 4 mm & không vượt khổ)'
+              : hoveredPartId
+                ? `Chi tiết #${hoveredPartId} — Đúp chuột mở chỉnh nhanh · Chuột phải mở menu`
+                : ripCutInfo
+                  ? `Cắt đứt cuối tấm X${ripCutInfo.x.toFixed(1)}: Y${ripCutInfo.adjustedStartY.toFixed(1)} → Y${ripCutInfo.adjustedEndY.toFixed(1)}`
+                  : 'Đường cắt đứt cuối tấm: —'}
         </span>
       </div>
     </section>

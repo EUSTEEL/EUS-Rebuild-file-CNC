@@ -1,4 +1,4 @@
-import { CNC_GUARDRAILS, REMNANT_MODES } from '../core/index.js';
+import { CNC_GUARDRAILS, REMNANT_MODES, getDeletableCamductStrayIds } from '../core/index.js';
 
 const COMPACT_MODE_LABELS = {
   original: 'Tệp gốc',
@@ -51,6 +51,12 @@ export function ParametersPanel({
   activeMicroJointCount,
   hasMicroJointOverrides,
   onResetMicroJointOverrides,
+  activeBridgePartCount = 0,
+  hasBridgeCutOverrides = false,
+  onResetBridgeCutOverrides,
+  hasGeometryEdits = false,
+  onResetGeometryToOriginal,
+  onDeleteAllStrayCuts,
   params,
   onOpenWorkshopSettings,
   sheetCount,
@@ -78,6 +84,7 @@ export function ParametersPanel({
     CNC_GUARDRAILS.HOLE_CUT_MODES[0];
   const dividerCount = validation?.dividers?.length ?? 0;
   const nestedCount = validation?.nestedParts?.length ?? 0;
+  const strayCutIds = validation && !isRebuiltSheet ? getDeletableCamductStrayIds(validation) : [];
 
   return (
     <aside className="panel panel-right" aria-label="Bảng thông số">
@@ -499,6 +506,26 @@ export function ParametersPanel({
               {params.skeletonBridgeMaxDistanceMm} mm · bỏ qua phôi có Gap)
             </span>
           </label>
+
+          {hasBridgeCutOverrides && sheet && !isRebuiltSheet && (
+            <div className="sub-param-box">
+              <div className="micro-joint-status">
+                <span>
+                  Tùy chỉnh Cắt nối cầu: <strong>{activeBridgePartCount} chi tiết</strong>
+                </span>
+                <button
+                  type="button"
+                  className="btn-link-inline"
+                  onClick={onResetBridgeCutOverrides}
+                >
+                  Đặt lại tự động
+                </button>
+              </div>
+              <p className="field-note">
+                Có thể bật/tắt Cắt nối cầu cho từng phôi bằng chuột phải hoặc chọn nhiều phôi trong Chỉnh sửa 2D.
+              </p>
+            </div>
+          )}
         </div>
 
         {/* 4. Thông số xưởng hiện hành */}
@@ -530,6 +557,21 @@ export function ParametersPanel({
             <p className="empty-hint">Chưa chọn tấm để kiểm tra.</p>
           ) : (
             <div className="summary-rows">
+              {hasGeometryEdits && !isRebuiltSheet && (
+                <div className="summary-row">
+                  <span>Bố trí 2D:</span>
+                  <div className="micro-joint-status">
+                    <strong className="text-accent">Đã chỉnh tay</strong>
+                    <button
+                      type="button"
+                      className="btn-link-inline"
+                      onClick={onResetGeometryToOriginal}
+                    >
+                      Khôi phục bố trí gốc
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="summary-row">
                 <span>Kiểm tra lỗi CAMduct:</span>
                 <strong
@@ -544,6 +586,18 @@ export function ParametersPanel({
                       : 'Sạch (0 lỗi)'}
                 </strong>
               </div>
+              {strayCutIds.length > 0 && !isRebuiltSheet && (
+                <div className="summary-row">
+                  <span>Dọn nét cắt lạ:</span>
+                  <button
+                    type="button"
+                    className="btn-danger-outline btn-xs"
+                    onClick={onDeleteAllStrayCuts}
+                  >
+                    Xóa nhanh {strayCutIds.length} nét cắt lạ
+                  </button>
+                </div>
+              )}
               <div className="summary-row">
                 <span>Trạng thái khổ Y:</span>
                 <strong
