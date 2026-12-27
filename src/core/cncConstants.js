@@ -148,6 +148,11 @@ export const CNC_GUARDRAILS = Object.freeze({
     TOP_STRIP_GAP_AVOID_MM: 30,
     TOP_STRIP_MAJORITY_COL_RATIO: 0.7,
   }),
+  /** Thông số mặc định cho chế độ Chỉnh sửa 2D trực tiếp (mm). */
+  EDIT_2D_DEFAULTS: Object.freeze({
+    /** Khe hở tối thiểu giữa các phôi khi kéo/xoay/kiểm tra va chạm Chỉnh sửa 2D (tránh báo đỏ oan tấm CAMduct xếp khe 2–3 mm). */
+    MIN_PART_GAP_MM: 2.0,
+  }),
 });
 
 /**

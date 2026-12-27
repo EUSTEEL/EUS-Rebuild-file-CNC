@@ -514,8 +514,11 @@ describe('geometryEditor — Lõi Chỉnh sửa 2D thuần JS (Đợt 4A)', () =
     };
   }
 
-  it('9. Va chạm cứng khe 4.0 mm: kéo vào phôi lân cận & vách lỗ Cấp 1 dừng khựng sát 4.0 mm không đè', () => {
-    // 9a. Hai phôi chữ nhật tách nhau 100 mm theo trục X -> kéo phôi #1 về phải 200 mm phải khựng cách #2 đúng 4.0 mm
+  it('9. Va chạm cứng khe 2.0 mm: kéo vào phôi lân cận & vách lỗ Cấp 1 dừng khựng sát 2.0 mm không đè, không báo đỏ oan khe 2–3 mm', () => {
+    expect(DEFAULT_MIN_PART_GAP_MM).toBe(2.0);
+    expect(CNC_GUARDRAILS.EDIT_2D_DEFAULTS.MIN_PART_GAP_MM).toBe(2.0);
+
+    // 9a. Hai phôi chữ nhật tách nhau 100 mm theo trục X -> kéo phôi #1 về phải 200 mm phải khựng cách #2 đúng 2.0 mm
     const prog = {
       header: ['G91', 'G21'],
       contours: [
@@ -537,13 +540,13 @@ describe('geometryEditor — Lõi Chỉnh sửa 2D thuần JS (Đợt 4A)', () =
     expect(res.isBlocked).toBe(true);
     expect(res.ghostDelta).toEqual({ x: 200, y: 0 });
     expect(res.violation?.hasViolation).toBe(true);
-    // Khoảng trống ban đầu = 250 - 150 = 100 mm -> tối đa được đi 96.0 mm (khe 4.0 mm)
-    expect(res.appliedDelta.x).toBeGreaterThanOrEqual(95.8);
-    expect(res.appliedDelta.x).toBeLessThanOrEqual(96.1);
+    // Khoảng trống ban đầu = 250 - 150 = 100 mm -> tối đa được đi 98.0 mm (khe 2.0 mm)
+    expect(res.appliedDelta.x).toBeGreaterThanOrEqual(97.8);
+    expect(res.appliedDelta.x).toBeLessThanOrEqual(98.1);
     expect(res.appliedDelta.y).toBe(0);
     expect(checkDragCollisions(ctx, res.appliedDelta.x, res.appliedDelta.y).hasViolation).toBe(false);
 
-    // 9b. Phôi lồng Cấp 2 (#5) nằm trong lỗ Cấp 1 (#6) trên 290.CNC: kéo mạnh sang phải khựng sát vách lỗ >= 4.0 mm
+    // 9b. Phôi lồng Cấp 2 (#5) nằm trong lỗ Cấp 1 (#6) trên 290.CNC: kéo mạnh sang phải khựng sát vách lỗ >= 2.0 mm
     const f290 = loadFixture('290.CNC');
     const p5 = f290.validation.parts.find((p) => p.id === 5);
     const h6 = f290.validation.holes.find((h) => h.id === 6);
@@ -558,8 +561,17 @@ describe('geometryEditor — Lõi Chỉnh sửa 2D thuần JS (Đợt 4A)', () =
       false,
     );
     const remainingGapToHoleRight = h6.bounds.maxX - (p5.bounds.maxX + res5.appliedDelta.x);
-    expect(remainingGapToHoleRight).toBeGreaterThanOrEqual(3.9);
-    expect(remainingGapToHoleRight).toBeLessThanOrEqual(4.2);
+    expect(remainingGapToHoleRight).toBeGreaterThanOrEqual(1.9);
+    expect(remainingGapToHoleRight).toBeLessThanOrEqual(2.2);
+
+    // 9c. Tấm CAMduct thật xếp khe 2.4 mm (197.CNC) không bị báo đỏ oan ở ngưỡng mặc định 2.0 mm
+    const f197 = loadFixture('197.CNC');
+    const static197 = checkEditCollisions(f197.parsed, {
+      validation: f197.validation,
+      maxY: 1200,
+      maxX: 6100,
+    });
+    expect(static197.collidingPartIds).toEqual([]);
   });
 
   it('10. Trượt dọc cạnh phôi & mép tôn (Y=0 / Y=maxY / X=0) và tôn trọng autoShiftRipCut', () => {
@@ -591,7 +603,7 @@ describe('geometryEditor — Lõi Chỉnh sửa 2D thuần JS (Đợt 4A)', () =
         .hasViolation,
     ).toBe(false);
 
-    // 10b. Kéo chéo đâm lên cạnh dưới phôi #2 (Y=350) -> Y khựng ở khe 4.0 mm (dy <= 96 mm), X trượt dọc cạnh sang +180 mm
+    // 10b. Kéo chéo đâm lên cạnh dưới phôi #2 (Y=350) -> Y khựng ở khe 2.0 mm (dy <= 98 mm), X trượt dọc cạnh sang +180 mm
     const slidePartEdge = resolveConstrainedTranslation(
       ctxNoShift,
       { x: 0, y: 0 },
@@ -599,17 +611,17 @@ describe('geometryEditor — Lõi Chỉnh sửa 2D thuần JS (Đợt 4A)', () =
     );
     expect(slidePartEdge.isBlocked).toBe(true);
     expect(slidePartEdge.appliedDelta.x).toBeCloseTo(180, 1);
-    expect(slidePartEdge.appliedDelta.y).toBeGreaterThanOrEqual(95.8);
-    expect(slidePartEdge.appliedDelta.y).toBeLessThanOrEqual(96.1);
+    expect(slidePartEdge.appliedDelta.y).toBeGreaterThanOrEqual(97.8);
+    expect(slidePartEdge.appliedDelta.y).toBeLessThanOrEqual(98.1);
     expect(
       checkDragCollisions(ctxNoShift, slidePartEdge.appliedDelta.x, slidePartEdge.appliedDelta.y)
         .hasViolation,
     ).toBe(false);
 
-    // 10c. autoShiftRipCut = false chặn trước X600 (tối đa maxX <= 596), autoShiftRipCut = true cho đi vượt X600 tới <= 6100
+    // 10c. autoShiftRipCut = false chặn trước X600 (tối đa maxX <= 598), autoShiftRipCut = true cho đi vượt X600 tới <= 6100
     const blockedRip = resolveConstrainedTranslation(ctxNoShift, { x: 0, y: 0 }, { x: 500, y: 0 });
     expect(blockedRip.isBlocked).toBe(true);
-    expect(200 + blockedRip.appliedDelta.x).toBeLessThanOrEqual(596.1);
+    expect(200 + blockedRip.appliedDelta.x).toBeLessThanOrEqual(598.1);
 
     const ctxAutoShift = buildCollisionContext(val, new Set([1]), {
       maxY: 1200,

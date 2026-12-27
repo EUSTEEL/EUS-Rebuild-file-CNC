@@ -360,6 +360,9 @@ export function App() {
   const [customRemnantRectsBySheet, setCustomRemnantRectsBySheet] = useState({});
   const [editHistoryBySheet, setEditHistoryBySheet] = useState({});
   const [isEdit2DMode, setIsEdit2DMode] = useState(false);
+  const [edit2DDraft, setEdit2DDraft] = useState(null);
+  const [showDraftRemnantRef, setShowDraftRemnantRef] = useState(true);
+  const [pendingEditExitAction, setPendingEditExitAction] = useState(null);
   const [autoShiftRipCut, setAutoShiftRipCut] = useState(true);
   const [selectedEditCount, setSelectedEditCount] = useState(0);
   const [editBlockedNotice, setEditBlockedNotice] = useState(null);
@@ -446,6 +449,8 @@ export function App() {
       setCustomRemnantRectsBySheet({});
       setEditHistoryBySheet({});
       setIsEdit2DMode(false);
+      setEdit2DDraft(null);
+      setPendingEditExitAction(null);
       setSelectedId(prepared[0].id);
       setErrorMsg(null);
       return;
@@ -508,6 +513,9 @@ export function App() {
       clearOverwritten(setEditHistoryBySheet);
     }
 
+    setIsEdit2DMode(false);
+    setEdit2DDraft(null);
+    setPendingEditExitAction(null);
     setSelectedId(prepared[0].id);
     setErrorMsg(null);
   };
@@ -651,6 +659,9 @@ export function App() {
     const remaining = rawSheets.filter((s) => s.id !== id);
     setRawSheets(remaining);
     if (selectedId === id) {
+      setIsEdit2DMode(false);
+      setEdit2DDraft(null);
+      setPendingEditExitAction(null);
       setSelectedId(remaining[0]?.id ?? null);
     }
     const cleanupSheetMap = (setter) => {
@@ -779,12 +790,40 @@ export function App() {
     customRemnantRectsBySheet,
   ]);
 
+  const selectedSheet = useMemo(
+    () => sheetsWithValidation.find((s) => s.id === selectedId) ?? null,
+    [sheetsWithValidation, selectedId],
+  );
+
+  const isDraftActive = Boolean(
+    isEdit2DMode &&
+      selectedSheet &&
+      !selectedSheet.isRebuiltFile &&
+      edit2DDraft &&
+      edit2DDraft.sheetId === selectedSheet.id,
+  );
+
+  const hasUnsavedEdit2DChanges = useMemo(
+    () => (isDraftActive ? hasProgramGeometryChanged(selectedSheet.parsed, edit2DDraft.parsed) : false),
+    [isDraftActive, selectedSheet, edit2DDraft],
+  );
+
+  // Tự động tắt Chỉnh sửa 2D nếu chuyển sang tệp chỉ xem (*_Rebuild.CNC) hoặc không có tấm chọn
+  useEffect(() => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) {
+      setIsEdit2DMode(false);
+      setEdit2DDraft(null);
+      setPendingEditExitAction(null);
+    }
+  }, [selectedSheet]);
+
   // Điều hướng phím mũi tên Danh sách tấm (↓/→ tấm kế, ↑/← tấm trước)
   // Khi đang bật Chỉnh sửa 2D và có phôi đang chọn, nhường phím mũi tên cho đẩy tinh phôi
   useEffect(() => {
     if (
       isSettingsOpen ||
       confirmOverwriteOpen ||
+      pendingEditExitAction ||
       sheetsWithValidation.length <= 1 ||
       (isEdit2DMode && selectedEditCount > 0)
     ) {
@@ -815,7 +854,14 @@ export function App() {
         : Math.max(0, curIdx - 1);
       if (nextIdx !== curIdx) {
         e.preventDefault();
-        setSelectedId(sheetsWithValidation[nextIdx].id);
+        const nextSheetId = sheetsWithValidation[nextIdx].id;
+        if (isDraftActive && hasUnsavedEdit2DChanges) {
+          setPendingEditExitAction({ type: 'selectSheet', nextSheetId });
+        } else {
+          setIsEdit2DMode(false);
+          setEdit2DDraft(null);
+          setSelectedId(nextSheetId);
+        }
       }
     };
 
@@ -824,23 +870,14 @@ export function App() {
   }, [
     isSettingsOpen,
     confirmOverwriteOpen,
+    pendingEditExitAction,
     sheetsWithValidation,
     selectedId,
     isEdit2DMode,
     selectedEditCount,
+    isDraftActive,
+    hasUnsavedEdit2DChanges,
   ]);
-
-  const selectedSheet = useMemo(
-    () => sheetsWithValidation.find((s) => s.id === selectedId) ?? null,
-    [sheetsWithValidation, selectedId],
-  );
-
-  // Tự động tắt Chỉnh sửa 2D nếu chuyển sang tệp chỉ xem (*_Rebuild.CNC) hoặc không có tấm chọn
-  useEffect(() => {
-    if (!selectedSheet || selectedSheet.isRebuiltFile) {
-      setIsEdit2DMode(false);
-    }
-  }, [selectedSheet]);
 
   const activeConfig = useMemo(() => {
     if (!selectedSheet) {
@@ -1005,6 +1042,107 @@ export function App() {
     [selectedSheet?.isRebuiltFile, activePlan, comparison],
   );
 
+  // Dữ liệu bản nháp 60 FPS cho chế độ Chỉnh sửa 2D (tự tính lại lớp tham chiếu Tôn thừa & Xẻ khung chữ L sau mỗi lần thả chuột/xoay/xóa)
+  const draftValidation = useMemo(() => {
+    if (!isDraftActive || !edit2DDraft?.parsed) return null;
+    return validateSheet(edit2DDraft.parsed, {
+      maxY: params.maxY,
+      maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+      excludeRipCutFromYCheck: true,
+    });
+  }, [isDraftActive, edit2DDraft?.parsed, params.maxY]);
+
+  const draftAdjustedResult = useMemo(() => {
+    if (!isDraftActive || !edit2DDraft?.parsed) return null;
+    return adjustRipCut(edit2DDraft.parsed, {
+      actualSheetWidthMm: params.actualSheetWidthMm,
+      edgeSeekOffsetY: params.edgeSeekOffsetY,
+      overcutMm: params.overcutMm,
+      clampYToZero: params.clampYToZero,
+    });
+  }, [
+    isDraftActive,
+    edit2DDraft?.parsed,
+    params.actualSheetWidthMm,
+    params.edgeSeekOffsetY,
+    params.overcutMm,
+    params.clampYToZero,
+  ]);
+
+  const draftRemnantPlan = useMemo(() => {
+    if (!isDraftActive || !showDraftRemnantRef || !draftAdjustedResult) return null;
+    if (activeConfig.remnantMode === REMNANT_MODES.OFF) return null;
+    if (!hasUnsavedEdit2DChanges && effectiveRemnantPlan) {
+      return effectiveRemnantPlan;
+    }
+    return computeRemnantPlan(
+      draftAdjustedResult.program,
+      buildRemnantOptions(params, activeConfig.remnantMode, null),
+    );
+  }, [
+    isDraftActive,
+    showDraftRemnantRef,
+    draftAdjustedResult,
+    activeConfig.remnantMode,
+    hasUnsavedEdit2DChanges,
+    effectiveRemnantPlan,
+    params,
+  ]);
+
+  const canvasSheet = useMemo(() => {
+    if (!isDraftActive || !selectedSheet || !draftValidation) return selectedSheet;
+    return {
+      ...selectedSheet,
+      parsed: edit2DDraft.parsed,
+      validation: draftValidation,
+      hasGeometryEdits: hasProgramGeometryChanged(selectedSheet.originalParsed, edit2DDraft.parsed),
+    };
+  }, [isDraftActive, selectedSheet, edit2DDraft, draftValidation]);
+
+  const canvasValidation = isDraftActive ? draftValidation : selectedSheet?.validation ?? null;
+  const canvasRipCutInfo = isDraftActive
+    ? draftAdjustedResult?.ripCutInfo ?? null
+    : adjustedResult?.ripCutInfo ?? null;
+  const canvasRemnantPlan = isDraftActive
+    ? showDraftRemnantRef
+      ? draftRemnantPlan
+      : null
+    : effectiveRemnantPlan;
+
+  const canvasActiveMicroJointIds = useMemo(() => {
+    if (!isDraftActive || !draftValidation) return activeMicroJointIds;
+    return resolveActiveMicroJointIds(draftValidation, {
+      microJointEnabled: activeConfig.microJointEnabled,
+      smallPartMaxXMm: params.smallPartMaxXMm,
+      smallPartBothMaxMm: params.smallPartBothLtMm,
+      microJointOverrides: currentSheetOverrides,
+    });
+  }, [
+    isDraftActive,
+    draftValidation,
+    activeMicroJointIds,
+    activeConfig.microJointEnabled,
+    params.smallPartMaxXMm,
+    params.smallPartBothLtMm,
+    currentSheetOverrides,
+  ]);
+
+  const canvasActiveBridgePartIds = useMemo(() => {
+    if (!isDraftActive || !draftValidation) return activeBridgePartIds;
+    return resolveActiveBridgePartIds(draftValidation, {
+      bridgeCutEnabled: activeConfig.bridgeCutEnabled,
+      bridgeCutOverrides: currentBridgeOverrides,
+    });
+  }, [
+    isDraftActive,
+    draftValidation,
+    activeBridgePartIds,
+    activeConfig.bridgeCutEnabled,
+    currentBridgeOverrides,
+  ]);
+
+  const activeEditHistory = isDraftActive ? edit2DDraft.history : currentEditHistory;
+
   const activeModeLabel = useMemo(() => {
     if (!comparison) return null;
     if (selectedSheet?.isRebuiltFile) return 'Đã tối ưu (chỉ xem)';
@@ -1142,6 +1280,95 @@ export function App() {
     handleUpdateActiveSheetConfig({});
   };
 
+  const applyDraftGeometryChange = (
+    nextProgram,
+    label,
+    { affectedPartIds = [], deletedContourIds = [] } = {},
+  ) => {
+    if (!nextProgram) return;
+    setEdit2DDraft((prev) => {
+      if (!prev) return prev;
+      const prevSnapshot = cloneProgram(prev.parsed);
+      const nextPast = [...prev.history.past, { program: prevSnapshot, label }];
+      const mergedAffected = Array.from(
+        new Set([...(prev.affectedPartIds || []), ...affectedPartIds]),
+      );
+      const mergedDeleted = Array.from(
+        new Set([...(prev.deletedContourIds || []), ...deletedContourIds]),
+      );
+      return {
+        ...prev,
+        parsed: nextProgram,
+        history: {
+          past: nextPast.length > 50 ? nextPast.slice(nextPast.length - 50) : nextPast,
+          future: [],
+        },
+        affectedPartIds: mergedAffected,
+        deletedContourIds: mergedDeleted,
+      };
+    });
+  };
+
+  const handleToggleEdit2DMode = (nextActive) => {
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    if (nextActive) {
+      setEdit2DDraft({
+        sheetId: selectedSheet.id,
+        parsed: cloneProgram(selectedSheet.parsed),
+        history: { past: [], future: [] },
+        affectedPartIds: [],
+        deletedContourIds: [],
+      });
+      setPendingEditExitAction(null);
+      setIsEdit2DMode(true);
+      return;
+    }
+    if (isDraftActive && hasUnsavedEdit2DChanges) {
+      setPendingEditExitAction({ type: 'exit' });
+      return;
+    }
+    setIsEdit2DMode(false);
+    setEdit2DDraft(null);
+    setPendingEditExitAction(null);
+  };
+
+  const handleSelectSheetSafe = (nextSheetId) => {
+    if (nextSheetId === selectedId) return;
+    if (isDraftActive && hasUnsavedEdit2DChanges) {
+      setPendingEditExitAction({ type: 'selectSheet', nextSheetId });
+      return;
+    }
+    setIsEdit2DMode(false);
+    setEdit2DDraft(null);
+    setPendingEditExitAction(null);
+    setSelectedId(nextSheetId);
+  };
+
+  const handleSaveEdit2DDraft = ({ nextSheetId = null } = {}) => {
+    if (isDraftActive && selectedSheet && hasUnsavedEdit2DChanges) {
+      commitGeometryChange(cloneProgram(edit2DDraft.parsed), 'Lưu chỉnh sửa 2D', {
+        affectedPartIds: edit2DDraft.affectedPartIds || [],
+        deletedContourIds: edit2DDraft.deletedContourIds || [],
+      });
+      setNoticeMsg(`Đã lưu chỉnh sửa 2D cho "${selectedSheet.name}" và tính lại đường cắt.`);
+    }
+    setEdit2DDraft(null);
+    setPendingEditExitAction(null);
+    setIsEdit2DMode(false);
+    if (nextSheetId) {
+      setSelectedId(nextSheetId);
+    }
+  };
+
+  const handleDiscardEdit2DDraft = ({ nextSheetId = null } = {}) => {
+    setEdit2DDraft(null);
+    setPendingEditExitAction(null);
+    setIsEdit2DMode(false);
+    if (nextSheetId) {
+      setSelectedId(nextSheetId);
+    }
+  };
+
   useEffect(() => {
     setEditBlockedNotice(null);
   }, [selectedId, isEdit2DMode]);
@@ -1154,10 +1381,14 @@ export function App() {
 
   const handleTranslateSelection = (selectedIds, dx, dy, options = {}) => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
-    const subtreeIds = collectSubtreeContourIds(selectedSheet.validation, selectedIds);
+    const workingParsed = isDraftActive ? edit2DDraft.parsed : selectedSheet.parsed;
+    const workingValidation = isDraftActive ? draftValidation : selectedSheet.validation;
+    if (!workingParsed || !workingValidation) return;
+
+    const subtreeIds = collectSubtreeContourIds(workingValidation, selectedIds);
     if (subtreeIds.size === 0) return;
 
-    const collisionCtx = buildCollisionContext(selectedSheet.validation, subtreeIds, {
+    const collisionCtx = buildCollisionContext(workingValidation, subtreeIds, {
       maxY: params.maxY,
       maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
       minGapMm: DEFAULT_MIN_PART_GAP_MM,
@@ -1203,8 +1434,8 @@ export function App() {
     }
 
     const res = translateProgramContours(
-      selectedSheet.parsed,
-      selectedSheet.validation,
+      workingParsed,
+      workingValidation,
       selectedIds,
       effDx,
       effDy,
@@ -1215,23 +1446,33 @@ export function App() {
     if (autoShiftRipCut) {
       const ripShift = applyAutoShiftRipCutIfNeeded(
         finalProgram,
-        selectedSheet.validation?.ripCut?.id ?? null,
+        workingValidation?.ripCut?.id ?? null,
       );
       finalProgram = ripShift.program;
     }
 
-    commitGeometryChange(finalProgram, 'Di chuyển chi tiết', {
-      affectedPartIds: res.movedContourIds,
-    });
+    if (isDraftActive) {
+      applyDraftGeometryChange(finalProgram, 'Di chuyển chi tiết', {
+        affectedPartIds: res.movedContourIds,
+      });
+    } else {
+      commitGeometryChange(finalProgram, 'Di chuyển chi tiết', {
+        affectedPartIds: res.movedContourIds,
+      });
+    }
   };
 
   const handleRotateSelection = (selectedIds, angleDeg, options = {}) => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
-    const subtreeIds = collectSubtreeContourIds(selectedSheet.validation, selectedIds);
+    const workingParsed = isDraftActive ? edit2DDraft.parsed : selectedSheet.parsed;
+    const workingValidation = isDraftActive ? draftValidation : selectedSheet.validation;
+    if (!workingParsed || !workingValidation) return;
+
+    const subtreeIds = collectSubtreeContourIds(workingValidation, selectedIds);
     if (subtreeIds.size === 0) return;
 
-    const pivot = options.pivot ?? computeSelectionPivot(selectedSheet.parsed, subtreeIds);
-    const collisionCtx = buildCollisionContext(selectedSheet.validation, subtreeIds, {
+    const pivot = options.pivot ?? computeSelectionPivot(workingParsed, subtreeIds);
+    const collisionCtx = buildCollisionContext(workingValidation, subtreeIds, {
       maxY: params.maxY,
       maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
       minGapMm: DEFAULT_MIN_PART_GAP_MM,
@@ -1250,8 +1491,8 @@ export function App() {
 
     setEditBlockedNotice(null);
     const res = rotateProgramContours(
-      selectedSheet.parsed,
-      selectedSheet.validation,
+      workingParsed,
+      workingValidation,
       selectedIds,
       angleDeg,
       { pivot },
@@ -1262,56 +1503,100 @@ export function App() {
     if (autoShiftRipCut) {
       const ripShift = applyAutoShiftRipCutIfNeeded(
         finalProgram,
-        selectedSheet.validation?.ripCut?.id ?? null,
+        workingValidation?.ripCut?.id ?? null,
       );
       finalProgram = ripShift.program;
     }
 
-    commitGeometryChange(finalProgram, `Xoay ${angleDeg}°`, {
-      affectedPartIds: res.rotatedContourIds,
-    });
+    if (isDraftActive) {
+      applyDraftGeometryChange(finalProgram, `Xoay ${angleDeg}°`, {
+        affectedPartIds: res.rotatedContourIds,
+      });
+    } else {
+      commitGeometryChange(finalProgram, `Xoay ${angleDeg}°`, {
+        affectedPartIds: res.rotatedContourIds,
+      });
+    }
   };
 
   const handleDeleteSelection = (targetIds) => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
-    const res = deleteProgramContours(
-      selectedSheet.parsed,
-      selectedSheet.validation,
-      targetIds,
-    );
+    const workingParsed = isDraftActive ? edit2DDraft.parsed : selectedSheet.parsed;
+    const workingValidation = isDraftActive ? draftValidation : selectedSheet.validation;
+    if (!workingParsed || !workingValidation) return;
+
+    const res = deleteProgramContours(workingParsed, workingValidation, targetIds);
     if (!res.deletedContourIds.length) return;
-    commitGeometryChange(res.program, 'Xóa đối tượng', {
-      deletedContourIds: res.deletedContourIds,
-    });
+    if (isDraftActive) {
+      applyDraftGeometryChange(res.program, 'Xóa đối tượng', {
+        deletedContourIds: res.deletedContourIds,
+      });
+    } else {
+      commitGeometryChange(res.program, 'Xóa đối tượng', {
+        deletedContourIds: res.deletedContourIds,
+      });
+    }
   };
 
   const handleDeleteAllStrayCuts = () => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
-    const strayIds = getDeletableCamductStrayIds(selectedSheet.validation);
+    const workingParsed = isDraftActive ? edit2DDraft.parsed : selectedSheet.parsed;
+    const workingValidation = isDraftActive ? draftValidation : selectedSheet.validation;
+    if (!workingParsed || !workingValidation) return;
+
+    const strayIds = getDeletableCamductStrayIds(workingValidation);
     if (!strayIds.length) return;
-    const res = deleteProgramContours(
-      selectedSheet.parsed,
-      selectedSheet.validation,
-      strayIds,
-      { includeDescendants: false },
-    );
-    if (!res.deletedContourIds.length) return;
-    commitGeometryChange(res.program, 'Xóa nét cắt lạ CAMduct', {
-      deletedContourIds: res.deletedContourIds,
+    const res = deleteProgramContours(workingParsed, workingValidation, strayIds, {
+      includeDescendants: false,
     });
+    if (!res.deletedContourIds.length) return;
+    if (isDraftActive) {
+      applyDraftGeometryChange(res.program, 'Xóa nét cắt lạ CAMduct', {
+        deletedContourIds: res.deletedContourIds,
+      });
+    } else {
+      commitGeometryChange(res.program, 'Xóa nét cắt lạ CAMduct', {
+        deletedContourIds: res.deletedContourIds,
+      });
+    }
   };
 
   const handleUpdateRipCutX = (newX) => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
-    const res = updateRipCutX(selectedSheet.parsed, newX, {
-      ripCutId: selectedSheet.validation?.ripCut?.id ?? null,
+    const workingParsed = isDraftActive ? edit2DDraft.parsed : selectedSheet.parsed;
+    const workingValidation = isDraftActive ? draftValidation : selectedSheet.validation;
+    if (!workingParsed || !workingValidation) return;
+
+    const res = updateRipCutX(workingParsed, newX, {
+      ripCutId: workingValidation?.ripCut?.id ?? null,
     });
     if (!res.updated) return;
-    commitGeometryChange(res.program, `Cập nhật cắt đứt X${res.x.toFixed(1)}`);
+    if (isDraftActive) {
+      applyDraftGeometryChange(res.program, `Cập nhật cắt đứt X${res.x.toFixed(1)}`);
+    } else {
+      commitGeometryChange(res.program, `Cập nhật cắt đứt X${res.x.toFixed(1)}`);
+    }
   };
 
   const handleUndoGeometry = () => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    if (isDraftActive) {
+      setEdit2DDraft((prev) => {
+        if (!prev?.history?.past?.length) return prev;
+        const prevEntry = prev.history.past[prev.history.past.length - 1];
+        const currentSnapshot = cloneProgram(prev.parsed);
+        return {
+          ...prev,
+          parsed: cloneProgram(prevEntry.program),
+          history: {
+            past: prev.history.past.slice(0, -1),
+            future: [{ program: currentSnapshot, label: prevEntry.label }, ...prev.history.future],
+          },
+        };
+      });
+      return;
+    }
+
     const sheetId = selectedSheet.id;
     const hist = editHistoryBySheet[sheetId];
     if (!hist?.past?.length) return;
@@ -1344,6 +1629,23 @@ export function App() {
 
   const handleRedoGeometry = () => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    if (isDraftActive) {
+      setEdit2DDraft((prev) => {
+        if (!prev?.history?.future?.length) return prev;
+        const nextEntry = prev.history.future[0];
+        const currentSnapshot = cloneProgram(prev.parsed);
+        return {
+          ...prev,
+          parsed: cloneProgram(nextEntry.program),
+          history: {
+            past: [...prev.history.past, { program: currentSnapshot, label: nextEntry.label }],
+            future: prev.history.future.slice(1),
+          },
+        };
+      });
+      return;
+    }
+
     const sheetId = selectedSheet.id;
     const hist = editHistoryBySheet[sheetId];
     if (!hist?.future?.length) return;
@@ -1376,15 +1678,31 @@ export function App() {
 
   const handleResetGeometryToOriginal = () => {
     if (!selectedSheet || selectedSheet.isRebuiltFile || !selectedSheet.originalParsed) return;
-    if (!hasProgramGeometryChanged(selectedSheet.originalParsed, selectedSheet.parsed)) return;
-    commitGeometryChange(cloneProgram(selectedSheet.originalParsed), 'Khôi phục bố trí gốc', {
-      affectedPartIds: (selectedSheet.validation?.parts || []).map((p) => p.id),
-    });
+    const workingParsed = isDraftActive ? edit2DDraft.parsed : selectedSheet.parsed;
+    const workingValidation = isDraftActive ? draftValidation : selectedSheet.validation;
+    if (!hasProgramGeometryChanged(selectedSheet.originalParsed, workingParsed)) return;
+    const allPartIds = (workingValidation?.parts || []).map((p) => p.id);
+    if (isDraftActive) {
+      applyDraftGeometryChange(cloneProgram(selectedSheet.originalParsed), 'Khôi phục bố trí gốc', {
+        affectedPartIds: allPartIds,
+      });
+    } else {
+      commitGeometryChange(cloneProgram(selectedSheet.originalParsed), 'Khôi phục bố trí gốc', {
+        affectedPartIds: allPartIds,
+      });
+    }
   };
 
-  // Phím tắt Hoàn tác (Ctrl+Z) & Làm lại (Ctrl+Y / Ctrl+Shift+Z) trong chế độ Chỉnh sửa 2D
+  // Phím tắt Hoàn tác (Ctrl+Z), Làm lại (Ctrl+Y / Ctrl+Shift+Z) & Lưu chỉnh sửa (Ctrl+S) trong chế độ Chỉnh sửa 2D
   useEffect(() => {
-    if (!isEdit2DMode || !selectedSheet || selectedSheet.isRebuiltFile || isSettingsOpen || confirmOverwriteOpen) {
+    if (
+      !isEdit2DMode ||
+      !selectedSheet ||
+      selectedSheet.isRebuiltFile ||
+      isSettingsOpen ||
+      confirmOverwriteOpen ||
+      pendingEditExitAction
+    ) {
       return undefined;
     }
     const onUndoRedoKey = (e) => {
@@ -1406,6 +1724,9 @@ export function App() {
       } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
         e.preventDefault();
         handleRedoGeometry();
+      } else if (key === 's') {
+        e.preventDefault();
+        handleSaveEdit2DDraft();
       }
     };
     window.addEventListener('keydown', onUndoRedoKey);
@@ -1875,7 +2196,7 @@ export function App() {
           onOpenDirectory={handleOpenDirectory}
           onViewRebuiltFiles={handleViewRebuiltFiles}
           onOverwriteDirectory={handleRequestOverwriteDirectory}
-          onSelectSheet={setSelectedId}
+          onSelectSheet={handleSelectSheetSafe}
           onRemoveSheet={handleRemoveSheet}
           onUploadFiles={handleUploadFiles}
           onLoadSample={handleLoadSample}
@@ -1883,25 +2204,30 @@ export function App() {
           loadingSample={loadingSample}
         />
         <CadCanvasPanel
-          sheet={selectedSheet}
-          validation={selectedSheet?.validation ?? null}
-          ripCutInfo={adjustedResult?.ripCutInfo ?? null}
+          sheet={canvasSheet}
+          validation={canvasValidation}
+          ripCutInfo={canvasRipCutInfo}
           activeProgram={activePlan?.program ?? null}
           activeModeLabel={activeModeLabel}
           microJoints={activePlan?.microJoints ?? []}
           bridges={activePlan?.bridges ?? []}
-          remnantPlan={effectiveRemnantPlan}
-          activeMicroJointIds={activeMicroJointIds}
-          activeBridgePartIds={activeBridgePartIds}
+          remnantPlan={canvasRemnantPlan}
+          activeMicroJointIds={canvasActiveMicroJointIds}
+          activeBridgePartIds={canvasActiveBridgePartIds}
           customStartPoints={currentCustomStarts}
           isEdit2DMode={isEdit2DMode}
-          onToggleEdit2DMode={setIsEdit2DMode}
+          onToggleEdit2DMode={handleToggleEdit2DMode}
+          hasUnsavedEdit2DChanges={hasUnsavedEdit2DChanges}
+          onSaveEdit2DDraft={() => handleSaveEdit2DDraft()}
+          showDraftRemnantRef={showDraftRemnantRef}
+          onToggleDraftRemnantRef={setShowDraftRemnantRef}
+          sheetRemnantMode={activeConfig.remnantMode}
           autoShiftRipCut={autoShiftRipCut}
           onToggleAutoShiftRipCut={setAutoShiftRipCut}
-          canUndo={currentEditHistory.past.length > 0}
-          canRedo={currentEditHistory.future.length > 0}
-          undoCount={currentEditHistory.past.length}
-          hasGeometryEdits={Boolean(selectedSheet?.hasGeometryEdits)}
+          canUndo={activeEditHistory.past.length > 0}
+          canRedo={activeEditHistory.future.length > 0}
+          undoCount={activeEditHistory.past.length}
+          hasGeometryEdits={Boolean(canvasSheet?.hasGeometryEdits)}
           editBlockedNotice={editBlockedNotice}
           onDismissEditBlockedNotice={() => setEditBlockedNotice(null)}
           onSelectionCountChange={setSelectedEditCount}
@@ -1968,6 +2294,86 @@ export function App() {
         onPickBackupRootDirectory={handlePickBackupRootDirectory}
         onClearBackupRootDirectory={handleClearBackupRootDirectory}
       />
+
+      {pendingEditExitAction && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-exit-edit2d-title"
+          onClick={() => setPendingEditExitAction(null)}
+        >
+          <div className="confirm-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="workshop-modal-header">
+              <div>
+                <h2 id="confirm-exit-edit2d-title">Chưa lưu thay đổi Chỉnh sửa 2D</h2>
+                <p className="modal-subtitle">Tấm đang chỉnh: {selectedSheet?.name}</p>
+              </div>
+              <button
+                type="button"
+                className="btn-icon-remove"
+                aria-label="Ở lại Chỉnh sửa 2D"
+                onClick={() => setPendingEditExitAction(null)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="confirm-modal-body">
+              <p>
+                Tấm <strong>{selectedSheet?.name}</strong> đang có thay đổi bố trí 2D chưa lưu. Bạn
+                muốn lưu lại trước khi{' '}
+                {pendingEditExitAction.type === 'selectSheet'
+                  ? 'chuyển sang tấm khác'
+                  : 'thoát về chế độ xem mô phỏng'}
+                ?
+              </p>
+              <p className="confirm-modal-note">
+                Chọn <strong>Lưu chỉnh sửa</strong> để chốt bố trí mới và tự tính lại toàn bộ đường
+                cắt, hoặc <strong>Bỏ thay đổi</strong> để giữ nguyên bố trí trước đó.
+              </p>
+            </div>
+            <div className="workshop-modal-footer">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setPendingEditExitAction(null)}
+              >
+                Ở lại
+              </button>
+              <div className="modal-footer-right">
+                <button
+                  type="button"
+                  className="btn-danger-outline btn-modal-action"
+                  onClick={() =>
+                    handleDiscardEdit2DDraft({
+                      nextSheetId:
+                        pendingEditExitAction.type === 'selectSheet'
+                          ? pendingEditExitAction.nextSheetId
+                          : null,
+                    })
+                  }
+                >
+                  Bỏ thay đổi
+                </button>
+                <button
+                  type="button"
+                  className="btn-save-edit2d btn-modal-action"
+                  onClick={() =>
+                    handleSaveEdit2DDraft({
+                      nextSheetId:
+                        pendingEditExitAction.type === 'selectSheet'
+                          ? pendingEditExitAction.nextSheetId
+                          : null,
+                    })
+                  }
+                >
+                  Lưu chỉnh sửa
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {confirmOverwriteOpen && (
         <div
