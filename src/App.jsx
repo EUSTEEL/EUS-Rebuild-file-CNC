@@ -1,14 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CNC_GUARDRAILS,
+  DEFAULT_MIN_PART_GAP_MM,
   OPTIMIZE_MODES,
   REMNANT_MODES,
   adjustRipCut,
   applyAutoShiftRipCutIfNeeded,
   autoPilotOptimizeSheet,
+  buildCollisionContext,
+  checkDragCollisions,
+  checkRotateCollisions,
   cloneProgram,
+  collectSubtreeContourIds,
   compareCuttingModes,
   computeRemnantPlan,
+  computeSelectionPivot,
   computeTier1RemnantPlan,
   deleteProgramContours,
   detectSmallPartIds,
@@ -19,6 +25,7 @@ import {
   parseSeYoungCnc,
   resolveActiveBridgePartIds,
   resolveActiveMicroJointIds,
+  resolveConstrainedTranslation,
   rotateProgramContours,
   scheduleSynchronizedCycle,
   translateProgramContours,
@@ -355,6 +362,7 @@ export function App() {
   const [isEdit2DMode, setIsEdit2DMode] = useState(false);
   const [autoShiftRipCut, setAutoShiftRipCut] = useState(true);
   const [selectedEditCount, setSelectedEditCount] = useState(0);
+  const [editBlockedNotice, setEditBlockedNotice] = useState(null);
   const [loadingSample, setLoadingSample] = useState(null);
   const [isExportingBatch, setIsExportingBatch] = useState(false);
   const [isOpeningDir, setIsOpeningDir] = useState(false);
@@ -1134,14 +1142,72 @@ export function App() {
     handleUpdateActiveSheetConfig({});
   };
 
-  const handleTranslateSelection = (selectedIds, dx, dy) => {
+  useEffect(() => {
+    setEditBlockedNotice(null);
+  }, [selectedId, isEdit2DMode]);
+
+  useEffect(() => {
+    if (!editBlockedNotice) return undefined;
+    const t = window.setTimeout(() => setEditBlockedNotice(null), 4200);
+    return () => window.clearTimeout(t);
+  }, [editBlockedNotice]);
+
+  const handleTranslateSelection = (selectedIds, dx, dy, options = {}) => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const subtreeIds = collectSubtreeContourIds(selectedSheet.validation, selectedIds);
+    if (subtreeIds.size === 0) return;
+
+    const collisionCtx = buildCollisionContext(selectedSheet.validation, subtreeIds, {
+      maxY: params.maxY,
+      maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+      minGapMm: DEFAULT_MIN_PART_GAP_MM,
+      autoShiftRipCut,
+    });
+
+    let effDx = dx;
+    let effDy = dy;
+
+    if (options.fromKeyboard) {
+      const constrained = resolveConstrainedTranslation(
+        collisionCtx,
+        { x: 0, y: 0 },
+        { x: dx, y: dy },
+      );
+      effDx = constrained.appliedDelta.x;
+      effDy = constrained.appliedDelta.y;
+      if (Math.abs(effDx) < 0.05 && Math.abs(effDy) < 0.05) {
+        const reason =
+          constrained.violation?.issues?.[0]?.message ||
+          `Vi phạm khe hở ${DEFAULT_MIN_PART_GAP_MM.toFixed(1)} mm hoặc vượt khổ tôn.`;
+        setEditBlockedNotice(`Không thể dịch chuyển: ${reason}`);
+        return;
+      }
+      if (constrained.isBlocked) {
+        const reason =
+          constrained.violation?.issues?.[0]?.message ||
+          `Đã giữ khe tối thiểu ${DEFAULT_MIN_PART_GAP_MM.toFixed(1)} mm.`;
+        setEditBlockedNotice(`Đã khựng sát giới hạn: ${reason}`);
+      } else {
+        setEditBlockedNotice(null);
+      }
+    } else {
+      const check = checkDragCollisions(collisionCtx, effDx, effDy);
+      if (check.hasViolation) {
+        const reason =
+          check.issues?.[0]?.message ||
+          `Vi phạm khe hở ${DEFAULT_MIN_PART_GAP_MM.toFixed(1)} mm hoặc vượt khổ tôn.`;
+        setEditBlockedNotice(`Không thể đặt phôi tại vị trí này: ${reason}`);
+        return;
+      }
+      setEditBlockedNotice(null);
+    }
+
     const res = translateProgramContours(
       selectedSheet.parsed,
       selectedSheet.validation,
       selectedIds,
-      dx,
-      dy,
+      effDx,
+      effDy,
     );
     if (!res.movedContourIds.length) return;
 
@@ -1159,13 +1225,36 @@ export function App() {
     });
   };
 
-  const handleRotateSelection = (selectedIds, angleDeg) => {
+  const handleRotateSelection = (selectedIds, angleDeg, options = {}) => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const subtreeIds = collectSubtreeContourIds(selectedSheet.validation, selectedIds);
+    if (subtreeIds.size === 0) return;
+
+    const pivot = options.pivot ?? computeSelectionPivot(selectedSheet.parsed, subtreeIds);
+    const collisionCtx = buildCollisionContext(selectedSheet.validation, subtreeIds, {
+      maxY: params.maxY,
+      maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+      minGapMm: DEFAULT_MIN_PART_GAP_MM,
+      autoShiftRipCut,
+      pivot,
+    });
+
+    const rotCheck = checkRotateCollisions(collisionCtx, angleDeg, pivot);
+    if (rotCheck.hasViolation) {
+      const reason =
+        rotCheck.issues?.[0]?.message ||
+        `Vi phạm khe hở ${DEFAULT_MIN_PART_GAP_MM.toFixed(1)} mm hoặc vượt khổ tôn.`;
+      setEditBlockedNotice(`Không thể xoay ${angleDeg}°: ${reason}`);
+      return;
+    }
+
+    setEditBlockedNotice(null);
     const res = rotateProgramContours(
       selectedSheet.parsed,
       selectedSheet.validation,
       selectedIds,
       angleDeg,
+      { pivot },
     );
     if (!res.rotatedContourIds.length) return;
 
@@ -1813,6 +1902,8 @@ export function App() {
           canRedo={currentEditHistory.future.length > 0}
           undoCount={currentEditHistory.past.length}
           hasGeometryEdits={Boolean(selectedSheet?.hasGeometryEdits)}
+          editBlockedNotice={editBlockedNotice}
+          onDismissEditBlockedNotice={() => setEditBlockedNotice(null)}
           onSelectionCountChange={setSelectedEditCount}
           onTranslateSelection={handleTranslateSelection}
           onRotateSelection={handleRotateSelection}

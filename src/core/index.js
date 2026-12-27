@@ -56,6 +56,7 @@ export {
   computeRemnantPlan,
 } from './remnantOptimizer.js';
 export {
+  DEFAULT_MIN_PART_GAP_MM,
   EDIT_COLLISION_CODES,
   round1,
   cloneContour,
@@ -74,6 +75,9 @@ export {
   applyAutoShiftRipCutIfNeeded,
   buildCollisionContext,
   checkDragCollisions,
+  checkRotateCollisions,
+  resolveConstrainedTranslation,
+  resolveConstrainedRotation,
   checkEditCollisions,
   createEditHistory,
   pushEditSnapshot,

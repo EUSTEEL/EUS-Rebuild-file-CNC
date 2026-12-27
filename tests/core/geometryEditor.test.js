@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CAMDUCT_ERROR_CODES,
   CNC_GUARDRAILS,
+  DEFAULT_MIN_PART_GAP_MM,
   EDIT_COLLISION_CODES,
   OPTIMIZE_MODES,
   REMNANT_MODES,
@@ -12,6 +13,7 @@ import {
   buildCollisionContext,
   checkDragCollisions,
   checkEditCollisions,
+  checkRotateCollisions,
   collectSubtreeContourIds,
   computeContourBounds,
   computeSelectionPivot,
@@ -28,6 +30,8 @@ import {
   redoEditHistory,
   resetEditHistory,
   resolveActiveBridgePartIds,
+  resolveConstrainedRotation,
+  resolveConstrainedTranslation,
   rotateProgramContours,
   translateProgramContours,
   undoEditHistory,
@@ -484,4 +488,226 @@ describe('geometryEditor — Lõi Chỉnh sửa 2D thuần JS (Đợt 4A)', () =
     const rebuiltRes = resolveSheetExportState(rebuiltSheetItem, exportCtx);
     expect(rebuiltRes.hasChanges).toBe(false);
   });
+
+  function makeRectContour(id, x1, y1, x2, y2) {
+    return {
+      id,
+      startPoint: { x: x1, y: y1, z: 0 },
+      endPoint: { x: x1, y: y1, z: 0 },
+      segments: [
+        { type: 'G01', from: { x: x1, y: y1, z: 0 }, to: { x: x2, y: y1, z: 0 } },
+        { type: 'G01', from: { x: x2, y: y1, z: 0 }, to: { x: x2, y: y2, z: 0 } },
+        { type: 'G01', from: { x: x2, y: y2, z: 0 }, to: { x: x1, y: y2, z: 0 } },
+        { type: 'G01', from: { x: x1, y: y2, z: 0 }, to: { x: x1, y: y1, z: 0 } },
+      ],
+      isClosed: true,
+    };
+  }
+
+  function makeRipCutContour(id, x, y1 = 0, y2 = 1200) {
+    return {
+      id,
+      startPoint: { x, y: y1, z: 0 },
+      endPoint: { x, y: y2, z: 0 },
+      segments: [{ type: 'G01', from: { x, y: y1, z: 0 }, to: { x, y: y2, z: 0 } }],
+      isClosed: false,
+    };
+  }
+
+  it('9. Va chạm cứng khe 4.0 mm: kéo vào phôi lân cận & vách lỗ Cấp 1 dừng khựng sát 4.0 mm không đè', () => {
+    // 9a. Hai phôi chữ nhật tách nhau 100 mm theo trục X -> kéo phôi #1 về phải 200 mm phải khựng cách #2 đúng 4.0 mm
+    const prog = {
+      header: ['G91', 'G21'],
+      contours: [
+        makeRectContour(1, 50, 200, 150, 400),
+        makeRectContour(2, 250, 200, 400, 400),
+        makeRipCutContour(3, 1000),
+      ],
+      footer: ['M03'],
+    };
+    const val = validateSheet(prog, { maxY: 1200, maxX: 6100, excludeRipCutFromYCheck: true });
+    const ctx = buildCollisionContext(val, new Set([1]), {
+      maxY: 1200,
+      maxX: 6100,
+      minGapMm: DEFAULT_MIN_PART_GAP_MM,
+      autoShiftRipCut: false,
+    });
+
+    const res = resolveConstrainedTranslation(ctx, { x: 0, y: 0 }, { x: 200, y: 0 });
+    expect(res.isBlocked).toBe(true);
+    expect(res.ghostDelta).toEqual({ x: 200, y: 0 });
+    expect(res.violation?.hasViolation).toBe(true);
+    // Khoảng trống ban đầu = 250 - 150 = 100 mm -> tối đa được đi 96.0 mm (khe 4.0 mm)
+    expect(res.appliedDelta.x).toBeGreaterThanOrEqual(95.8);
+    expect(res.appliedDelta.x).toBeLessThanOrEqual(96.1);
+    expect(res.appliedDelta.y).toBe(0);
+    expect(checkDragCollisions(ctx, res.appliedDelta.x, res.appliedDelta.y).hasViolation).toBe(false);
+
+    // 9b. Phôi lồng Cấp 2 (#5) nằm trong lỗ Cấp 1 (#6) trên 290.CNC: kéo mạnh sang phải khựng sát vách lỗ >= 4.0 mm
+    const f290 = loadFixture('290.CNC');
+    const p5 = f290.validation.parts.find((p) => p.id === 5);
+    const h6 = f290.validation.holes.find((h) => h.id === 6);
+    const ctx5 = buildCollisionContext(f290.validation, new Set([5]), {
+      maxY: 1200,
+      minGapMm: DEFAULT_MIN_PART_GAP_MM,
+    });
+    const res5 = resolveConstrainedTranslation(ctx5, { x: 0, y: 0 }, { x: 400, y: 0 });
+    expect(res5.isBlocked).toBe(true);
+    expect(res5.appliedDelta.x).toBeGreaterThan(200);
+    expect(checkDragCollisions(ctx5, res5.appliedDelta.x, res5.appliedDelta.y).hasViolation).toBe(
+      false,
+    );
+    const remainingGapToHoleRight = h6.bounds.maxX - (p5.bounds.maxX + res5.appliedDelta.x);
+    expect(remainingGapToHoleRight).toBeGreaterThanOrEqual(3.9);
+    expect(remainingGapToHoleRight).toBeLessThanOrEqual(4.2);
+  });
+
+  it('10. Trượt dọc cạnh phôi & mép tôn (Y=0 / Y=maxY / X=0) và tôn trọng autoShiftRipCut', () => {
+    const prog = {
+      header: ['G91', 'G21'],
+      contours: [
+        makeRectContour(1, 100, 100, 200, 250),
+        makeRectContour(2, 100, 350, 450, 500),
+        makeRipCutContour(3, 600),
+      ],
+      footer: ['M03'],
+    };
+    const val = validateSheet(prog, { maxY: 1200, maxX: 6100, excludeRipCutFromYCheck: true });
+
+    // 10a. Kéo chéo đâm xuống dưới mép tôn Y < 0 -> Y khựng sát 0, X vẫn trượt mượt sang phải +220 mm
+    const ctxNoShift = buildCollisionContext(val, new Set([1]), {
+      maxY: 1200,
+      maxX: 6100,
+      minGapMm: DEFAULT_MIN_PART_GAP_MM,
+      autoShiftRipCut: false,
+    });
+    const slideBottom = resolveConstrainedTranslation(ctxNoShift, { x: 0, y: 0 }, { x: 220, y: -180 });
+    expect(slideBottom.isBlocked).toBe(true);
+    expect(slideBottom.appliedDelta.x).toBeCloseTo(220, 1);
+    expect(slideBottom.appliedDelta.y).toBeGreaterThanOrEqual(-100.1);
+    expect(slideBottom.appliedDelta.y).toBeLessThanOrEqual(-99.8);
+    expect(
+      checkDragCollisions(ctxNoShift, slideBottom.appliedDelta.x, slideBottom.appliedDelta.y)
+        .hasViolation,
+    ).toBe(false);
+
+    // 10b. Kéo chéo đâm lên cạnh dưới phôi #2 (Y=350) -> Y khựng ở khe 4.0 mm (dy <= 96 mm), X trượt dọc cạnh sang +180 mm
+    const slidePartEdge = resolveConstrainedTranslation(
+      ctxNoShift,
+      { x: 0, y: 0 },
+      { x: 180, y: 140 },
+    );
+    expect(slidePartEdge.isBlocked).toBe(true);
+    expect(slidePartEdge.appliedDelta.x).toBeCloseTo(180, 1);
+    expect(slidePartEdge.appliedDelta.y).toBeGreaterThanOrEqual(95.8);
+    expect(slidePartEdge.appliedDelta.y).toBeLessThanOrEqual(96.1);
+    expect(
+      checkDragCollisions(ctxNoShift, slidePartEdge.appliedDelta.x, slidePartEdge.appliedDelta.y)
+        .hasViolation,
+    ).toBe(false);
+
+    // 10c. autoShiftRipCut = false chặn trước X600 (tối đa maxX <= 596), autoShiftRipCut = true cho đi vượt X600 tới <= 6100
+    const blockedRip = resolveConstrainedTranslation(ctxNoShift, { x: 0, y: 0 }, { x: 500, y: 0 });
+    expect(blockedRip.isBlocked).toBe(true);
+    expect(200 + blockedRip.appliedDelta.x).toBeLessThanOrEqual(596.1);
+
+    const ctxAutoShift = buildCollisionContext(val, new Set([1]), {
+      maxY: 1200,
+      maxX: 6100,
+      minGapMm: DEFAULT_MIN_PART_GAP_MM,
+      autoShiftRipCut: true,
+    });
+    const passRip = resolveConstrainedTranslation(ctxAutoShift, { x: 0, y: 0 }, { x: 500, y: 0 });
+    expect(passRip.isBlocked).toBe(false);
+    expect(passRip.appliedDelta).toEqual({ x: 500, y: 0 });
+
+    // Nhưng vượt quá chốt phụ maxX = 6100 mm vẫn bị chặn cứng
+    const blockedMaxX = resolveConstrainedTranslation(
+      ctxAutoShift,
+      { x: 0, y: 0 },
+      { x: 6000, y: 0 },
+    );
+    expect(blockedMaxX.isBlocked).toBe(true);
+    expect(200 + blockedMaxX.appliedDelta.x).toBeLessThanOrEqual(6100.1);
+  });
+
+  it('11. Nhảy cóc qua phôi chắn sang vùng trống bên kia mà không bị kẹt lại', () => {
+    const prog = {
+      header: ['G91', 'G21'],
+      contours: [
+        makeRectContour(1, 50, 200, 150, 400),
+        makeRectContour(2, 220, 150, 380, 450),
+        makeRipCutContour(3, 1200),
+      ],
+      footer: ['M03'],
+    };
+    const val = validateSheet(prog, { maxY: 1200, maxX: 6100, excludeRipCutFromYCheck: true });
+    const ctx = buildCollisionContext(val, new Set([1]), {
+      maxY: 1200,
+      maxX: 6100,
+      minGapMm: DEFAULT_MIN_PART_GAP_MM,
+      autoShiftRipCut: false,
+    });
+
+    // Kéo phôi #1 nhảy thẳng xuyên qua phôi #2 sang bãi trống bên phải (X = 550..650)
+    const leap = resolveConstrainedTranslation(ctx, { x: 0, y: 0 }, { x: 500, y: 0 });
+    expect(leap.isBlocked).toBe(false);
+    expect(leap.appliedDelta).toEqual({ x: 500, y: 0 });
+    expect(leap.ghostDelta).toBeNull();
+    expect(leap.violation).toBeNull();
+    expect(checkDragCollisions(ctx, leap.appliedDelta.x, leap.appliedDelta.y).hasViolation).toBe(
+      false,
+    );
+  });
+
+  it('12. Chặn góc xoay tự do (resolveConstrainedRotation): khựng chính xác 0.1° trước mép tôn & phôi lân cận', () => {
+    // Phôi #1 dài 300 × 80 đặt nằm ngang sát mép dưới Y = 40..120 (tâm X=200, Y=80)
+    // Khi xoay dương quanh tâm (200, 80), bán kính nửa đường chéo > 80 mm nên chạm mép Y=0 trước 90°
+    const prog = {
+      header: ['G91', 'G21'],
+      contours: [
+        makeRectContour(1, 50, 40, 350, 120),
+        makeRectContour(2, 500, 40, 700, 240),
+        makeRipCutContour(3, 1200),
+      ],
+      footer: ['M03'],
+    };
+    const val = validateSheet(prog, { maxY: 1200, maxX: 6100, excludeRipCutFromYCheck: true });
+    const ctx = buildCollisionContext(val, new Set([1]), {
+      maxY: 1200,
+      maxX: 6100,
+      minGapMm: DEFAULT_MIN_PART_GAP_MM,
+      autoShiftRipCut: false,
+    });
+
+    // 12a. Xoay tự do hướng tới 90° -> bị chặn trước khi vượt Y < 0
+    const rotRes = resolveConstrainedRotation(ctx, 0, 90);
+    expect(rotRes.isBlocked).toBe(true);
+    expect(rotRes.ghostAngleDeg).toBe(90);
+    expect(rotRes.appliedAngleDeg).toBeGreaterThan(10);
+    expect(rotRes.appliedAngleDeg).toBeLessThan(35);
+    expect(checkRotateCollisions(ctx, rotRes.appliedAngleDeg).hasViolation).toBe(false);
+    expect(checkRotateCollisions(ctx, rotRes.appliedAngleDeg + 0.3).hasViolation).toBe(true);
+
+    // 12b. Commit đúng góc giới hạn vào chương trình -> tĩnh hoàn toàn sạch và xuất SeYoung chuẩn 1 thập phân
+    const committed = rotateProgramContours(prog, val, [1], rotRes.appliedAngleDeg, {
+      pivot: ctx.pivot,
+    });
+    const valAfter = validateSheet(committed.program, {
+      maxY: 1200,
+      maxX: 6100,
+      excludeRipCutFromYCheck: true,
+    });
+    const staticCheck = checkEditCollisions(committed.program, {
+      validation: valAfter,
+      maxY: 1200,
+      maxX: 6100,
+      minGapMm: DEFAULT_MIN_PART_GAP_MM,
+    });
+    expect(staticCheck.hasViolation).toBe(false);
+    const cncOut = generateSeYoungCnc(committed.program);
+    expect(cncOut).not.toContain('-0.0');
+    expect(cncOut.endsWith('M03\r\n')).toBe(true);
+  });
 });
+
