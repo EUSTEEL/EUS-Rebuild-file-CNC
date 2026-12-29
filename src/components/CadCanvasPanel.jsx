@@ -24,6 +24,13 @@ import {
   sampleTimelineAtDistance,
   transformContourRigid,
 } from '../core/index.js';
+import {
+  IconChevronLeft,
+  IconChevronRight,
+  IconClose,
+  IconEdit,
+  IconSidebar,
+} from './UiIcons.jsx';
 
 const RULER_LEFT = 46;
 const RULER_TOP = 24;
@@ -839,6 +846,12 @@ export function CadCanvasPanel({
   activeMicroJointIds,
   activeBridgePartIds,
   customStartPoints,
+  sheetIndex = -1,
+  sheetCount = 0,
+  onSelectPrevSheet,
+  onSelectNextSheet,
+  isLeftCollapsed = false,
+  onExpandLeftPanel,
   isEdit2DMode = false,
   onToggleEdit2DMode,
   hasUnsavedEdit2DChanges = false,
@@ -2859,269 +2872,82 @@ export function CadCanvasPanel({
     return parts.length > 0 ? ` · ${parts.join(' · ')}` : ' · Chưa có vùng tôn thừa đạt ngưỡng';
   }, [remnantPlan, bridges]);
 
+  const canGoPrev = sheetIndex > 0;
+  const canGoNext = sheetIndex !== -1 && sheetIndex < sheetCount - 1;
+
   return (
     <section
       className={`panel panel-center ${edit2DActive ? 'panel-center-edit2d' : ''}`}
       aria-label="Bản vẽ 2D"
     >
-      <div className="panel-header canvas-header-wrap">
+      <div className="panel-header canvas-header-single">
         <div className="canvas-title-group">
-          <h2>Bản vẽ 2D</h2>
-          {sheet && <span className="badge">{sheet.name}</span>}
+          {isLeftCollapsed && (
+            <button
+              type="button"
+              className="btn-expand-left"
+              onClick={onExpandLeftPanel}
+              title="Mở lại Danh sách tấm"
+              aria-label="Mở lại Danh sách tấm"
+            >
+              <IconSidebar className="ui-icon-sm" />
+              <span className="mono">{sheetCount}</span>
+            </button>
+          )}
+          <h2 className="canvas-heading-label">Bản vẽ 2D</h2>
+          {sheet ? (
+            <div className="sheet-quick-nav" aria-label="Chuyển nhanh tấm trước sau">
+              <button
+                type="button"
+                className="btn-sheet-step"
+                disabled={!canGoPrev}
+                onClick={onSelectPrevSheet}
+                title="Chuyển sang tấm trước (phím mũi tên lên)"
+                aria-label="Tấm trước"
+              >
+                <IconChevronLeft className="ui-icon-xs" />
+              </button>
+              <span className="sheet-nav-name mono" title={sheet.name}>
+                {sheet.name}
+              </span>
+              {sheetCount > 1 && sheetIndex >= 0 && (
+                <span className="sheet-nav-pos mono">
+                  {sheetIndex + 1} của {sheetCount}
+                </span>
+              )}
+              <button
+                type="button"
+                className="btn-sheet-step"
+                disabled={!canGoNext}
+                onClick={onSelectNextSheet}
+                title="Chuyển sang tấm kế tiếp (phím mũi tên xuống)"
+                aria-label="Tấm tiếp theo"
+              >
+                <IconChevronRight className="ui-icon-xs" />
+              </button>
+            </div>
+          ) : null}
+
           {edit2DActive ? (
             <span className="edit2d-mode-pill">
               {hasUnsavedEdit2DChanges && <i className="unsaved-dot" aria-hidden="true" />}
-              Chế độ Chỉnh sửa 2D
+              Đang chỉnh 2D
             </span>
           ) : (
             sheet && activeModeLabel && (
-              <span className="mode-pill-header">{activeModeLabel}</span>
+              <span className="mode-pill-header">
+                {activeModeLabel === 'Tối Ưu'
+                  ? 'Tối ưu'
+                  : activeModeLabel === 'Đã tối ưu (chỉ xem)'
+                    ? 'Tệp đã tối ưu'
+                    : activeModeLabel}
+              </span>
             )
           )}
         </div>
-        <div className="sim-toolbar">
-          <button
-            type="button"
-            className={`btn-edit2d-toggle ${edit2DActive ? 'btn-edit2d-toggle-active' : ''}`}
-            disabled={!sheet || isRebuiltSheet}
-            onClick={() => {
-              if (!sheet || isRebuiltSheet) return;
-              onToggleEdit2DMode?.(!edit2DActive);
-            }}
-            title={
-              isRebuiltSheet
-                ? 'Tệp đã tối ưu (_Rebuild.CNC) đang khóa ở chế độ chỉ xem mô phỏng'
-                : edit2DActive
-                  ? 'Thoát Chỉnh sửa 2D (nếu còn thay đổi chưa lưu sẽ hỏi Lưu / Bỏ thay đổi / Ở lại)'
-                  : 'Bật chế độ Chỉnh sửa 2D: chọn, kéo thả, xoay 90°/180°/góc tự do, xóa nét lạ CAMduct và áp dụng hàng loạt Gap / Cắt nối cầu'
-            }
-          >
-            {edit2DActive ? 'Thoát Chỉnh sửa 2D' : 'Chỉnh sửa 2D'}
-          </button>
-          <button
-            type="button"
-            className={`btn-remnant-toggle ${showRemnantView ? 'btn-remnant-toggle-active' : ''}`}
-            disabled={!sheet || edit2DActive}
-            onClick={() => {
-              setIsPlaying(false);
-              setContextMenu(null);
-              setShowRemnantView((v) => !v);
-            }}
-            title="Xem phần tôn thừa còn lại sau lấy phôi và các đường xẻ bảo toàn khung chữ L"
-          >
-            Tôn thừa sau lấy phôi
-          </button>
-          <button
-            type="button"
-            className="btn-ghost"
-            disabled={!sheet}
-            onClick={() => zoomStep(1.25)}
-            title="Phóng to"
-          >
-            +
-          </button>
-          <span className="zoom-readout">{zoomPercent}%</span>
-          <button
-            type="button"
-            className="btn-ghost"
-            disabled={!sheet}
-            onClick={() => zoomStep(0.8)}
-            title="Thu nhỏ"
-          >
-            −
-          </button>
-          <button
-            type="button"
-            className="btn-ghost"
-            disabled={!sheet}
-            onClick={fitView}
-          >
-            Vừa khung
-          </button>
-        </div>
-      </div>
 
-      {/* Thanh công cụ Chỉnh sửa 2D (thuần Việt, thay thế thanh mô phỏng khi đang chỉnh sửa) */}
-      {edit2DActive ? (
-        <div className="edit2d-toolbar" aria-label="Thanh công cụ chỉnh sửa 2D">
-          <div className="edit2d-group">
-            <span className="edit2d-selection-pill">
-              {selectedIds.length > 0
-                ? `Đang chọn: ${selectedIds.length} đối tượng`
-                : 'Chưa chọn phôi'}
-            </span>
-            {selectedIds.length > 0 && (
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                onClick={() => setSelectedIds([])}
-              >
-                Bỏ chọn
-              </button>
-            )}
-          </div>
-
-          <div className="edit2d-group">
-            <button
-              type="button"
-              className="btn-secondary btn-xs"
-              disabled={selectedIds.length === 0}
-              onClick={() => onRotateSelection?.(selectedIds, 90)}
-              title="Xoay ngược chiều kim đồng hồ 90° quanh tâm cụm chọn (bảo toàn cung tròn & cây lồng phôi)"
-            >
-              Xoay 90°
-            </button>
-            <button
-              type="button"
-              className="btn-secondary btn-xs"
-              disabled={selectedIds.length === 0}
-              onClick={() => onRotateSelection?.(selectedIds, 180)}
-              title="Xoay 180° quanh tâm cụm chọn"
-            >
-              Xoay 180°
-            </button>
-            <div className="edit2d-angle-box">
-              <input
-                type="number"
-                className="edit2d-angle-input"
-                aria-label="Góc xoay tự do (độ)"
-                step="1"
-                value={freeAngleInput}
-                disabled={selectedIds.length === 0}
-                onChange={(e) => setFreeAngleInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleApplyFreeRotate();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                disabled={selectedIds.length === 0}
-                onClick={handleApplyFreeRotate}
-                title="Xoay theo góc tự do đã nhập (độ)"
-              >
-                Xoay góc
-              </button>
-            </div>
-          </div>
-
-          <div className="edit2d-group">
-            <button
-              type="button"
-              className="btn-danger-outline btn-xs"
-              disabled={selectedIds.length === 0}
-              onClick={() => {
-                const toDel = [...selectedIds];
-                setSelectedIds([]);
-                onDeleteSelection?.(toDel);
-              }}
-              title="Xóa chi tiết hoặc nét cắt lạ đang chọn (phím Delete)"
-            >
-              Xóa chọn
-            </button>
-            {strayCutIds.length > 0 && (
-              <button
-                type="button"
-                className="btn-danger-solid btn-xs"
-                onClick={() => {
-                  setSelectedIds([]);
-                  onDeleteAllStrayCuts?.();
-                }}
-                title="Xóa toàn bộ nét cắt lạ CAMduct nằm trong lòng chi tiết"
-              >
-                Xóa nét lạ ({strayCutIds.length})
-              </button>
-            )}
-          </div>
-
-          <div className="edit2d-group">
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              disabled={selectedPartIds.length === 0}
-              onClick={() => onBatchSetMicroJoint?.(selectedPartIds, true)}
-              title="Bật Gap giữ phôi cho tất cả chi tiết đang chọn"
-            >
-              Bật Gap
-            </button>
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              disabled={selectedPartIds.length === 0}
-              onClick={() => onBatchSetMicroJoint?.(selectedPartIds, false)}
-              title="Tắt Gap giữ phôi cho tất cả chi tiết đang chọn"
-            >
-              Tắt Gap
-            </button>
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              disabled={selectedPartIds.length === 0}
-              onClick={() => onBatchSetBridgeCut?.(selectedPartIds, true)}
-              title="Bật Cắt nối cầu cho các chi tiết đang chọn (phôi có Gap vẫn tự bỏ qua)"
-            >
-              Bật Nối cầu
-            </button>
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              disabled={selectedPartIds.length === 0}
-              onClick={() => onBatchSetBridgeCut?.(selectedPartIds, false)}
-              title="Tắt Cắt nối cầu cho các chi tiết đang chọn"
-            >
-              Tắt Nối cầu
-            </button>
-          </div>
-
-          <div className="edit2d-group">
-            <label
-              className="edit2d-check"
-              htmlFor="toggle-auto-shift-rip"
-              title="Bật: tự đẩy đường cắt đứt cuối tấm ra sau khi kéo hoặc xoay phôi vượt sang phải (tối đa 6100 mm). Tắt: giữ cố định đường cắt đứt hiện tại và chặn không cho phôi chạm hoặc vượt qua."
-            >
-              <input
-                id="toggle-auto-shift-rip"
-                type="checkbox"
-                checked={autoShiftRipCut}
-                onChange={(e) => onToggleAutoShiftRipCut?.(e.target.checked)}
-              />
-              <span>Tự đẩy cắt đứt</span>
-            </label>
-            <label
-              className="edit2d-check"
-              htmlFor="toggle-draft-remnant-ref"
-              title={
-                sheetRemnantMode === REMNANT_MODES.OFF
-                  ? 'Tấm hiện đang tắt xử lý Tôn thừa ở cột Thông số; bật chế độ Tôn thừa để xem tham chiếu trên bản nháp'
-                  : 'Hiển thị lớp tham chiếu Tôn thừa & Xẻ khung chữ L tự cập nhật ngay sau khi thả chuột / xoay / xóa (tắt tay nắm kéo cạnh để không cấn chuột kéo phôi)'
-              }
-            >
-              <input
-                id="toggle-draft-remnant-ref"
-                type="checkbox"
-                checked={showDraftRemnantRef}
-                onChange={(e) => onToggleDraftRemnantRef?.(e.target.checked)}
-              />
-              <span>Hiện tôn thừa &amp; xẻ khung</span>
-            </label>
-            {showUpdateRipCutBtn && (
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                onClick={() => onUpdateRipCutX?.(recommendedRipCutX)}
-                title="Cập nhật tọa độ X của đường cắt đứt cuối tấm cách biên phôi 4.0 mm"
-              >
-                {recommendedRipCutX < currentRipCutX
-                  ? `Thu gọn cắt đứt X${recommendedRipCutX.toFixed(1)}`
-                  : `Đẩy cắt đứt X${recommendedRipCutX.toFixed(1)}`}
-              </button>
-            )}
-          </div>
-
-          <div className="edit2d-group edit2d-group-right">
+        {edit2DActive ? (
+          <div className="sim-toolbar edit2d-header-actions">
             <button
               type="button"
               className={`btn-save-edit2d ${hasUnsavedEdit2DChanges ? 'btn-save-edit2d-dirty' : ''}`}
@@ -3161,9 +2987,256 @@ export function CadCanvasPanel({
                 setSelectedIds([]);
                 onResetGeometryToOriginal?.();
               }}
-              title="Khôi phục lại toàn bộ vị trí & chi tiết về đúng bản gốc ban đầu"
+              title="Khôi phục lại toàn bộ vị trí và chi tiết về đúng bản gốc ban đầu"
             >
-              Khôi phục bố trí gốc
+              Khôi phục gốc
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() => onToggleEdit2DMode?.(false)}
+              title="Thoát Chỉnh sửa 2D (nếu còn thay đổi chưa lưu sẽ hỏi lưu hay bỏ)"
+            >
+              Thoát
+            </button>
+          </div>
+        ) : (
+          <div className="sim-toolbar">
+            <button
+              type="button"
+              className="btn-edit2d-toggle"
+              disabled={!sheet || isRebuiltSheet}
+              onClick={() => {
+                if (!sheet || isRebuiltSheet) return;
+                onToggleEdit2DMode?.(true);
+              }}
+              title={
+                isRebuiltSheet
+                  ? 'Tệp đã tối ưu đang khóa ở chế độ chỉ xem mô phỏng'
+                  : 'Bật chế độ Chỉnh sửa 2D để chọn, kéo thả, xoay, xóa nét lạ và đặt Gap giữ phôi hàng loạt'
+              }
+            >
+              <IconEdit className="ui-icon-xs" />
+              <span>Chỉnh sửa 2D</span>
+            </button>
+            <button
+              type="button"
+              className={`btn-remnant-toggle ${showRemnantView ? 'btn-remnant-toggle-active' : ''}`}
+              disabled={!sheet}
+              onClick={() => {
+                setIsPlaying(false);
+                setContextMenu(null);
+                setShowRemnantView((v) => !v);
+              }}
+              title="Xem phần tôn thừa còn lại sau lấy phôi và các đường xẻ bảo toàn khung chữ L"
+            >
+              Tôn thừa sau lấy phôi
+            </button>
+            <div className="zoom-segmented" role="group" aria-label="Phóng thu bản vẽ">
+              <button
+                type="button"
+                className="btn-zoom-step"
+                disabled={!sheet}
+                onClick={() => zoomStep(0.8)}
+                title="Thu nhỏ"
+                aria-label="Thu nhỏ"
+              >
+                −
+              </button>
+              <span className="zoom-readout mono">{zoomPercent}%</span>
+              <button
+                type="button"
+                className="btn-zoom-step"
+                disabled={!sheet}
+                onClick={() => zoomStep(1.25)}
+                title="Phóng to"
+                aria-label="Phóng to"
+              >
+                +
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              disabled={!sheet}
+              onClick={fitView}
+            >
+              Vừa khung
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Thanh công cụ Chỉnh sửa 2D 1 hàng duy nhất (tổng 2 tầng <= 82 px) */}
+      {edit2DActive ? (
+        <div className="edit2d-toolbar edit2d-toolbar-single" aria-label="Thanh công cụ chỉnh sửa 2D">
+          <div className="edit2d-group">
+            <span className="edit2d-selection-pill mono">
+              {selectedIds.length > 0 ? `Chọn ${selectedIds.length}` : 'Chưa chọn'}
+            </span>
+            {selectedIds.length > 0 && (
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setSelectedIds([])}
+              >
+                Bỏ chọn
+              </button>
+            )}
+          </div>
+
+          <div className="edit2d-group">
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              disabled={selectedIds.length === 0}
+              onClick={() => onRotateSelection?.(selectedIds, 90)}
+              title="Xoay ngược chiều kim đồng hồ 90 độ quanh tâm cụm chọn"
+            >
+              Xoay 90°
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              disabled={selectedIds.length === 0}
+              onClick={() => onRotateSelection?.(selectedIds, 180)}
+              title="Xoay 180 độ quanh tâm cụm chọn"
+            >
+              Xoay 180°
+            </button>
+            <div className="edit2d-angle-box">
+              <input
+                type="number"
+                className="edit2d-angle-input mono"
+                aria-label="Góc xoay tự do (độ)"
+                step="1"
+                value={freeAngleInput}
+                disabled={selectedIds.length === 0}
+                onChange={(e) => setFreeAngleInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleApplyFreeRotate();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                disabled={selectedIds.length === 0}
+                onClick={handleApplyFreeRotate}
+                title="Xoay theo góc tự do đã nhập"
+              >
+                Xoay góc
+              </button>
+            </div>
+          </div>
+
+          <div className="edit2d-group">
+            <button
+              type="button"
+              className="btn-danger-outline btn-xs"
+              disabled={selectedIds.length === 0}
+              onClick={() => {
+                const toDel = [...selectedIds];
+                setSelectedIds([]);
+                onDeleteSelection?.(toDel);
+              }}
+              title="Xóa chi tiết hoặc nét cắt lạ đang chọn (phím Delete)"
+            >
+              Xóa chọn
+            </button>
+            {strayCutIds.length > 0 && (
+              <button
+                type="button"
+                className="btn-danger-solid btn-xs"
+                onClick={() => {
+                  setSelectedIds([]);
+                  onDeleteAllStrayCuts?.();
+                }}
+                title="Xóa toàn bộ nét cắt lạ nằm trong lòng chi tiết"
+              >
+                Xóa nét lạ ({strayCutIds.length})
+              </button>
+            )}
+          </div>
+
+          <div className="edit2d-group">
+            <label
+              className="edit2d-check"
+              htmlFor="toggle-auto-shift-rip"
+              title="Bật để tự đẩy đường cắt đứt cuối tấm ra sau khi kéo hoặc xoay phôi vượt sang phải (tối đa 6100 mm). Tắt để khóa cứng đường cắt đứt hiện tại."
+            >
+              <input
+                id="toggle-auto-shift-rip"
+                type="checkbox"
+                checked={autoShiftRipCut}
+                onChange={(e) => onToggleAutoShiftRipCut?.(e.target.checked)}
+              />
+              <span>Tự đẩy cắt đứt</span>
+            </label>
+            <label
+              className="edit2d-check"
+              htmlFor="toggle-draft-remnant-ref"
+              title={
+                sheetRemnantMode === REMNANT_MODES.OFF
+                  ? 'Tấm hiện đang tắt xử lý tôn thừa ở cột thông số'
+                  : 'Hiển thị lớp tham chiếu tôn thừa và xẻ khung chữ L tự cập nhật ngay sau khi thả chuột'
+              }
+            >
+              <input
+                id="toggle-draft-remnant-ref"
+                type="checkbox"
+                checked={showDraftRemnantRef}
+                onChange={(e) => onToggleDraftRemnantRef?.(e.target.checked)}
+              />
+              <span>Hiện tôn thừa</span>
+            </label>
+            {showUpdateRipCutBtn && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs mono"
+                onClick={() => onUpdateRipCutX?.(recommendedRipCutX)}
+                title="Cập nhật tọa độ X của đường cắt đứt cuối tấm cách biên phôi 4.0 mm"
+              >
+                {recommendedRipCutX < currentRipCutX
+                  ? `Thu cắt đứt X${recommendedRipCutX.toFixed(0)}`
+                  : `Đẩy cắt đứt X${recommendedRipCutX.toFixed(0)}`}
+              </button>
+            )}
+          </div>
+
+          <div className="edit2d-group edit2d-group-right">
+            <div className="zoom-segmented" role="group" aria-label="Phóng thu bản vẽ">
+              <button
+                type="button"
+                className="btn-zoom-step"
+                disabled={!sheet}
+                onClick={() => zoomStep(0.8)}
+                title="Thu nhỏ"
+                aria-label="Thu nhỏ"
+              >
+                −
+              </button>
+              <span className="zoom-readout mono">{zoomPercent}%</span>
+              <button
+                type="button"
+                className="btn-zoom-step"
+                disabled={!sheet}
+                onClick={() => zoomStep(1.25)}
+                title="Phóng to"
+                aria-label="Phóng to"
+              >
+                +
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={!sheet}
+              onClick={fitView}
+            >
+              Vừa khung
             </button>
           </div>
         </div>
@@ -3201,7 +3274,7 @@ export function CadCanvasPanel({
               disabled={!sheet || !timeline}
               onChange={handleScrub}
             />
-            <span className="sim-percent">{progressPct}%</span>
+            <span className="sim-percent mono">{progressPct}%</span>
             <span
               className={`sim-status-tag ${
                 simState?.currentKind === 'rapid'
@@ -3216,13 +3289,12 @@ export function CadCanvasPanel({
           </div>
 
           <div className="sim-speed-group">
-            <span className="sim-speed-label">Tốc độ:</span>
             <div className="speed-pills" role="group" aria-label="Chọn tốc độ mô phỏng">
               {SPEED_PRESETS.map((sp) => (
                 <button
                   key={sp}
                   type="button"
-                  className={`btn-speed ${simSpeed === sp ? 'btn-speed-active' : ''}`}
+                  className={`btn-speed mono ${simSpeed === sp ? 'btn-speed-active' : ''}`}
                   disabled={!sheet}
                   onClick={() => setSimSpeed(sp)}
                 >
@@ -3265,8 +3337,9 @@ export function CadCanvasPanel({
           <div className="canvas-placeholder canvas-overlay-empty">
             <p className="empty-title">Chưa chọn tấm cắt</p>
             <p className="empty-hint">
-              Nạp tệp <code>.CNC</code> hoặc chọn nhanh <code>197.CNC</code> /{' '}
-              <code>16617.CNC</code> ở cột trái để xem bản vẽ 2D, chỉnh sửa 2D, so sánh Tối Ưu với Tệp gốc, giữ tôn thừa và mô phỏng đường cắt.
+              Nạp tệp CNC, bấm <strong>Mở thư mục</strong> trên thanh đầu trang hoặc chọn từ{' '}
+              <strong>Danh sách tệp mẫu</strong> ở cột trái để xem bản vẽ 2D, chỉnh sửa 2D, giữ tôn
+              thừa và mô phỏng đường cắt.
             </p>
           </div>
         )}
@@ -3278,13 +3351,53 @@ export function CadCanvasPanel({
           </div>
         )}
 
-        {/* Cảnh báo va chạm / vượt khổ trực quan theo thời gian thực khi Chỉnh sửa 2D */}
+        {/* Thanh nổi áp dụng hàng loạt Gap giữ phôi & Nối cầu khi có phôi đang chọn */}
+        {edit2DActive && selectedPartIds.length > 0 && (
+          <div className="edit2d-batch-dock" role="toolbar" aria-label="Tác vụ hàng loạt cho phôi đang chọn">
+            <span className="edit2d-batch-label mono">{selectedPartIds.length} phôi:</span>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() => onBatchSetMicroJoint?.(selectedPartIds, true)}
+              title="Bật Gap giữ phôi cho tất cả chi tiết đang chọn"
+            >
+              Bật Gap
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              onClick={() => onBatchSetMicroJoint?.(selectedPartIds, false)}
+              title="Tắt Gap giữ phôi cho tất cả chi tiết đang chọn"
+            >
+              Tắt Gap
+            </button>
+            <span className="edit2d-batch-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() => onBatchSetBridgeCut?.(selectedPartIds, true)}
+              title="Bật Cắt nối cầu cho các chi tiết đang chọn (phôi có Gap vẫn tự bỏ qua)"
+            >
+              Bật Nối cầu
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              onClick={() => onBatchSetBridgeCut?.(selectedPartIds, false)}
+              title="Tắt Cắt nối cầu cho các chi tiết đang chọn"
+            >
+              Tắt Nối cầu
+            </button>
+          </div>
+        )}
+
+        {/* Cảnh báo va chạm và vượt khổ trực quan theo thời gian thực khi Chỉnh sửa 2D */}
         {edit2DActive && activeEditCollision?.hasViolation && (
           <div className="edit2d-collision-banner" role="alert">
             <strong>
               {liveDragPreview?.isBlocked || liveRotatePreview?.isBlocked
-                ? `Chặn va chạm / vượt khổ (khe tối thiểu ${DEFAULT_MIN_PART_GAP_MM.toFixed(0)} mm):`
-                : `Cảnh báo va chạm / vượt khổ (${activeEditCollision.issues.length}):`}
+                ? `Chặn va chạm và vượt khổ (khe tối thiểu ${DEFAULT_MIN_PART_GAP_MM.toFixed(0)} mm):`
+                : `Cảnh báo va chạm và vượt khổ (${activeEditCollision.issues.length}):`}
             </strong>
             <span>
               {activeEditCollision.issues
@@ -3314,7 +3427,7 @@ export function CadCanvasPanel({
               aria-label="Đóng thông báo chặn"
               onClick={() => onDismissEditBlockedNotice?.()}
             >
-              ×
+              <IconClose className="ui-icon-xs" />
             </button>
           </div>
         )}
@@ -3403,7 +3516,7 @@ export function CadCanvasPanel({
                 aria-label="Đóng hộp thoại chỉnh nhanh"
                 onClick={() => setQuickEditPartInfo(null)}
               >
-                ×
+                <IconClose className="ui-icon-xs" />
               </button>
             </div>
 
@@ -3411,23 +3524,23 @@ export function CadCanvasPanel({
               <div className="quick-info-grid">
                 <div className="quick-info-cell">
                   <span className="quick-info-label">Kích thước khung bao</span>
-                  <strong>
+                  <strong className="mono">
                     {quickPart.bounds.width.toFixed(1)} × {quickPart.bounds.height.toFixed(1)} mm
                   </strong>
                 </div>
                 <div className="quick-info-cell">
                   <span className="quick-info-label">Lỗ bên trong</span>
-                  <strong>{quickPart.childIds?.length ?? 0} lỗ</strong>
+                  <strong className="mono">{quickPart.childIds?.length ?? 0} lỗ</strong>
                 </div>
                 <div className="quick-info-cell">
                   <span className="quick-info-label">Phạm vi X</span>
-                  <span>
+                  <span className="mono">
                     {quickPart.bounds.minX.toFixed(1)} → {quickPart.bounds.maxX.toFixed(1)} mm
                   </span>
                 </div>
                 <div className="quick-info-cell">
                   <span className="quick-info-label">Phạm vi Y</span>
-                  <span>
+                  <span className="mono">
                     {quickPart.bounds.minY.toFixed(1)} → {quickPart.bounds.maxY.toFixed(1)} mm
                   </span>
                 </div>
@@ -3470,7 +3583,7 @@ export function CadCanvasPanel({
                 <div className="quick-section-row">
                   <span>
                     Điểm bắt đầu:{' '}
-                    <strong>
+                    <strong className="mono">
                       {quickPartCustomStart
                         ? `X${quickPartCustomStart.x.toFixed(1)} · Y${quickPartCustomStart.y.toFixed(1)}`
                         : 'Tự động tối ưu'}
@@ -3510,7 +3623,7 @@ export function CadCanvasPanel({
                         onClick={() => onSetPartStartPoint?.(quickPart.id, cand.point)}
                       >
                         <span>{cand.label}</span>
-                        <small>
+                        <small className="mono">
                           X{cand.point.x.toFixed(1)} · Y{cand.point.y.toFixed(1)}
                         </small>
                       </button>
@@ -3590,7 +3703,7 @@ export function CadCanvasPanel({
                   <i className="dot dot-part" /> Nét cắt chi tiết
                 </span>
                 <span>
-                  <i className="dot dot-hole" /> Cổ trổ / lỗ tyren
+                  <i className="dot dot-hole" /> Cổ trổ và lỗ ty
                 </span>
                 <span>
                   <i className="dot dot-rapid" /> Đường chạy không tải
@@ -3613,7 +3726,7 @@ export function CadCanvasPanel({
         )}
       </div>
 
-      <div className="panel-footer">
+      <div className="panel-footer canvas-footer-single mono">
         <span>
           Tọa độ:{' '}
           {cursorWorld
@@ -3622,19 +3735,19 @@ export function CadCanvasPanel({
         </span>
         <span>
           {validation
-            ? `Chi tiết: ${validation.parts.length} | Lỗ: ${validation.holes.length} | Dài X: ${validation.bounds.maxX.toFixed(1)} mm`
+            ? `${validation.parts.length} chi tiết · ${validation.holes.length} lỗ · Dài ${validation.bounds.maxX.toFixed(1)} mm`
             : 'Chưa có dữ liệu'}
         </span>
-        <span>
+        <span className="canvas-footer-right">
           {edit2DActive
-            ? `Chỉnh sửa 2D (lưới 100 mm · khóa khe ≥ ${DEFAULT_MIN_PART_GAP_MM.toFixed(0)} mm): phím ↑↓←→ đẩy tinh · Ctrl+S lưu · phím Cách/chuột giữa kéo bản vẽ`
+            ? `Lưới 100 mm · khe ≥ ${DEFAULT_MIN_PART_GAP_MM.toFixed(0)} mm · phím ↑↓←→ đẩy tinh · Ctrl+S lưu`
             : activeEdgeForCursor
-              ? 'Đang kéo chỉnh cạnh khung tôn thừa (khóa an toàn ≥ 4 mm & không vượt khổ)'
+              ? 'Đang kéo cạnh tôn thừa (khóa khe ≥ 4 mm)'
               : hoveredPartId
-                ? `Chi tiết #${hoveredPartId} — Đúp chuột mở chỉnh nhanh · Chuột phải mở menu`
+                ? `Chi tiết #${hoveredPartId} · Đúp chuột chỉnh nhanh · Chuột phải mở menu`
                 : ripCutInfo
-                  ? `Cắt đứt cuối tấm X${ripCutInfo.x.toFixed(1)}: Y${ripCutInfo.adjustedStartY.toFixed(1)} → Y${ripCutInfo.adjustedEndY.toFixed(1)}`
-                  : 'Đường cắt đứt cuối tấm: —'}
+                  ? `Cắt đứt X${ripCutInfo.x.toFixed(1)} (Y${ripCutInfo.adjustedStartY.toFixed(1)} → Y${ripCutInfo.adjustedEndY.toFixed(1)})`
+                  : 'Cắt đứt cuối tấm: —'}
         </span>
       </div>
     </section>

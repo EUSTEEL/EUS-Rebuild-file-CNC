@@ -1,61 +1,45 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { REMNANT_MODES } from '../core/index.js';
+import {
+  IconChevronLeft,
+  IconClose,
+  IconFileList,
+  IconPlus,
+  IconSearch,
+  IconWarning,
+} from './UiIcons.jsx';
 
-const SAMPLE_FILES = ['197.CNC', '16617.CNC'];
-const EMPTY_SUBDIRS = [];
+const EMPTY_SAMPLES = [];
 
-const REMNANT_BADGE_MAP = {
-  [REMNANT_MODES.OFF]: 'Tắt',
-  [REMNANT_MODES.RECT_ONLY]: 'Chỉ khoanh chữ nhật',
-  [REMNANT_MODES.CONTOUR_EXTEND]: 'Khoanh bám biên',
-  [REMNANT_MODES.SMART]: 'Thông minh',
-};
+function formatLengthMeters(mm) {
+  if (!Number.isFinite(mm)) return '—';
+  if (mm >= 1000) return `${(mm / 1000).toFixed(2)} m`;
+  return `${mm.toFixed(0)} mm`;
+}
 
 export function SheetListPanel({
   sheets,
   selectedId,
   sheetConfigsById,
-  defaultRemnantMode,
-  canDownloadBatch,
-  isExportingBatch,
-  supportsDirectoryAccess = false,
-  hasCncRoot = false,
-  cncRootName = '',
-  cncRootGranted = false,
-  needsDirectoryReconnect = false,
-  isReconnectingDirs = false,
-  cncSubdirs = EMPTY_SUBDIRS,
-  isLoadingSubdirs = false,
-  activeDirectoryName = '',
-  hasActiveDirectory = false,
-  skippedRebuiltCount = 0,
-  isOpeningDir = false,
-  isSavingDir = false,
-  onPickCncRootDirectory,
-  onReconnectDirectories,
-  onRefreshCncSubdirectories,
-  onOpenSubdirectory,
-  onOpenDirectory,
-  onViewRebuiltFiles,
-  onOverwriteDirectory,
+  sampleFiles = EMPTY_SAMPLES,
+  loadingSample,
   onSelectSheet,
   onRemoveSheet,
   onUploadFiles,
   onLoadSample,
-  onDownloadBatchZip,
-  loadingSample,
+  onCollapse,
 }) {
   const [isDragging, setIsDragging] = useState(false);
-  const [subdirQuery, setSubdirQuery] = useState('');
-  const deferredSubdirQuery = useDeferredValue(subdirQuery);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [filterMode, setFilterMode] = useState('all'); // 'all' | 'warn' | 'edited'
+  const [isSamplePopoverOpen, setIsSamplePopoverOpen] = useState(false);
+  const [sampleQuery, setSampleQuery] = useState('');
+
+  const deferredSearch = useDeferredValue(searchQuery);
+  const deferredSampleQuery = useDeferredValue(sampleQuery);
   const fileInputRef = useRef(null);
   const itemRefs = useRef(new Map());
-
-  const filteredSubdirs = useMemo(() => {
-    const q = deferredSubdirQuery.trim().toLowerCase();
-    if (!q) return cncSubdirs;
-    return cncSubdirs.filter((dir) => dir.name.toLowerCase().includes(q));
-  }, [cncSubdirs, deferredSubdirQuery]);
+  const samplePopoverRef = useRef(null);
+  const sampleSearchInputRef = useRef(null);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -64,6 +48,88 @@ export function SheetListPanel({
       el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }
   }, [selectedId]);
+
+  useEffect(() => {
+    if (!isSamplePopoverOpen) return undefined;
+    const raf = window.requestAnimationFrame(() => {
+      sampleSearchInputRef.current?.focus();
+    });
+    const onPointerDown = (e) => {
+      if (samplePopoverRef.current && !samplePopoverRef.current.contains(e.target)) {
+        setIsSamplePopoverOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setIsSamplePopoverOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isSamplePopoverOpen]);
+
+  const loadedNameSet = useMemo(
+    () => new Set(sheets.map((s) => (s.name || '').trim().toLowerCase())),
+    [sheets],
+  );
+
+  const filteredSamples = useMemo(() => {
+    const q = deferredSampleQuery.trim().toLowerCase();
+    if (!q) return sampleFiles;
+    return sampleFiles.filter((name) => name.toLowerCase().includes(q));
+  }, [sampleFiles, deferredSampleQuery]);
+
+  const { counts, filteredSheets, selectedPosition } = useMemo(() => {
+    const q = deferredSearch.trim().toLowerCase();
+    let warnCount = 0;
+    let editedCount = 0;
+    const matched = [];
+    let selectedIdx = -1;
+
+    for (let i = 0; i < sheets.length; i += 1) {
+      const item = sheets[i];
+      if (item.id === selectedId) selectedIdx = i + 1;
+      const isRebuiltFile = Boolean(item.isRebuiltFile || item.alreadyOptimized);
+      const hasCamductErr = !isRebuiltFile && item.validation.hasCamductErrors;
+      const isOverY = item.validation.exceedsMaxY;
+      const cfg = sheetConfigsById?.[item.id];
+      const isUnsafe = !isRebuiltFile && (cfg ? cfg.safeCutEnabled === false : false);
+      const hasWarn = hasCamductErr || isOverY || isUnsafe;
+      const isEdited = !isRebuiltFile && Boolean(item.hasGeometryEdits);
+
+      if (hasWarn) warnCount += 1;
+      if (isEdited) editedCount += 1;
+
+      if (filterMode === 'warn' && !hasWarn) continue;
+      if (filterMode === 'edited' && !isEdited) continue;
+      if (q && !(item.name || '').toLowerCase().includes(q)) continue;
+
+      matched.push({
+        item,
+        isRebuiltFile,
+        hasCamductErr,
+        isOverY,
+        isUnsafe,
+        isEdited,
+        cfg,
+      });
+    }
+
+    return {
+      counts: {
+        all: sheets.length,
+        warn: warnCount,
+        edited: editedCount,
+      },
+      filteredSheets: matched,
+      selectedPosition: selectedIdx,
+    };
+  }, [sheets, selectedId, sheetConfigsById, deferredSearch, filterMode]);
 
   const handleDragOver = (e) => {
     e.preventDefault();
@@ -93,141 +159,107 @@ export function SheetListPanel({
     }
   };
 
-  const busyDirAction = isOpeningDir || isSavingDir || isReconnectingDirs;
-
   return (
-    <aside className="panel panel-left" aria-label="Danh sách tấm">
-      <div className="panel-header">
-        <h2>Danh sách tấm</h2>
-        <span
-          className="badge"
-          title="Dùng phím mũi tên ↑ ↓ ← → để chuyển nhanh giữa các tấm"
+    <aside
+      className={`panel panel-left ${isDragging ? 'panel-left-dragging' : ''}`}
+      aria-label="Danh sách tấm"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <div className="panel-header left-panel-header">
+        <div className="panel-title-group">
+          <h2>Danh sách tấm</h2>
+          <span className="count-pill mono" title="Tổng số tấm đang mở">
+            {sheets.length}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="btn-icon-ghost"
+          onClick={onCollapse}
+          title="Thu gọn danh sách tấm để mở rộng Bản vẽ 2D"
+          aria-label="Thu gọn danh sách tấm"
         >
-          {sheets.length} tấm
-        </span>
+          <IconChevronLeft className="ui-icon-sm" />
+        </button>
       </div>
 
-      <div className="panel-body sheet-list-body">
-        <div
-          className={`dropzone ${isDragging ? 'dropzone-active' : ''}`}
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
-          onClick={() => fileInputRef.current?.click()}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              fileInputRef.current?.click();
-            }
-          }}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".cnc,.CNC"
-            multiple
-            hidden
-            onChange={handleFileChange}
-          />
-          <p className="dropzone-title">Kéo thả hoặc chọn tệp .CNC</p>
-          <p className="dropzone-hint">Tự động tối ưu khi nạp · Phím ↑↓←→ đổi tấm nhanh</p>
-        </div>
+      <div className="left-tools-bar">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".cnc,.CNC"
+          multiple
+          hidden
+          onChange={handleFileChange}
+        />
 
-        {supportsDirectoryAccess ? (
-          <div className="dir-open-box">
-            {needsDirectoryReconnect ? (
-              <div className="dir-reconnect-card">
-                {hasCncRoot && cncRootName ? (
-                  <span className="dir-root-caption" title={`Thư mục gốc CNC: ${cncRootName}`}>
-                    Gốc CNC: <strong>{cncRootName}</strong>
-                  </span>
-                ) : null}
-                <button
-                  type="button"
-                  className="btn-dir-reconnect btn-dir-open"
-                  disabled={busyDirAction}
-                  onClick={onReconnectDirectories}
-                  title="Xác nhận lại quyền đọc ghi 1 lần duy nhất cho cả phiên làm việc"
-                >
-                  {isReconnectingDirs ? 'Đang kết nối lại...' : 'Kết nối lại thư mục CNC'}
-                </button>
-              </div>
-            ) : null}
+        <div className="left-add-row">
+          <button
+            type="button"
+            className={`btn-drop-compact ${isDragging ? 'btn-drop-compact-active' : ''}`}
+            onClick={() => fileInputRef.current?.click()}
+            title="Kéo thả tệp CNC vào cột này hoặc bấm để chọn nhiều tệp"
+          >
+            <IconPlus className="ui-icon-xs" />
+            <span>Tệp</span>
+          </button>
 
-            {!hasCncRoot ? (
-              <button
-                type="button"
-                className="btn-dir-root-pick btn-dir-open"
-                disabled={busyDirAction}
-                onClick={onPickCncRootDirectory}
-                title="Chọn 1 lần thư mục cha chứa các thư mục lệnh sản xuất để mở 1 chạm không hiện hộp thoại"
+          <div className="sample-popover-anchor" ref={samplePopoverRef}>
+            <button
+              type="button"
+              className={`btn-sample-trigger ${isSamplePopoverOpen ? 'btn-sample-trigger-open' : ''}`}
+              aria-expanded={isSamplePopoverOpen}
+              aria-haspopup="dialog"
+              onClick={() => setIsSamplePopoverOpen((v) => !v)}
+              title="Mở danh sách tệp mẫu xưởng để nạp nhanh từng tệp"
+            >
+              <IconFileList className="ui-icon-xs" />
+              <span>Danh sách tệp mẫu</span>
+            </button>
+
+            {isSamplePopoverOpen && (
+              <div
+                className="workbench-popover sample-popover"
+                role="dialog"
+                aria-label="Danh sách tệp mẫu xưởng"
               >
-                Chọn thư mục gốc CNC
-              </button>
-            ) : cncRootGranted ? (
-              <div className="cnc-root-browser">
-                <div className="cnc-root-header">
-                  <span className="cnc-root-title" title={`Thư mục gốc CNC: ${cncRootName}`}>
-                    Gốc: <strong>{cncRootName}</strong>
-                  </span>
-                  <div className="cnc-root-header-actions">
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      disabled={busyDirAction || isLoadingSubdirs}
-                      onClick={onRefreshCncSubdirectories}
-                      title="Quét lại danh sách thư mục lệnh sản xuất mới"
-                    >
-                      {isLoadingSubdirs ? '...' : 'Làm mới'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      disabled={busyDirAction}
-                      onClick={onPickCncRootDirectory}
-                      title="Đổi sang Thư mục gốc CNC khác"
-                    >
-                      Đổi
-                    </button>
-                  </div>
+                <div className="popover-head">
+                  <span className="popover-title">Danh sách tệp mẫu</span>
+                  <span className="count-pill mono">{sampleFiles.length} tệp</span>
                 </div>
-
-                <input
-                  type="search"
-                  className="lsx-search-input"
-                  value={subdirQuery}
-                  onChange={(e) => setSubdirQuery(e.target.value)}
-                  placeholder="Tìm mã LSX..."
-                  aria-label="Tìm nhanh thư mục theo mã LSX"
-                />
-
-                {isLoadingSubdirs ? (
-                  <p className="lsx-list-empty">Đang quét danh sách LSX...</p>
-                ) : filteredSubdirs.length === 0 ? (
-                  <p className="lsx-list-empty">
-                    {cncSubdirs.length === 0
-                      ? 'Chưa có thư mục lệnh sản xuất nào'
-                      : 'Không tìm thấy mã LSX phù hợp'}
-                  </p>
+                <div className="search-input-wrap">
+                  <IconSearch className="search-input-icon" />
+                  <input
+                    ref={sampleSearchInputRef}
+                    type="search"
+                    className="compact-search-input"
+                    value={sampleQuery}
+                    onChange={(e) => setSampleQuery(e.target.value)}
+                    placeholder="Tìm tên tệp mẫu..."
+                    aria-label="Tìm tên tệp mẫu"
+                  />
+                </div>
+                {filteredSamples.length === 0 ? (
+                  <p className="popover-empty">Không tìm thấy tệp mẫu phù hợp</p>
                 ) : (
-                  <ul className="lsx-subdir-list" aria-label="Danh sách thư mục lệnh sản xuất">
-                    {filteredSubdirs.map((sub) => {
-                      const isCurrent =
-                        hasActiveDirectory &&
-                        activeDirectoryName.toLowerCase() === sub.name.toLowerCase();
+                  <ul className="sample-popover-list">
+                    {filteredSamples.map((name) => {
+                      const isLoaded = loadedNameSet.has(name.toLowerCase());
+                      const isLoading = loadingSample === name;
                       return (
-                        <li key={sub.name}>
+                        <li key={name}>
                           <button
                             type="button"
-                            className={`lsx-subdir-btn ${isCurrent ? 'lsx-subdir-btn-active' : ''}`}
-                            disabled={busyDirAction}
-                            onClick={() => onOpenSubdirectory(sub)}
-                            title={`Mở nhanh thư mục ${sub.name}`}
+                            className={`sample-popover-item ${isLoaded ? 'sample-popover-item-loaded' : ''}`}
+                            disabled={Boolean(loadingSample)}
+                            onClick={() => onLoadSample(name)}
                           >
-                            <span className="lsx-subdir-name">{sub.name}</span>
-                            {isCurrent ? <span className="lsx-subdir-dot" aria-hidden="true" /> : null}
+                            <span className="mono sample-item-name">{name}</span>
+                            <span className="sample-item-state">
+                              {isLoading ? 'Đang nạp...' : isLoaded ? 'Đã mở' : 'Nạp'}
+                            </span>
                           </button>
                         </li>
                       );
@@ -235,96 +267,91 @@ export function SheetListPanel({
                   </ul>
                 )}
               </div>
-            ) : null}
-
-            <button
-              type="button"
-              className="btn-secondary btn-dir-open"
-              disabled={busyDirAction}
-              onClick={onOpenDirectory}
-              title="Mở một thư mục cắt lẻ nằm ngoài Thư mục gốc CNC"
-            >
-              {isOpeningDir ? 'Đang quét thư mục...' : 'Mở thư mục lẻ'}
-            </button>
-
-            {hasActiveDirectory && activeDirectoryName ? (
-              <div className="active-dir-chip" title={`Thư mục đang mở: ${activeDirectoryName}`}>
-                <span>Đang mở:</span>
-                <strong>{activeDirectoryName}</strong>
-              </div>
-            ) : null}
-            {hasActiveDirectory && skippedRebuiltCount > 0 ? (
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                disabled={busyDirAction}
-                onClick={onViewRebuiltFiles}
-                title="Mở xem mô phỏng các tệp đã tối ưu trong thư mục đang chọn"
-              >
-                Xem lại tệp đã tối ưu ({skippedRebuiltCount})
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-
-        <div className="sample-bar">
-          <span className="sample-label">Nạp nhanh tệp mẫu xưởng:</span>
-          <div className="sample-buttons">
-            {SAMPLE_FILES.map((name) => (
-              <button
-                key={name}
-                type="button"
-                className="btn-sample"
-                disabled={loadingSample === name}
-                onClick={() => onLoadSample(name)}
-              >
-                {loadingSample === name ? 'Đang nạp...' : name}
-              </button>
-            ))}
+            )}
           </div>
         </div>
 
+        <div className="search-input-wrap">
+          <IconSearch className="search-input-icon" />
+          <input
+            type="search"
+            className="compact-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Tìm tên tấm trong lô..."
+            aria-label="Tìm tên tấm trong lô"
+          />
+        </div>
+
+        <div className="sheet-filter-row" role="tablist" aria-label="Lọc danh sách tấm">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filterMode === 'all'}
+            className={`filter-chip ${filterMode === 'all' ? 'filter-chip-active' : ''}`}
+            onClick={() => setFilterMode('all')}
+          >
+            Tất cả <span className="mono">{counts.all}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filterMode === 'warn'}
+            className={`filter-chip ${counts.warn > 0 ? 'filter-chip-warn' : ''} ${
+              filterMode === 'warn' ? 'filter-chip-warn-active' : ''
+            }`}
+            onClick={() => setFilterMode('warn')}
+            title="Lọc các tấm đang tắt Cắt an toàn, có lỗi bản vẽ hoặc vượt khổ Y"
+          >
+            Cảnh báo <span className="mono">{counts.warn}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filterMode === 'edited'}
+            className={`filter-chip ${filterMode === 'edited' ? 'filter-chip-active' : ''}`}
+            onClick={() => setFilterMode('edited')}
+            title="Lọc các tấm đã chỉnh sửa bố trí 2D"
+          >
+            Đã sửa <span className="mono">{counts.edited}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="panel-body sheet-list-scroll">
         {sheets.length === 0 ? (
-          <div className="empty-box">
+          <div className="empty-box-compact">
             <p className="empty-title">Chưa có tấm nào</p>
             <p className="empty-hint">
-              Kéo thả tệp <code>.CNC</code> vào khung trên, mở thư mục trực tiếp hoặc bấm nút nạp nhanh{' '}
-              <code>197.CNC</code> / <code>16617.CNC</code>.
+              Kéo thả tệp CNC vào đây, bấm <strong>Mở thư mục</strong> trên đầu trang hoặc chọn từ{' '}
+              <strong>Danh sách tệp mẫu</strong>.
             </p>
           </div>
+        ) : filteredSheets.length === 0 ? (
+          <div className="empty-box-compact">
+            <p className="empty-title">Không có tấm phù hợp</p>
+            <button
+              type="button"
+              className="btn-link-inline"
+              onClick={() => {
+                setSearchQuery('');
+                setFilterMode('all');
+              }}
+            >
+              Hiển thị lại tất cả {sheets.length} tấm
+            </button>
+          </div>
         ) : (
-          <>
-            <ul className="sheet-items">
-              {sheets.map((item) => {
+          <ul className="sheet-items-compact">
+            {filteredSheets.map(
+              ({ item, isRebuiltFile, hasCamductErr, isOverY, isUnsafe, isEdited, cfg }) => {
                 const isSelected = item.id === selectedId;
-                const isRebuiltFile = Boolean(item.isRebuiltFile || item.alreadyOptimized);
-                const hasCamductErr = !isRebuiltFile && item.validation.hasCamductErrors;
-                const isOverY = item.validation.exceedsMaxY;
-                const statusClass =
-                  hasCamductErr || isOverY ? 'status-danger' : 'status-ok';
-                const statusText = hasCamductErr
-                  ? `Lỗi (${item.validation.camductErrors.length})`
-                  : isOverY
-                    ? 'Vượt khổ Y'
-                    : 'Đạt';
-                const ripLabel = item.validation.ripCut
-                  ? `Cắt đứt X${item.validation.ripCut.contour.startPoint.x.toFixed(1)}`
-                  : 'Không có cắt đứt';
-                const cfg = sheetConfigsById?.[item.id];
-                const sheetRemnantMode = cfg?.remnantMode ?? defaultRemnantMode;
-                const remnantLabel = REMNANT_BADGE_MAP[sheetRemnantMode] || 'Tắt';
-                const hasGapOnSheet = Boolean(cfg?.microJointEnabled);
-                const isUnsafe = !isRebuiltFile && (cfg ? cfg.safeCutEnabled === false : false);
                 const isPendingAuto = !isRebuiltFile && cfg?.autoPilotStatus === 'pending';
-                const holeLabel = cfg?.holeCutMode === 'after' ? 'Sau' : 'Trước';
-                const hasBridge = Boolean(cfg?.bridgeCutEnabled);
-                const dividerCount = item.validation.dividers?.length ?? 0;
-                const nestedCount = item.validation.nestedParts?.length ?? 0;
-
                 const cardClasses = [
-                  'sheet-card',
-                  isSelected ? 'sheet-card-active' : 'sheet-card-compact',
-                  isUnsafe ? 'sheet-card-unsafe' : '',
+                  'sheet-row-card',
+                  isSelected ? 'sheet-row-card-active' : '',
+                  isUnsafe ? 'sheet-row-card-unsafe' : '',
+                  hasCamductErr || isOverY ? 'sheet-row-card-danger' : '',
                 ]
                   .filter(Boolean)
                   .join(' ');
@@ -339,138 +366,84 @@ export function SheetListPanel({
                     className={cardClasses}
                     onClick={() => onSelectSheet(item.id)}
                   >
-                    <div className="sheet-card-top">
-                      <span className="sheet-name" title={item.name}>
+                    <div className="sheet-row-top">
+                      <span className="sheet-row-name mono" title={item.name}>
                         {item.name}
                       </span>
-                      <div className="sheet-card-actions">
-                        {(!isRebuiltFile || isOverY) && (
-                          <span className={`status-pill ${statusClass}`}>{statusText}</span>
-                        )}
-                        {isRebuiltFile && (
+                      <button
+                        type="button"
+                        className="btn-icon-remove sheet-row-remove"
+                        title={`Xóa ${item.name}`}
+                        aria-label={`Xóa ${item.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveSheet(item.id);
+                        }}
+                      >
+                        <IconClose className="ui-icon-xs" />
+                      </button>
+                    </div>
+
+                    <div className="sheet-row-bottom">
+                      <div className="sheet-row-badges">
+                        {isRebuiltFile ? (
                           <span
-                            className="status-pill status-optimized"
-                            title="Tệp đã tối ưu — chế độ chỉ xem mô phỏng, không chạy lại tối ưu"
+                            className="s-badge s-badge-rebuilt"
+                            title="Tệp đã tối ưu, chế độ chỉ xem mô phỏng"
                           >
                             Đã tối ưu
                           </span>
-                        )}
-                        {!isRebuiltFile && item.hasGeometryEdits && (
-                          <span
-                            className="status-pill status-edited"
-                            title="Bố trí hình học 2D của tấm này đã được chỉnh sửa tay"
-                          >
-                            Đã sửa 2D
+                        ) : hasCamductErr ? (
+                          <span className="s-badge s-badge-danger">
+                            Lỗi {item.validation.camductErrors.length}
                           </span>
-                        )}
-                        {isPendingAuto ? (
+                        ) : isOverY ? (
+                          <span className="s-badge s-badge-danger">Vượt khổ Y</span>
+                        ) : isPendingAuto ? (
+                          <span className="s-badge s-badge-pending">Đang tối ưu</span>
+                        ) : isUnsafe ? (
                           <span
-                            className="status-pill status-pending"
-                            title="Đang tự động đánh giá 8 tổ hợp cắt"
+                            className="s-badge s-badge-warn"
+                            title="Tấm này đang tắt Cắt an toàn, cần kiểm tra va chạm đầu cắt"
                           >
-                            Đang tối ưu
+                            <IconWarning className="ui-icon-xxs" />
+                            <span>Tắt an toàn</span>
                           </span>
                         ) : (
-                          isUnsafe && (
-                            <span
-                              className="status-pill status-unsafe"
-                              title="Tấm này đang bỏ tích Cắt An Toàn (chú ý kiểm tra va chạm đầu cắt)"
-                            >
-                              ⚠ Không AT
-                            </span>
-                          )
+                          <span className="s-status-ok">
+                            <i className="s-dot-ok" aria-hidden="true" />
+                            Đạt
+                          </span>
                         )}
-                        <button
-                          type="button"
-                          className="btn-icon-remove"
-                          title="Xóa tấm này"
-                          aria-label={`Xóa ${item.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onRemoveSheet(item.id);
-                          }}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    </div>
 
-                    {isSelected && (
-                      <div className="sheet-card-details">
-                        <div className="sheet-meta">
-                          <span>
-                            {item.validation.parts.length} chi tiết
-                            {nestedCount > 0 ? ` (${nestedCount} lồng)` : ''}
+                        {isEdited && (
+                          <span
+                            className="s-badge s-badge-edited"
+                            title="Bố trí hình học 2D đã được chỉnh sửa"
+                          >
+                            Sửa 2D
                           </span>
-                          <span>·</span>
-                          <span>{item.validation.holes.length} lỗ</span>
-                          {dividerCount > 0 && (
-                            <>
-                              <span>·</span>
-                              <span>{dividerCount} đường chia</span>
-                            </>
-                          )}
-                        </div>
-                        <div className="sheet-meta">
-                          <span>
-                            Rộng Y: {item.validation.partsBounds.maxY.toFixed(1)} mm
-                          </span>
-                          <span>·</span>
-                          <span>
-                            Dài X: {item.validation.bounds.maxX.toFixed(1)} mm
-                          </span>
-                        </div>
-                        <div className="sheet-meta">
-                          <span>{ripLabel}</span>
-                          <span>·</span>
-                          <span>Gap: {hasGapOnSheet ? 'Bật' : 'Tắt'}</span>
-                        </div>
-                        <div className="sheet-meta">
-                          <span>Lỗ: {holeLabel}</span>
-                          <span>·</span>
-                          <span>Nối cầu: {hasBridge ? 'Bật' : 'Tắt'}</span>
-                          <span>·</span>
-                          <span className={isUnsafe ? 'text-unsafe-inline' : undefined}>
-                            AT: {isUnsafe ? 'Tắt' : 'Bật'}
-                          </span>
-                        </div>
-                        <div className="sheet-meta sheet-meta-remnant">
-                          <span>Tôn thừa: {remnantLabel}</span>
-                        </div>
+                        )}
                       </div>
-                    )}
+
+                      <span className="sheet-row-metrics mono">
+                        {item.validation.parts.length} phôi ·{' '}
+                        {formatLengthMeters(item.validation.bounds.maxX)}
+                      </span>
+                    </div>
                   </li>
                 );
-              })}
-            </ul>
-
-            {supportsDirectoryAccess && hasActiveDirectory && (
-              <div className="dir-batch-actions">
-                <button
-                  type="button"
-                  className="btn-dir-overwrite btn-batch-list"
-                  disabled={!canDownloadBatch || isSavingDir}
-                  onClick={onOverwriteDirectory}
-                >
-                  {isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}
-                </button>
-              </div>
+              },
             )}
-
-            <button
-              type="button"
-              className="btn-secondary btn-batch-list"
-              disabled={!canDownloadBatch || isExportingBatch}
-              onClick={onDownloadBatchZip}
-            >
-              {isExportingBatch
-                ? 'Đang đóng gói .ZIP...'
-                : canDownloadBatch
-                  ? `Tải tất cả ${sheets.length} tấm (.ZIP)`
-                  : 'Chưa có thay đổi để tải .ZIP'}
-            </button>
-          </>
+          </ul>
         )}
+      </div>
+
+      <div className="left-panel-footer">
+        <span>Phím ↑ ↓ đổi tấm</span>
+        <span className="mono">
+          {selectedPosition > 0 ? `${selectedPosition} của ${sheets.length}` : `${sheets.length} tấm`}
+        </span>
       </div>
     </aside>
   );

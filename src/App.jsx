@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CNC_GUARDRAILS,
   DEFAULT_MIN_PART_GAP_MM,
@@ -68,7 +68,37 @@ import { SheetListPanel } from './components/SheetListPanel.jsx';
 import { CadCanvasPanel } from './components/CadCanvasPanel.jsx';
 import { ParametersPanel } from './components/ParametersPanel.jsx';
 import { WorkshopSettingsModal } from './components/WorkshopSettingsModal.jsx';
+import {
+  IconBrand,
+  IconClose,
+  IconDownload,
+  IconEye,
+  IconFolder,
+  IconRefresh,
+  IconSave,
+  IconSearch,
+  IconSettings,
+  IconUpload,
+  IconWarning,
+} from './components/UiIcons.jsx';
 import './App.css';
+
+const FIXTURE_CNC_GLOB = import.meta.glob('../tests/fixtures/cnc/*.{cnc,CNC}', {
+  query: '?raw',
+  import: 'default',
+});
+
+const FIXTURE_SAMPLE_MAP = new Map();
+for (const [fullPath, loader] of Object.entries(FIXTURE_CNC_GLOB)) {
+  const filename = fullPath.split('/').pop();
+  if (filename) {
+    FIXTURE_SAMPLE_MAP.set(filename, loader);
+  }
+}
+
+const FIXTURE_SAMPLE_NAMES = Array.from(FIXTURE_SAMPLE_MAP.keys()).sort((a, b) =>
+  a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' }),
+);
 
 function createInitialParams() {
   const workshop = loadWorkshopSettings();
@@ -402,12 +432,49 @@ export function App() {
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
   const [noticeMsg, setNoticeMsg] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
+  const [isLeftCollapsed, setIsLeftCollapsed] = useState(false);
+  const [isDirMenuOpen, setIsDirMenuOpen] = useState(false);
+  const [dirSubdirQuery, setDirSubdirQuery] = useState('');
+  const deferredDirSubdirQuery = useDeferredValue(dirSubdirQuery);
   const headerInputRef = useRef(null);
+  const dirMenuRef = useRef(null);
   const supportsDirectoryAccess = isDirectoryAccessSupported();
 
   const needsDirectoryReconnect =
     (Boolean(cncRootHandle) && cncRootPermission !== 'granted') ||
     (Boolean(backupRootHandle) && backupRootPermission !== 'granted');
+
+  const filteredCncSubdirs = useMemo(() => {
+    const q = deferredDirSubdirQuery.trim().toLowerCase();
+    if (!q) return cncSubdirs;
+    return cncSubdirs.filter((dir) => dir.name.toLowerCase().includes(q));
+  }, [cncSubdirs, deferredDirSubdirQuery]);
+
+  useEffect(() => {
+    if (!isDirMenuOpen) return undefined;
+    const onPointerDown = (e) => {
+      if (dirMenuRef.current && !dirMenuRef.current.contains(e.target)) {
+        setIsDirMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setIsDirMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isDirMenuOpen]);
+
+  useEffect(() => {
+    if (!noticeMsg || skippedRebuiltCount > 0) return undefined;
+    const timer = window.setTimeout(() => setNoticeMsg(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [noticeMsg, skippedRebuiltCount]);
 
   useEffect(() => {
     if (!supportsDirectoryAccess) return undefined;
@@ -854,8 +921,14 @@ export function App() {
     setLoadingSample(filename);
     setErrorMsg(null);
     try {
-      const loaded = await loadSampleCncFile(filename);
-      addParsedSheets([loaded]);
+      const fixtureLoader = FIXTURE_SAMPLE_MAP.get(filename);
+      if (fixtureLoader) {
+        const rawText = await fixtureLoader();
+        addParsedSheets([{ name: filename, rawText }]);
+      } else {
+        const loaded = await loadSampleCncFile(filename);
+        addParsedSheets([loaded]);
+      }
     } catch (err) {
       setErrorMsg(err?.message || `Không nạp được tệp mẫu ${filename}.`);
     } finally {
@@ -2283,15 +2356,339 @@ export function App() {
       : `${backupRootName}/${BACKUP_ROOT_DIR_NAME}/${backupSubdirPreview}`
     : `${BACKUP_ROOT_DIR_NAME}/${backupSubdirPreview}`;
 
+  const selectedSheetIndex = useMemo(
+    () => sheetsWithValidation.findIndex((s) => s.id === selectedId),
+    [sheetsWithValidation, selectedId],
+  );
+
+  const handleSelectPrevSheet = () => {
+    if (selectedSheetIndex <= 0) return;
+    handleSelectSheetSafe(sheetsWithValidation[selectedSheetIndex - 1].id);
+  };
+
+  const handleSelectNextSheet = () => {
+    if (selectedSheetIndex === -1 || selectedSheetIndex >= sheetsWithValidation.length - 1) return;
+    handleSelectSheetSafe(sheetsWithValidation[selectedSheetIndex + 1].id);
+  };
+
+  const busyDirAction = isOpeningDir || isSavingDir || isReconnectingDirs;
+
   return (
     <div className="app-shell">
       <header className="app-header">
-        <div className="app-brand">
+        <div className="header-left">
+          <div className="brand-mark" aria-hidden="true">
+            <IconBrand className="ui-icon" />
+          </div>
           <h1>Tối ưu đường cắt CNC</h1>
-          <span className="phase-tag">Tự động tối ưu · Chỉnh sửa 2D · Tôn thừa &amp; Khung chữ L · Soi lỗi CAMduct</span>
+          {supportsDirectoryAccess && activeDirHandle && activeDirectoryName && (
+            <span
+              className="active-dir-header-chip"
+              title={`Thư mục đang mở: ${activeDirectoryName}`}
+            >
+              <IconFolder className="ui-icon-xs" />
+              <strong>{activeDirectoryName}</strong>
+            </span>
+          )}
+        </div>
+
+        <div className="header-center">
+          <input
+            ref={headerInputRef}
+            type="file"
+            accept=".cnc,.CNC"
+            multiple
+            hidden
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                handleUploadFiles(e.target.files);
+                e.target.value = '';
+              }
+            }}
+          />
+
+          <button
+            type="button"
+            className="btn-secondary btn-header"
+            onClick={() => headerInputRef.current?.click()}
+            title="Chọn một hoặc nhiều tệp CNC từ máy tính"
+          >
+            <IconUpload className="ui-icon-sm" />
+            <span>Nạp tệp CNC</span>
+          </button>
+
+          {supportsDirectoryAccess && (
+            <div className="dir-popover-anchor" ref={dirMenuRef}>
+              <button
+                type="button"
+                className={`btn-secondary btn-header ${
+                  isDirMenuOpen ? 'btn-header-open' : ''
+                } ${needsDirectoryReconnect ? 'btn-header-warn' : ''}`}
+                aria-expanded={isDirMenuOpen}
+                aria-haspopup="dialog"
+                disabled={busyDirAction}
+                onClick={() => setIsDirMenuOpen((v) => !v)}
+                title="Mở thư mục lệnh sản xuất từ Thư mục gốc CNC, kết nối lại quyền, mở thư mục lẻ hoặc xem lại tệp đã tối ưu"
+              >
+                <IconFolder className="ui-icon-sm" />
+                <span>{isOpeningDir ? 'Đang mở...' : 'Mở thư mục'}</span>
+                {needsDirectoryReconnect && (
+                  <i className="header-dot-warn" aria-hidden="true" />
+                )}
+              </button>
+
+              {isDirMenuOpen && (
+                <div
+                  className="workbench-popover dir-popover"
+                  role="dialog"
+                  aria-label="Mở thư mục CNC"
+                >
+                  <div className="popover-head">
+                    <span className="popover-title">Thư mục làm việc CNC</span>
+                    {activeDirHandle && activeDirectoryName ? (
+                      <span className="dir-popover-active-pill" title={activeDirectoryName}>
+                        Đang mở: {activeDirectoryName}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {/* 1. Kết nối lại thư mục CNC khi phiên mới cần cấp lại quyền */}
+                  {needsDirectoryReconnect && (
+                    <div className="dir-reconnect-card">
+                      {cncRootHandle && cncRootName ? (
+                        <span
+                          className="dir-root-caption"
+                          title={`Thư mục gốc CNC: ${cncRootName}`}
+                        >
+                          Gốc CNC: <strong>{cncRootName}</strong>
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn-dir-reconnect btn-dir-open"
+                        disabled={busyDirAction}
+                        onClick={handleReconnectWorkshopDirectories}
+                        title="Xác nhận lại quyền đọc ghi một lần cho cả phiên làm việc"
+                      >
+                        <IconWarning className="ui-icon-sm" />
+                        <span>
+                          {isReconnectingDirs ? 'Đang kết nối lại...' : 'Kết nối lại thư mục CNC'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* 2. Danh sách LSX 1 chạm từ Thư mục gốc CNC có ô tìm mã */}
+                  {!cncRootHandle ? (
+                    <button
+                      type="button"
+                      className="btn-dir-root-pick btn-dir-open"
+                      disabled={busyDirAction}
+                      onClick={handlePickCncRootDirectory}
+                      title="Chọn một lần thư mục cha chứa các thư mục lệnh sản xuất để mở nhanh một chạm"
+                    >
+                      <IconFolder className="ui-icon-sm" />
+                      <span>Chọn thư mục gốc CNC</span>
+                    </button>
+                  ) : cncRootPermission === 'granted' ? (
+                    <div className="cnc-root-browser">
+                      <div className="cnc-root-header">
+                        <span
+                          className="cnc-root-title"
+                          title={`Thư mục gốc CNC: ${cncRootName}`}
+                        >
+                          Gốc: <strong>{cncRootName}</strong>
+                        </span>
+                        <div className="cnc-root-header-actions">
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            disabled={busyDirAction || isLoadingSubdirs}
+                            onClick={handleRefreshCncSubdirectories}
+                            title="Quét lại danh sách thư mục lệnh sản xuất mới"
+                          >
+                            <IconRefresh className="ui-icon-xs" />
+                            <span>{isLoadingSubdirs ? '...' : 'Làm mới'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            disabled={busyDirAction}
+                            onClick={handlePickCncRootDirectory}
+                            title="Đổi sang Thư mục gốc CNC khác"
+                          >
+                            Đổi
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="search-input-wrap">
+                        <IconSearch className="search-input-icon" />
+                        <input
+                          type="search"
+                          className="compact-search-input"
+                          value={dirSubdirQuery}
+                          onChange={(e) => setDirSubdirQuery(e.target.value)}
+                          placeholder="Tìm mã lệnh sản xuất..."
+                          aria-label="Tìm nhanh thư mục theo mã lệnh sản xuất"
+                        />
+                      </div>
+
+                      {isLoadingSubdirs ? (
+                        <p className="lsx-list-empty">Đang quét danh sách lệnh sản xuất...</p>
+                      ) : filteredCncSubdirs.length === 0 ? (
+                        <p className="lsx-list-empty">
+                          {cncSubdirs.length === 0
+                            ? 'Chưa có thư mục lệnh sản xuất nào'
+                            : 'Không tìm thấy mã lệnh phù hợp'}
+                        </p>
+                      ) : (
+                        <ul
+                          className="lsx-subdir-list"
+                          aria-label="Danh sách thư mục lệnh sản xuất"
+                        >
+                          {filteredCncSubdirs.map((sub) => {
+                            const isCurrent =
+                              Boolean(activeDirHandle) &&
+                              activeDirectoryName.toLowerCase() === sub.name.toLowerCase();
+                            return (
+                              <li key={sub.name}>
+                                <button
+                                  type="button"
+                                  className={`lsx-subdir-btn ${
+                                    isCurrent ? 'lsx-subdir-btn-active' : ''
+                                  }`}
+                                  disabled={busyDirAction}
+                                  onClick={() => {
+                                    setIsDirMenuOpen(false);
+                                    handleOpenSubdirectory(sub);
+                                  }}
+                                  title={`Mở nhanh thư mục ${sub.name}`}
+                                >
+                                  <span className="lsx-subdir-name">{sub.name}</span>
+                                  {isCurrent ? (
+                                    <span className="lsx-subdir-dot" aria-hidden="true" />
+                                  ) : null}
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  ) : null}
+
+                  {/* 3. Mở thư mục lẻ & 4. Xem lại tệp đã tối ưu */}
+                  <div className="dir-popover-footer">
+                    <button
+                      type="button"
+                      className="btn-secondary btn-dir-open"
+                      disabled={busyDirAction}
+                      onClick={() => {
+                        setIsDirMenuOpen(false);
+                        handleOpenDirectory();
+                      }}
+                      title="Mở một thư mục cắt lẻ nằm ngoài Thư mục gốc CNC"
+                    >
+                      <IconFolder className="ui-icon-sm" />
+                      <span>{isOpeningDir ? 'Đang quét thư mục...' : 'Mở thư mục lẻ'}</span>
+                    </button>
+
+                    {Boolean(activeDirHandle) && skippedRebuiltCount > 0 && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-dir-open btn-view-rebuilt"
+                        disabled={busyDirAction}
+                        onClick={() => {
+                          setIsDirMenuOpen(false);
+                          handleViewRebuiltFiles();
+                        }}
+                        title="Mở xem mô phỏng các tệp đã tối ưu trong thư mục đang chọn"
+                      >
+                        <IconEye className="ui-icon-sm" />
+                        <span>Xem lại tệp đã tối ưu ({skippedRebuiltCount})</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {supportsDirectoryAccess && needsDirectoryReconnect && (
+            <button
+              type="button"
+              className="btn-dir-reconnect btn-header"
+              disabled={busyDirAction}
+              onClick={handleReconnectWorkshopDirectories}
+              title="Xác nhận lại quyền đọc ghi một lần cho phiên làm việc hiện tại"
+            >
+              <IconWarning className="ui-icon-sm" />
+              <span>{isReconnectingDirs ? 'Đang kết nối...' : 'Kết nối lại thư mục CNC'}</span>
+            </button>
+          )}
+        </div>
+
+        <div className="header-right">
+          <button
+            type="button"
+            className="btn-ghost btn-header"
+            onClick={() => setIsSettingsOpen(true)}
+            title="Cài đặt khổ tôn, ngưỡng tôn thừa, khe an toàn, khung chữ L, Gap giữ phôi và thư mục sao lưu"
+          >
+            <IconSettings className="ui-icon-sm" />
+            <span>Cài đặt xưởng</span>
+          </button>
+
+          <span className="header-divider" aria-hidden="true" />
+
+          {supportsDirectoryAccess && activeDirHandle ? (
+            <button
+              type="button"
+              className="btn-dir-overwrite btn-header"
+              disabled={!canDownloadBatch || isSavingDir}
+              onClick={handleRequestOverwriteDirectory}
+              title={`Sao lưu bản gốc ra ngoài (${backupTargetPathPreview}) rồi ghi đè trực tiếp vào "${activeDirectoryName}"`}
+            >
+              <IconSave className="ui-icon-sm" />
+              <span>{isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}</span>
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            className="btn-secondary btn-header"
+            disabled={!canDownloadBatch || isExportingBatch}
+            onClick={handleDownloadBatchZip}
+            title="Xuất tất cả các tấm đã nạp thành một gói nén tải về máy"
+          >
+            <IconDownload className="ui-icon-sm" />
+            <span>
+              {isExportingBatch
+                ? 'Đang đóng gói...'
+                : `Tải cả lô (${sheetsWithValidation.length})`}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="btn-primary btn-header"
+            disabled={!canDownloadSingle}
+            onClick={handleDownloadCnc}
+            title="Tải tệp CNC đã tối ưu của tấm đang xem"
+          >
+            <IconDownload className="ui-icon-sm" />
+            <span>Tải tệp CNC</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Thông báo nổi góc trên phải Bản vẽ (không làm vỡ thanh đầu trang) */}
+      {(noticeMsg || errorMsg) && (
+        <div className="floating-toast-stack" role="status" aria-live="polite">
           {noticeMsg && (
-            <span className="header-notice">
-              {noticeMsg}
+            <div className="floating-toast floating-toast-ok">
+              <span>{noticeMsg}</span>
               {supportsDirectoryAccess && activeDirHandle && skippedRebuiltCount > 0 && (
                 <button
                   type="button"
@@ -2308,143 +2705,43 @@ export function App() {
                 aria-label="Đóng thông báo"
                 onClick={() => setNoticeMsg(null)}
               >
-                ×
+                <IconClose className="ui-icon-xs" />
               </button>
-            </span>
+            </div>
           )}
           {errorMsg && (
-            <span className="header-error">
-              {errorMsg}
+            <div className="floating-toast floating-toast-err" role="alert">
+              <IconWarning className="ui-icon-sm" />
+              <span>{errorMsg}</span>
               <button
                 type="button"
                 className="btn-dismiss-msg"
                 aria-label="Đóng cảnh báo lỗi"
                 onClick={() => setErrorMsg(null)}
               >
-                ×
+                <IconClose className="ui-icon-xs" />
               </button>
-            </span>
+            </div>
           )}
         </div>
-        <div className="header-actions">
-          <input
-            ref={headerInputRef}
-            type="file"
-            accept=".cnc,.CNC"
-            multiple
-            hidden
-            onChange={(e) => {
-              if (e.target.files?.length) {
-                handleUploadFiles(e.target.files);
-                e.target.value = '';
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={() => setIsSettingsOpen(true)}
-            title="Cài đặt khổ tôn, ngưỡng tôn thừa, khe an toàn, khung chữ L, Gap giữ phôi, Thư mục gốc CNC và nơi sao lưu bản gốc"
-          >
-            Cài đặt xưởng
-          </button>
-          {supportsDirectoryAccess && needsDirectoryReconnect ? (
-            <button
-              type="button"
-              className="btn-dir-reconnect"
-              disabled={isReconnectingDirs || isOpeningDir || isSavingDir}
-              onClick={handleReconnectWorkshopDirectories}
-              title="Xác nhận lại quyền đọc ghi 1 lần duy nhất cho phiên làm việc hiện tại"
-            >
-              {isReconnectingDirs ? 'Đang kết nối lại...' : 'Kết nối lại thư mục CNC'}
-            </button>
-          ) : null}
-          {supportsDirectoryAccess ? (
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={isOpeningDir || isSavingDir}
-              onClick={handleOpenDirectory}
-              title="Mở một thư mục cắt lẻ nằm ngoài Thư mục gốc CNC"
-            >
-              {isOpeningDir ? 'Đang mở...' : 'Mở thư mục lẻ'}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => headerInputRef.current?.click()}
-          >
-            Nạp tệp .CNC
-          </button>
-          {supportsDirectoryAccess && activeDirHandle ? (
-            <button
-              type="button"
-              className="btn-dir-overwrite"
-              disabled={!canDownloadBatch || isSavingDir}
-              onClick={handleRequestOverwriteDirectory}
-              title={`Sao lưu bản gốc ra ngoài (${backupTargetPathPreview}) rồi ghi đè trực tiếp vào "${activeDirectoryName}"`}
-            >
-              {isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={!canDownloadBatch || isExportingBatch}
-            onClick={handleDownloadBatchZip}
-            title="Xuất tất cả các tấm đã nạp thành 1 gói nén .ZIP"
-          >
-            {isExportingBatch
-              ? 'Đang nén .ZIP...'
-              : `Tải hàng loạt (${sheetsWithValidation.length} tấm .ZIP)`}
-          </button>
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={!canDownloadSingle}
-            onClick={handleDownloadCnc}
-          >
-            Tải tệp .CNC đã tối ưu
-          </button>
-        </div>
-      </header>
+      )}
 
-      <main className="workspace-grid">
-        <SheetListPanel
-          sheets={sheetsWithValidation}
-          selectedId={selectedId}
-          sheetConfigsById={sheetConfigsById}
-          defaultRemnantMode={params.remnantMode}
-          canDownloadBatch={canDownloadBatch}
-          isExportingBatch={isExportingBatch}
-          supportsDirectoryAccess={supportsDirectoryAccess}
-          hasCncRoot={Boolean(cncRootHandle)}
-          cncRootName={cncRootName}
-          cncRootGranted={cncRootPermission === 'granted'}
-          needsDirectoryReconnect={needsDirectoryReconnect}
-          isReconnectingDirs={isReconnectingDirs}
-          cncSubdirs={cncSubdirs}
-          isLoadingSubdirs={isLoadingSubdirs}
-          activeDirectoryName={activeDirectoryName}
-          hasActiveDirectory={Boolean(activeDirHandle)}
-          skippedRebuiltCount={skippedRebuiltCount}
-          isOpeningDir={isOpeningDir}
-          isSavingDir={isSavingDir}
-          onPickCncRootDirectory={handlePickCncRootDirectory}
-          onReconnectDirectories={handleReconnectWorkshopDirectories}
-          onRefreshCncSubdirectories={handleRefreshCncSubdirectories}
-          onOpenSubdirectory={handleOpenSubdirectory}
-          onOpenDirectory={handleOpenDirectory}
-          onViewRebuiltFiles={handleViewRebuiltFiles}
-          onOverwriteDirectory={handleRequestOverwriteDirectory}
-          onSelectSheet={handleSelectSheetSafe}
-          onRemoveSheet={handleRemoveSheet}
-          onUploadFiles={handleUploadFiles}
-          onLoadSample={handleLoadSample}
-          onDownloadBatchZip={handleDownloadBatchZip}
-          loadingSample={loadingSample}
-        />
+      <main className={`workspace-grid ${isLeftCollapsed ? 'workspace-grid-left-collapsed' : ''}`}>
+        {!isLeftCollapsed && (
+          <SheetListPanel
+            sheets={sheetsWithValidation}
+            selectedId={selectedId}
+            sheetConfigsById={sheetConfigsById}
+            sampleFiles={FIXTURE_SAMPLE_NAMES}
+            loadingSample={loadingSample}
+            onSelectSheet={handleSelectSheetSafe}
+            onRemoveSheet={handleRemoveSheet}
+            onUploadFiles={handleUploadFiles}
+            onLoadSample={handleLoadSample}
+            onCollapse={() => setIsLeftCollapsed(true)}
+          />
+        )}
+
         <CadCanvasPanel
           sheet={canvasSheet}
           validation={canvasValidation}
@@ -2457,6 +2754,12 @@ export function App() {
           activeMicroJointIds={canvasActiveMicroJointIds}
           activeBridgePartIds={canvasActiveBridgePartIds}
           customStartPoints={currentCustomStarts}
+          sheetIndex={selectedSheetIndex}
+          sheetCount={sheetsWithValidation.length}
+          onSelectPrevSheet={handleSelectPrevSheet}
+          onSelectNextSheet={handleSelectNextSheet}
+          isLeftCollapsed={isLeftCollapsed}
+          onExpandLeftPanel={() => setIsLeftCollapsed(false)}
           isEdit2DMode={isEdit2DMode}
           onToggleEdit2DMode={handleToggleEdit2DMode}
           hasUnsavedEdit2DChanges={hasUnsavedEdit2DChanges}
@@ -2490,6 +2793,7 @@ export function App() {
           onUpdateCustomRemnantRects={handleUpdateCustomRemnantRects}
           params={params}
         />
+
         <ParametersPanel
           sheet={selectedSheet}
           validation={selectedSheet?.validation ?? null}
@@ -2517,12 +2821,6 @@ export function App() {
           onDeleteAllStrayCuts={handleDeleteAllStrayCuts}
           params={params}
           onOpenWorkshopSettings={() => setIsSettingsOpen(true)}
-          sheetCount={sheetsWithValidation.length}
-          canDownloadSingle={canDownloadSingle}
-          canDownloadBatch={canDownloadBatch}
-          isExportingBatch={isExportingBatch}
-          onDownloadCnc={handleDownloadCnc}
-          onDownloadBatchZip={handleDownloadBatchZip}
         />
       </main>
 
@@ -2564,7 +2862,7 @@ export function App() {
                 aria-label="Ở lại Chỉnh sửa 2D"
                 onClick={() => setPendingEditExitAction(null)}
               >
-                ×
+                <IconClose className="ui-icon-sm" />
               </button>
             </div>
             <div className="confirm-modal-body">
@@ -2644,21 +2942,24 @@ export function App() {
                 aria-label="Đóng hộp thoại xác nhận"
                 onClick={() => setConfirmOverwriteOpen(false)}
               >
-                ×
+                <IconClose className="ui-icon-sm" />
               </button>
             </div>
             <div className="confirm-modal-body">
               <p>
-                Lưu các tấm có thay đổi vào thư mục <strong>{activeDirectoryName}</strong> với đuôi{' '}
-                <code>_Rebuild.CNC</code>?
+                Lưu các tấm có thay đổi vào thư mục <strong>{activeDirectoryName}</strong> với hậu
+                tố <code>_Rebuild.CNC</code>?
               </p>
               <p className="confirm-modal-note">
                 Các tệp gốc chưa tối ưu sẽ được di chuyển nguyên tên sang{' '}
-                <code>{backupTargetPathPreview}</code> (chỉ xóa tệp gốc khỏi thư mục cắt sau khi ghi xong cả 2 nơi, giữ sạch 100% thư mục cắt CNC).
+                <code>{backupTargetPathPreview}</code> (chỉ xóa tệp gốc khỏi thư mục cắt sau khi ghi
+                xong cả 2 nơi, giữ sạch 100% thư mục cắt CNC).
               </p>
             </div>
             <div className="workshop-modal-footer">
-              <span className="modal-subtitle">Tự động chốt các tấm đang tối ưu trước khi ghi</span>
+              <span className="modal-subtitle">
+                Tự động chốt các tấm đang tối ưu trước khi ghi
+              </span>
               <div className="modal-footer-right">
                 <button
                   type="button"
