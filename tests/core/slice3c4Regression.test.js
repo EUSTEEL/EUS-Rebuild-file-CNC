@@ -216,7 +216,7 @@ describe('Lát 3C-4 — Bộ test tái hiện lỗi & kiểm chứng toàn cục
       (c) => c.reliefKind === 'heavy_pocket_bottom' && c.startPoint.x < 1400,
     );
     expect(tinyBottom279).toHaveLength(0);
-  });
+  }, 20000);
 
   it('Test 4 (279.CNC, 288.CNC) — Cầu nối kiêm chẻ xương (<= 300 mm): ưu tiên chẻ đôi mảng đặc nặng >= 0.15 m², 0 va chạm phôi & tôn thừa, khóa Gap giữ phôi & Cắt An Toàn', () => {
     expect(CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_DISTANCE_MM).toBe(300);

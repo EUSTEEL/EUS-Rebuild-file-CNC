@@ -153,6 +153,16 @@ export const CNC_GUARDRAILS = Object.freeze({
     /** Khe hở tối thiểu giữa các phôi khi kéo/xoay/kiểm tra va chạm Chỉnh sửa 2D (tránh báo đỏ oan tấm CAMduct xếp khe 2–3 mm). */
     MIN_PART_GAP_MM: 2.0,
   }),
+  /** Khóa điểm hạ tia đầu tiên bám gần gốc máy (0,0), phá vỡ bất đẳng thức tam giác & cấm kéo sang cuối phôi dài để nối cầu. */
+  FIRST_PIERCE_ORIGIN_GUARD: Object.freeze({
+    MAX_EXTRA_DIST_FROM_ORIGIN_MM: 180,
+    ORIGIN_PROXIMITY_WEIGHT: 0.35,
+  }),
+  /** Tham số lập lịch hàng đợi cắt bình đẳng theo trục X khi bật Cắt An Toàn. */
+  SAFE_CYCLE_SCHEDULING: Object.freeze({
+    MAX_EXTRA_BACKTRACK_X_MM: 80,
+    MIN_SPLIT_LEFT_LEG_SPAN_MM: 350,
+  }),
 });
 
 /**

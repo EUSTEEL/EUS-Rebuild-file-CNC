@@ -78,6 +78,7 @@ const STEPPED_EXTEND_MIN_GAIN_MM2 =
 const TOP_STRIP_OPEN_RADIUS_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_STRIP_OPEN_RADIUS_MM;
 const TOP_STRIP_MIN_WIDTH_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_STRIP_MIN_WIDTH_MM;
 const TOP_STRIP_MIN_LENGTH_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_STRIP_MIN_LENGTH_MM;
+const MIN_SPLIT_LEFT_LEG_SPAN_MM = CNC_GUARDRAILS.SAFE_CYCLE_SCHEDULING.MIN_SPLIT_LEFT_LEG_SPAN_MM;
 const TOP_STRIP_MIN_AREA_MM2 = CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_STRIP_MIN_AREA_MM2;
 const TOP_STRIP_MAX_CHUNK_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_STRIP_MAX_CHUNK_MM;
 const TOP_STRIP_GAP_AVOID_MM = CNC_GUARDRAILS.REMNANT_DEFAULTS.TOP_STRIP_GAP_AVOID_MM;
@@ -2343,6 +2344,68 @@ function tryExtendRectHorizontally(
  * tuyệt đối cấm cắt đè 4 biên ngoài. Khi preserveBottomFrame = true (như góc nhọn biên Dưới 280.CNC),
  * cắt cạnh đáy tại Y = 4.0 mm để tách rời mảng tôn thừa mà vẫn giữ liền 100% thanh viền Dưới Y = 0..4 mm.
  */
+/**
+ * Tách các đoạn biên ngang dài của mảng tôn thừa tại từng nét chia dọc (remnant_split)
+ * và gắn nhãn cột colGroup để mỗi cột cắt độc lập tiến một chiều dọc +X, không gom lại thành polyline 4–6 m.
+ */
+function splitRawSegmentsByColumnSplits(rawSegs, splitLines) {
+  const splitXs = [];
+  for (const sl of splitLines || []) {
+    if (Math.abs(sl.from.x - sl.to.x) <= 0.5) {
+      const sx = round1((sl.from.x + sl.to.x) / 2);
+      if (!splitXs.some((ex) => Math.abs(ex - sx) <= 0.5)) {
+        splitXs.push(sx);
+      }
+    }
+  }
+  if (!splitXs.length) {
+    return rawSegs.map((s) => ({ ...s, colGroup: s.colGroup ?? s.ownerId }));
+  }
+  splitXs.sort((a, b) => a - b);
+
+  const colIndexOfX = (x) => {
+    let idx = 0;
+    for (let i = 0; i < splitXs.length; i += 1) {
+      if (x >= splitXs[i]) idx += 1;
+    }
+    return idx;
+  };
+
+  const out = [];
+  for (const seg of rawSegs) {
+    const isHoriz = Math.abs(seg.from.y - seg.to.y) <= 0.3;
+    if (isHoriz) {
+      const lo = Math.min(seg.from.x, seg.to.x);
+      const hi = Math.max(seg.from.x, seg.to.x);
+      const cuts = splitXs.filter((sx) => sx > lo + 0.5 && sx < hi - 0.5);
+      if (cuts.length > 0) {
+        const y = round1((seg.from.y + seg.to.y) / 2);
+        const stops = [round1(lo), ...cuts, round1(hi)];
+        for (let k = 0; k + 1 < stops.length; k += 1) {
+          const a = stops[k];
+          const b = stops[k + 1];
+          if (b - a <= 0.4) continue;
+          const cIdx = colIndexOfX((a + b) / 2);
+          out.push({
+            ...seg,
+            colGroup: `${seg.ownerId}#c${cIdx}`,
+            from: { x: a, y },
+            to: { x: b, y },
+          });
+        }
+        continue;
+      }
+    }
+    const midX = (seg.from.x + seg.to.x) / 2;
+    const cIdx = colIndexOfX(midX);
+    out.push({
+      ...seg,
+      colGroup: `${seg.ownerId}#c${cIdx}`,
+    });
+  }
+  return out;
+}
+
 function buildRawBoundarySegmentsForKeepItem(item, scanBounds, maxSegmentLengthMm) {
   const rawSegs = [];
   const splitLines = [];
@@ -2466,7 +2529,11 @@ function buildRawBoundarySegmentsForKeepItem(item, scanBounds, maxSegmentLengthM
     }
 
     segmentedRects.push({ ...item.bounds });
-    return { rawSegs, splitLines, segmentedRects };
+    return {
+      rawSegs: splitRawSegmentsByColumnSplits(rawSegs, splitLines),
+      splitLines,
+      segmentedRects,
+    };
   }
 
   if (item.kind === 'extended') {
@@ -2591,7 +2658,11 @@ function buildRawBoundarySegmentsForKeepItem(item, scanBounds, maxSegmentLengthM
     }
   }
 
-  return { rawSegs, splitLines, segmentedRects };
+  return {
+    rawSegs: splitRawSegmentsByColumnSplits(rawSegs, splitLines),
+    splitLines,
+    segmentedRects,
+  };
 }
 
 /**
@@ -2617,9 +2688,10 @@ function deduplicateSharedBoundarySegments(rawSegments) {
   for (const seg of rawSegments) {
     const isHoriz = Math.abs(seg.from.y - seg.to.y) <= 0.25;
     const isVert = Math.abs(seg.from.x - seg.to.x) <= 0.25;
+    const colGroup = seg.colGroup ?? seg.ownerId;
 
     if (!isHoriz && !isVert) {
-      accepted.push(seg);
+      accepted.push({ ...seg, colGroup });
       continue;
     }
 
@@ -2643,6 +2715,7 @@ function deduplicateSharedBoundarySegments(rawSegments) {
         if (b - a > 0.4) {
           accepted.push({
             ownerId: seg.ownerId,
+            colGroup,
             from: { x: round1(a), y },
             to: { x: round1(b), y },
           });
@@ -2668,6 +2741,7 @@ function deduplicateSharedBoundarySegments(rawSegments) {
         if (b - a > 0.4) {
           accepted.push({
             ownerId: seg.ownerId,
+            colGroup,
             from: { x, y: round1(a) },
             to: { x, y: round1(b) },
           });
@@ -2680,12 +2754,17 @@ function deduplicateSharedBoundarySegments(rawSegments) {
 }
 
 /**
- * Ghép các đoạn ngăn đã khử trùng thành chuỗi polyline liền mạch, khóa preserveDirection
- * từ trong tấm ra biên ngoài (tách đôi chuỗi chữ U nếu cả 2 đầu chạm biên ngoài Y > maxY / X < 0 / Y < 0).
+ * Ghép các đoạn ngăn đã khử trùng thành chuỗi polyline liền mạch theo từng cột colGroup,
+ * khóa preserveDirection từ trong tấm ra biên ngoài, đồng thời định hướng Trái -> Phải (+X):
+ * - Chữ U chạm 2 đầu biên ngoài: xoay Trái -> Phải trước khi tách để nhánh ngang luôn cắt tiến +X.
+ * - Chữ L dài (>= 350 mm) có đầu ngoài khổ ở biên Trái: tách chân đứng/vát đầu Trái ra biên ngoài
+ *   và chỉ gán preserveDirection=false cho nhánh ngang khi cả đỉnh góc lẫn đỉnh cuối đều nằm trong khổ [0..maxY].
+ * - Chuỗi kín trong tấm: xoay điểm mở cắt về đỉnh trái nhất; chuỗi hở trong tấm: định hướng Trái -> Phải.
  */
 function chainSegmentsIntoSafeContours(segments, scanBounds, remnantKind = 'rectangle') {
   const remaining = segments.map((s) => ({
     ownerId: s.ownerId,
+    colGroup: s.colGroup ?? s.ownerId,
     a: { x: round1(s.from.x), y: round1(s.from.y) },
     b: { x: round1(s.to.x), y: round1(s.to.y) },
   }));
@@ -2695,12 +2774,13 @@ function chainSegmentsIntoSafeContours(segments, scanBounds, remnantKind = 'rect
     const first = remaining.shift();
     const pts = [first.a, first.b];
     const ownerId = first.ownerId;
+    const colGroup = first.colGroup;
     let extended = true;
     while (extended) {
       extended = false;
       for (let i = 0; i < remaining.length; i += 1) {
         const e = remaining[i];
-        if (e.ownerId !== ownerId) continue;
+        if (e.colGroup !== colGroup) continue;
         const head = pts[0];
         const tail = pts[pts.length - 1];
         if (dist2D(tail, e.a) < 0.6) {
@@ -2738,9 +2818,18 @@ function chainSegmentsIntoSafeContours(segments, scanBounds, remnantKind = 'rect
     const lastOut = isPointOutsideNominalBounds(rawPts[rawPts.length - 1], scanBounds);
 
     if (firstOut && lastOut && rawPts.length >= 3) {
-      const splitIdx = 1;
-      const leg1 = [...rawPts.slice(0, splitIdx + 1)].reverse();
-      const leg2 = rawPts.slice(splitIdx);
+      // Xoay chuỗi chữ U theo chiều Trái -> Phải trước khi tách để nhánh ngang luôn cắt tiến +X
+      const orderedPts =
+        rawPts[0].x > rawPts[rawPts.length - 1].x ? [...rawPts].reverse() : rawPts;
+      let splitIdx = 1;
+      for (let idx = 1; idx < orderedPts.length - 1; idx += 1) {
+        if (!isPointOutsideNominalBounds(orderedPts[idx], scanBounds)) {
+          splitIdx = idx;
+          break;
+        }
+      }
+      const leg1 = [...orderedPts.slice(0, splitIdx + 1)].reverse();
+      const leg2 = orderedPts.slice(splitIdx);
       for (const leg of [leg1, leg2]) {
         const c = makeContourFromPoints(leg, 'remnant_cut', {
           remnantId: ownerId,
@@ -2750,6 +2839,36 @@ function chainSegmentsIntoSafeContours(segments, scanBounds, remnantKind = 'rect
         if (c) contours.push(c);
       }
       continue;
+    }
+
+    if (((firstOut && !lastOut) || (!firstOut && lastOut)) && rawPts.length >= 3) {
+      // Chữ L có đúng 1 đầu chạm biên ngoài: nếu đầu ngoài khổ nằm bên Trái và nhánh kéo về Phải >= 350 mm
+      // thì tách chân đứng/vát bên Trái để nhánh ngang cắt tiến +X (chỉ mở preserveDirection=false khi cả 2 đầu leg2 trong khổ)
+      const outFirstPts = firstOut ? rawPts : [...rawPts].reverse();
+      const cornerPt = outFirstPts[1];
+      const endPt = outFirstPts[outFirstPts.length - 1];
+      const spanToRight = endPt.x - outFirstPts[0].x;
+      if (
+        spanToRight >= MIN_SPLIT_LEFT_LEG_SPAN_MM &&
+        !isPointOutsideNominalBounds(cornerPt, scanBounds) &&
+        !isPointOutsideNominalBounds(endPt, scanBounds)
+      ) {
+        const leg1 = [cornerPt, outFirstPts[0]];
+        const leg2 = outFirstPts.slice(1);
+        const c1 = makeContourFromPoints(leg1, 'remnant_cut', {
+          remnantId: ownerId,
+          remnantKind,
+          preserveDirection: true,
+        });
+        const c2 = makeContourFromPoints(leg2, 'remnant_cut', {
+          remnantId: ownerId,
+          remnantKind,
+          preserveDirection: false,
+        });
+        if (c1) contours.push(c1);
+        if (c2) contours.push(c2);
+        continue;
+      }
     }
 
     let pts = rawPts;
@@ -2762,6 +2881,23 @@ function chainSegmentsIntoSafeContours(segments, scanBounds, remnantKind = 'rect
     } else if (firstOut && lastOut) {
       if (pts[0].y > pts[pts.length - 1].y) pts = [...pts].reverse();
       preserveDirection = true;
+    } else {
+      const isClosedRing = pts.length >= 4 && dist2D(pts[0], pts[pts.length - 1]) < 0.2;
+      if (isClosedRing) {
+        const ring = pts.slice(0, -1);
+        let bestIdx = 0;
+        for (let i = 1; i < ring.length; i += 1) {
+          if (
+            ring[i].x < ring[bestIdx].x - 0.1 ||
+            (Math.abs(ring[i].x - ring[bestIdx].x) <= 0.1 && ring[i].y < ring[bestIdx].y)
+          ) {
+            bestIdx = i;
+          }
+        }
+        pts = [...ring.slice(bestIdx), ...ring.slice(0, bestIdx), ring[bestIdx]];
+      } else if (pts[0].x > pts[pts.length - 1].x) {
+        pts = [...pts].reverse();
+      }
     }
 
     const c = makeContourFromPoints(pts, 'remnant_cut', {
@@ -4524,6 +4660,10 @@ function attachSchedulingMetadata(contours, allPartGeos) {
     }
     return {
       ...c,
+      minX: xSpan.minX,
+      maxX: xSpan.maxX,
+      entryX: round1(c.startPoint.x),
+      exitX: round1(c.endPoint.x),
       triggerX: c.triggerX ?? xSpan.maxX,
       adjacentPartIds,
     };
@@ -4539,6 +4679,7 @@ function createEmptyRemnantPlan(requestedMode, params, scanBounds) {
     minLongMm: params.minLongMm,
     maxSegmentLengthMm: params.maxSegmentLengthMm,
     scanBounds,
+    partGeos: [],
     rects: [],
     extendedPolygons: [],
     diagonalRemnants: [],
@@ -4882,6 +5023,7 @@ export function finalizeTier2RemnantPlan(tier1Plan, validationOverride = null, o
     minLongMm: tier1Plan.minLongMm,
     maxSegmentLengthMm: tier1Plan.maxSegmentLengthMm,
     scanBounds: tier1Plan.scanBounds,
+    partGeos: tier1Plan.allPartGeos ?? [],
     rects: tier1Plan.rects,
     extendedPolygons: tier1Plan.extendedPolygons,
     diagonalRemnants: tier1Plan.diagonalRemnants,

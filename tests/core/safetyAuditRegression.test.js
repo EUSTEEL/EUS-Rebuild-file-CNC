@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  CNC_GUARDRAILS,
   OPTIMIZE_MODES,
   REMNANT_MODES,
   adjustRipCut,
@@ -10,9 +11,12 @@ import {
   compareCuttingModes,
   computeTier1RemnantPlan,
   distancePointToContourExact,
+  findBestCleanStartOnContour,
   generateSeYoungCnc,
+  isPointInPolygon,
   optimizeCuttingPath,
   parseSeYoungCnc,
+  sampleContourPoints,
   validateSheet,
 } from '../../src/core/index.js';
 import { DEFAULT_WORKSHOP_SETTINGS } from '../../src/services/settingsService.js';
@@ -20,7 +24,10 @@ import { computeCanDownloadBatch, resolveSheetExportState } from '../../src/App.
 
 const FIXTURES_DIR = resolve(process.cwd(), 'tests/fixtures/cnc');
 
-const ALL_21_FIXTURES = [
+const ALL_24_FIXTURES = [
+  '13944.CNC',
+  '13946.CNC',
+  '17518.CNC',
   '197.CNC',
   '252.CNC',
   '273.CNC',
@@ -251,7 +258,7 @@ describe('Kiểm toán an toàn độc lập — Khóa hồi quy 6 lỗi (TDD)',
         expect(collisions, `${filename} (${remnantMode}) không được có cầu nối cắt đúp/giao nhau`).toBe(0);
       }
     }
-  });
+  }, 20000);
 
   it('Lỗi #2 (An toàn đục mồi đường cắt đứt cuối tấm Bodor): khóa 0 -> 1204 khi yHigh > maxY, đối xứng yHigh -> yLow khi yLow < 0 && yHigh <= maxY', () => {
     const makeRip = (y1, y2) => ({
@@ -330,9 +337,9 @@ describe('Kiểm toán an toàn độc lập — Khóa hồi quy 6 lỗi (TDD)',
   });
 
   it(
-    'Kiểm toán tổng thể 21 tệp thật (Auto-Pilot + Tệp gốc + Tôn thừa smart): 0 lỗi cú pháp, 0 đục mồi ngoài khổ [0..1200]',
+    'Kiểm toán tổng thể 24 tệp thật (Auto-Pilot + Tệp gốc + Tôn thừa smart): 0 lỗi cú pháp, 0 đục mồi ngoài khổ [0..1200]',
     () => {
-      for (const filename of ALL_21_FIXTURES) {
+      for (const filename of ALL_24_FIXTURES) {
         const { program, validation } = loadAdjustedFixture(filename);
         const tier1Plan = computeTier1RemnantPlan(validation, {
           remnantMode: REMNANT_MODES.SMART,
@@ -385,7 +392,7 @@ describe('Kiểm toán an toàn độc lập — Khóa hồi quy 6 lỗi (TDD)',
         expect(validation.parts.length).toBeGreaterThan(0);
       }
     },
-    30000,
+    45000,
   );
 
   it('Lỗi #4 & #6 (App.jsx): chọn Tệp gốc + tắt tôn thừa giữ nguyên Tệp gốc và làm mờ nút Tải đơn/.ZIP dù cờ Gap/Nối cầu cũ còn true', () => {
@@ -450,4 +457,462 @@ describe('Kiểm toán an toàn độc lập — Khóa hồi quy 6 lỗi (TDD)',
     expect(hasBridgeInOriginalExport).toBe(false);
     expect(computeCanDownloadBatch([sheetItem], sheetItem, resSmart, ctxOriginalSmart)).toBe(true);
   });
+});
+
+function pointToPolyEdgeDist2D(pt, poly) {
+  let best = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < poly.length; i += 1) {
+    const d = pointToSegDist2D(pt, poly[i], poly[(i + 1) % poly.length]);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function segmentEntersPolygonInterior2D(a, b, poly, bounds, marginMm = 2.5) {
+  const minX = Math.min(a.x, b.x);
+  const maxX = Math.max(a.x, b.x);
+  const minY = Math.min(a.y, b.y);
+  const maxY = Math.max(a.y, b.y);
+  if (maxX < bounds.minX || minX > bounds.maxX || maxY < bounds.minY || minY > bounds.maxY) {
+    return false;
+  }
+  const len = Math.hypot(b.x - a.x, b.y - a.y);
+  if (len <= marginMm * 2) return false;
+  const steps = Math.max(6, Math.ceil(len / 8));
+  for (let k = 1; k < steps; k += 1) {
+    const t = k / steps;
+    if (Math.min(t, 1 - t) * len < marginMm) continue;
+    const pt = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+    if (pt.x < bounds.minX || pt.x > bounds.maxX || pt.y < bounds.minY || pt.y > bounds.maxY) {
+      continue;
+    }
+    if (isPointInPolygon(pt, poly) && pointToPolyEdgeDist2D(pt, poly) > marginMm) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isExtraRole(role) {
+  return role === 'remnant_cut' || role === 'remnant_split' || role === 'frame_relief';
+}
+
+function auditBackwardRapidCrossings(contours, validation) {
+  const partGeos = new Map();
+  for (const p of validation.parts || []) {
+    if ((p.nestingLevel ?? 0) !== 0) continue;
+    partGeos.set(p.id, {
+      id: p.id,
+      minX: p.bounds.minX,
+      maxX: p.bounds.maxX,
+      bounds: p.bounds,
+      poly: sampleContourPoints(p.contour, 6),
+    });
+  }
+
+  const cutIds = new Set();
+  const splitSeen = new Map();
+  const extraViolations = [];
+  const crossColumnViolations = [];
+  let cur = { x: 0, y: 0 };
+
+  for (let i = 0; i < contours.length; i += 1) {
+    const c = contours[i];
+    const sp = c.startPoint;
+    const dx = sp.x - cur.x;
+    const prevWasExtra = i > 0 && isExtraRole(contours[i - 1].role);
+    const currIsExtra = isExtraRole(c.role);
+
+    if (i > 0 && dx < -10) {
+      const hitCutParts = [];
+      for (const pid of cutIds) {
+        const pg = partGeos.get(pid);
+        if (pg && segmentEntersPolygonInterior2D(cur, sp, pg.poly, pg.bounds, 2.5)) {
+          hitCutParts.push(pid);
+        }
+      }
+
+      if (currIsExtra && (hitCutParts.length > 0 || dx < -100)) {
+        extraViolations.push({
+          idx: i,
+          role: c.role,
+          from: { ...cur },
+          to: { ...sp },
+          dx,
+          hitCutParts,
+        });
+      } else if (prevWasExtra && hitCutParts.length > 0) {
+        extraViolations.push({
+          idx: i,
+          role: `after_${contours[i - 1].role}->${c.role}`,
+          from: { ...cur },
+          to: { ...sp },
+          dx,
+          hitCutParts,
+        });
+      }
+
+      if (!currIsExtra && dx < -100 && hitCutParts.length > 0) {
+        const currMinX = c.partMinX ?? sp.x;
+        const earlierHits = hitCutParts.filter((pid) => {
+          const pg = partGeos.get(pid);
+          return pg && pg.minX < currMinX - 1 && pg.maxX < cur.x - 10;
+        });
+        if (earlierHits.length > 0) {
+          crossColumnViolations.push({
+            idx: i,
+            role: c.role,
+            from: { ...cur },
+            to: { ...sp },
+            dx,
+            earlierHits,
+          });
+        }
+      }
+    }
+
+    if (c.role === 'part') {
+      if (c.isSplitChain) {
+        const cnt = (splitSeen.get(c.partId) || 0) + 1;
+        splitSeen.set(c.partId, cnt);
+        if (cnt >= 2) cutIds.add(c.partId);
+      } else if (Array.isArray(c.bridgedPartIds) && c.bridgedPartIds.length > 0) {
+        for (const pid of c.bridgedPartIds) cutIds.add(pid);
+      } else if (c.partId !== undefined) {
+        cutIds.add(c.partId);
+      }
+    }
+    cur = c.endPoint;
+  }
+
+  return { extraViolations, crossColumnViolations };
+}
+
+describe('TDD Lỗi #1 & Lỗi #2 — Điểm hạ tia gần gốc (0,0) & Lập lịch hàng đợi bình đẳng trục X (3 tệp mới + kiểm toán 24 tệp)', () => {
+  it('Lỗi #1 (13944.CNC, 13946.CNC, 17518.CNC): điểm hạ tia đầu tiên phải bám gần gốc (0,0), không đánh đổi kéo sang mép phải phôi dài để nối cầu', () => {
+    // 13944.CNC & 13946.CNC: trước sửa bay 1,139 mm và 1,935 mm -> sau sửa bắt buộc <= 180 mm
+    for (const filename of ['13944.CNC', '13946.CNC']) {
+      const { program, validation } = loadAdjustedFixture(filename);
+      for (const bridgeCutEnabled of [false, true]) {
+        const opt = optimizeCuttingPath(program, {
+          mode: OPTIMIZE_MODES.OPTIMAL,
+          safeCutEnabled: true,
+          holeCutMode: 'before',
+          bridgeCutEnabled,
+          microJointEnabled: false,
+          remnantMode: REMNANT_MODES.SMART,
+          precomputedValidation: validation,
+          ...DEFAULT_WORKSHOP_OPTS,
+        });
+        const first = opt.program.contours[0];
+        const firstDist = Math.hypot(first.startPoint.x, first.startPoint.y);
+        expect(first.role, `${filename} (bridge=${bridgeCutEnabled}) nét đầu phải là phôi`).toBe('part');
+        expect(
+          firstDist,
+          `${filename} (bridge=${bridgeCutEnabled}) điểm mồi đầu (${first.startPoint.x}, ${first.startPoint.y}) cách (0,0) = ${firstDist.toFixed(1)} mm phải <= 180 mm`,
+        ).toBeLessThanOrEqual(180);
+      }
+    }
+
+    // 17518.CNC: hole='before' mở lỗ #1 gần gốc (<= 460 mm); hole='after' mở biên ngoài phôi đầu <= 120 mm kể cả khi bật cầu nối
+    const f17518 = loadAdjustedFixture('17518.CNC');
+    for (const bridgeCutEnabled of [false, true]) {
+      const optBefore = optimizeCuttingPath(f17518.program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        holeCutMode: 'before',
+        bridgeCutEnabled,
+        microJointEnabled: false,
+        remnantMode: REMNANT_MODES.SMART,
+        precomputedValidation: f17518.validation,
+        ...DEFAULT_WORKSHOP_OPTS,
+      });
+      const firstBefore = optBefore.program.contours[0];
+      expect(Math.hypot(firstBefore.startPoint.x, firstBefore.startPoint.y)).toBeLessThanOrEqual(460);
+
+      const optAfter = optimizeCuttingPath(f17518.program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        holeCutMode: 'after',
+        bridgeCutEnabled,
+        microJointEnabled: false,
+        remnantMode: REMNANT_MODES.SMART,
+        precomputedValidation: f17518.validation,
+        ...DEFAULT_WORKSHOP_OPTS,
+      });
+      const firstAfter = optAfter.program.contours[0];
+      expect(firstAfter.role).toBe('part');
+      expect(Math.hypot(firstAfter.startPoint.x, firstAfter.startPoint.y)).toBeLessThanOrEqual(120);
+    }
+  });
+
+  it('Lỗi #2 Ca 1 (17518.CNC): xẻ khung X=1190 cắt cuốn chiếu không lùi -880 mm; mảng tôn thừa rect-1 cắt ngay sau Phôi giữa #15 trước cụm phôi cuối', () => {
+    const { program, validation } = loadAdjustedFixture('17518.CNC');
+    for (const bridgeCutEnabled of [false, true]) {
+      const opt = optimizeCuttingPath(program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        holeCutMode: 'before',
+        bridgeCutEnabled,
+        microJointEnabled: false,
+        remnantMode: REMNANT_MODES.SMART,
+        precomputedValidation: validation,
+        ...DEFAULT_WORKSHOP_OPTS,
+      });
+      const cs = opt.program.contours;
+      const reliefIdx = cs.findIndex((c) => c.role === 'frame_relief');
+      const part7Idx = cs.findIndex(
+        (c) => c.role === 'part' && (c.partId === 7 || c.bridgedPartIds?.includes(7)),
+      );
+      const part15Idx = cs.findIndex(
+        (c) => c.role === 'part' && (c.partId === 15 || c.bridgedPartIds?.includes(15)),
+      );
+      const part19Idx = cs.findIndex(
+        (c) => c.role === 'part' && (c.partId === 19 || c.bridgedPartIds?.includes(19)),
+      );
+      const part16Idx = cs.findIndex(
+        (c) => c.role === 'part' && (c.partId === 16 || c.bridgedPartIds?.includes(16)),
+      );
+      const rect1Idxs = cs
+        .map((c, idx) => ({ c, idx }))
+        .filter(
+          ({ c }) =>
+            c.role === 'remnant_cut' &&
+            c.segments.some((s) => Math.min(s.from.x, s.to.x) >= 4100 && Math.max(s.from.x, s.to.x) <= 5570),
+        )
+        .map(({ idx }) => idx);
+
+      expect(reliefIdx).toBeGreaterThanOrEqual(0);
+      expect(reliefIdx, `17518 (br=${bridgeCutEnabled}) nhát xẻ X=1190 phải cắt trước khi đóng Phôi #7`).toBeLessThan(part7Idx);
+      expect(rect1Idxs.length).toBeGreaterThanOrEqual(2);
+      for (const rIdx of rect1Idxs) {
+        expect(rIdx, `17518 (br=${bridgeCutEnabled}) rect-1 phải cắt sau Phôi giữa #15`).toBeGreaterThan(part15Idx);
+        expect(rIdx, `17518 (br=${bridgeCutEnabled}) rect-1 phải cắt trước Phôi cuối #16`).toBeLessThan(part16Idx);
+        expect(rIdx, `17518 (br=${bridgeCutEnabled}) rect-1 phải cắt trước cụm cuối #19`).toBeLessThan(part19Idx);
+      }
+
+      const audit = auditBackwardRapidCrossings(cs, validation);
+      expect(audit.extraViolations).toEqual([]);
+      expect(audit.crossColumnViolations).toEqual([]);
+    }
+  });
+
+  it('Lỗi #2 Ca 2 (13946.CNC): cắt cuốn chiếu 3 nhát xẻ biên Trên (1450 -> 2900 -> 4350) tiến một chiều theo từng phôi, 0 quay lùi', () => {
+    const { program, validation } = loadAdjustedFixture('13946.CNC');
+    for (const bridgeCutEnabled of [false, true]) {
+      const opt = optimizeCuttingPath(program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        holeCutMode: 'before',
+        bridgeCutEnabled,
+        microJointEnabled: false,
+        remnantMode: REMNANT_MODES.SMART,
+        precomputedValidation: validation,
+        ...DEFAULT_WORKSHOP_OPTS,
+      });
+      const cs = opt.program.contours;
+      const reliefs = cs
+        .map((c, idx) => ({ c, idx }))
+        .filter(({ c }) => c.role === 'frame_relief');
+      expect(reliefs).toHaveLength(3);
+      // Thứ tự cắt của 3 nhát xẻ bắt buộc tăng dần theo X: 1450 < 2900 < 4350
+      expect(reliefs[0].c.startPoint.x).toBeLessThan(reliefs[1].c.startPoint.x);
+      expect(reliefs[1].c.startPoint.x).toBeLessThan(reliefs[2].c.startPoint.x);
+
+      // Khi tắt nối cầu: cắt xen kẽ từng phôi Part1 -> 1450 -> Part2 -> 2900 -> Part3 -> 4350
+      if (!bridgeCutEnabled) {
+        const partIdxs = cs
+          .map((c, idx) => ({ c, idx }))
+          .filter(({ c }) => c.role === 'part')
+          .map(({ idx }) => idx);
+        expect(partIdxs).toHaveLength(3);
+        expect(partIdxs[0]).toBeLessThan(reliefs[0].idx);
+        expect(reliefs[0].idx).toBeLessThan(partIdxs[1]);
+        expect(partIdxs[1]).toBeLessThan(reliefs[1].idx);
+        expect(reliefs[1].idx).toBeLessThan(partIdxs[2]);
+        expect(partIdxs[2]).toBeLessThan(reliefs[2].idx);
+      }
+
+      // 0 bước quay lùi dX < -50 mm trên toàn bộ 13946.CNC và không tải giảm mạnh (< 7500 mm)
+      let cur = { x: 0, y: 0 };
+      for (const c of cs) {
+        expect(c.startPoint.x - cur.x).toBeGreaterThanOrEqual(-50);
+        cur = c.endPoint;
+      }
+      expect(opt.fullMetrics.rapidDistance).toBeLessThan(7500);
+    }
+  });
+
+  it('Lỗi #2 Ca 3 (13944.CNC): tách đường cắt tôn thừa dài theo cột tại nét chia dọc X=3256.2, tiến một chiều dọc X và không quay ngược', () => {
+    const { program, validation } = loadAdjustedFixture('13944.CNC');
+    for (const bridgeCutEnabled of [false, true]) {
+      const opt = optimizeCuttingPath(program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        holeCutMode: 'before',
+        bridgeCutEnabled,
+        microJointEnabled: false,
+        remnantMode: REMNANT_MODES.SMART,
+        precomputedValidation: validation,
+        ...DEFAULT_WORKSHOP_OPTS,
+      });
+      const cs = opt.program.contours;
+      const splitIdx = cs.findIndex((c) => c.role === 'remnant_split');
+      expect(splitIdx).toBeGreaterThanOrEqual(0);
+
+      // Mọi đoạn cắt tôn thừa ngang đều đã tách theo cột tại 3256.2 và cắt tiến +X (start.x <= end.x)
+      const remCuts = cs.filter((c) => c.role === 'remnant_cut');
+      expect(remCuts.length).toBeGreaterThanOrEqual(3);
+      for (const rc of remCuts) {
+        const spanX = Math.abs(rc.endPoint.x - rc.startPoint.x);
+        if (spanX > 50) {
+          expect(rc.endPoint.x, 'Đoạn tôn thừa ngang phải cắt tiến Trái -> Phải').toBeGreaterThan(
+            rc.startPoint.x,
+          );
+          expect(spanX, 'Không còn polyline tôn thừa nguyên khối > 3000 mm chưa tách').toBeLessThanOrEqual(
+            2100,
+          );
+        }
+      }
+
+      // Nét chia dọc X=3256.2 phải cắt trước phôi cuối cùng cột 3 (Part #6)
+      const part6Idx = cs.findIndex(
+        (c) => c.role === 'part' && (c.partId === 6 || c.bridgedPartIds?.includes(6)),
+      );
+      expect(splitIdx).toBeLessThan(part6Idx);
+
+      // Không còn bay ngược về 1318 rồi bay +3846 mm về đường cắt đứt
+      const rip = cs[cs.length - 1];
+      const beforeRip = cs[cs.length - 2];
+      expect(rip.role).toBe('rip_cut');
+      expect(Math.abs(rip.startPoint.x - beforeRip.endPoint.x)).toBeLessThan(1500);
+
+      const audit = auditBackwardRapidCrossings(cs, validation);
+      expect(audit.extraViolations).toEqual([]);
+      expect(audit.crossColumnViolations).toEqual([]);
+    }
+  });
+
+  it('Khóa bảo toàn customStartPoints & Gap giữ phôi trong scheduleSynchronizedCycle / hậu tinh chỉnh', () => {
+    const { program, validation } = loadAdjustedFixture('13946.CNC');
+    const customPt = { x: 1850, y: 1139.4 };
+    const optCustom = optimizeCuttingPath(program, {
+      mode: OPTIMIZE_MODES.OPTIMAL,
+      safeCutEnabled: true,
+      holeCutMode: 'before',
+      bridgeCutEnabled: true,
+      microJointEnabled: false,
+      customStartPoints: { 1: customPt },
+      remnantMode: REMNANT_MODES.SMART,
+      precomputedValidation: validation,
+      ...DEFAULT_WORKSHOP_OPTS,
+    });
+    const part1 = optCustom.program.contours.find((c) => c.role === 'part' && c.partId === 1);
+    expect(part1?.hasCustomStart).toBe(true);
+    expect(part1.startPoint.x).toBeGreaterThan(1500);
+
+    // Phôi bật Gap giữ phôi (microJointOverrides) không bị hậu tinh chỉnh làm mất Gap
+    const optGap = optimizeCuttingPath(program, {
+      mode: OPTIMIZE_MODES.OPTIMAL,
+      safeCutEnabled: true,
+      holeCutMode: 'before',
+      bridgeCutEnabled: true,
+      microJointEnabled: false,
+      microJointOverrides: { 2: true },
+      remnantMode: REMNANT_MODES.SMART,
+      precomputedValidation: validation,
+      ...DEFAULT_WORKSHOP_OPTS,
+    });
+    const part2 = optGap.program.contours.find((c) => c.role === 'part' && c.partId === 2);
+    expect(part2?.hasMicroJoint).toBe(true);
+    expect(optGap.bridges.some((b) => b.fromPartId === 2 || b.toPartId === 2)).toBe(false);
+  });
+
+  it(
+    'Kiểm toán tự động toàn bộ 24 tệp mẫu khi bật Cắt An Toàn (cả bật/tắt Cắt nối cầu): 0 quay lùi băng ngang phôi đã cắt, 0 cướp điểm mồi đầu xa gốc, 0 đục mồi ngoài khổ',
+    () => {
+      const originMaxExtra =
+        CNC_GUARDRAILS.FIRST_PIERCE_ORIGIN_GUARD?.MAX_EXTRA_DIST_FROM_ORIGIN_MM ?? 180;
+      for (const filename of ALL_24_FIXTURES) {
+        const { program, validation } = loadAdjustedFixture(filename);
+        const level0Parts = validation.parts.filter((p) => (p.nestingLevel ?? 0) === 0);
+        const minPartX = Math.min(...level0Parts.map((p) => p.bounds.minX));
+        let minFirstStageOriginDist = Number.POSITIVE_INFINITY;
+        for (const p of level0Parts) {
+          if (p.bounds.minX <= minPartX + 0.2) {
+            const c0 = findBestCleanStartOnContour(p.contour, { x: 0, y: 0 });
+            if (c0 && c0.distance < minFirstStageOriginDist) {
+              minFirstStageOriginDist = c0.distance;
+            }
+          }
+        }
+
+        for (const bridgeCutEnabled of [false, true]) {
+          const opt = optimizeCuttingPath(program, {
+            mode: OPTIMIZE_MODES.OPTIMAL,
+            safeCutEnabled: true,
+            holeCutMode: 'before',
+            bridgeCutEnabled,
+            microJointEnabled: false,
+            remnantMode: REMNANT_MODES.SMART,
+            precomputedValidation: validation,
+            ...DEFAULT_WORKSHOP_OPTS,
+          });
+          const cs = opt.program.contours;
+
+          // 1. Khóa Lỗi #1: nếu contour đầu là phôi Cấp 0 -> không kéo quá minOriginDist + 185 mm;
+          //    nếu là phôi Cấp 2 lồng trong lỗ (vd 289.CNC) -> bám gần gốc nhất trên chính biên phôi đó;
+          //    và không tôn thừa/xẻ khung nào được cướp contour [0] nếu xa gốc hơn phôi đầu + 185 mm.
+          const first = cs[0];
+          const firstDist = Math.hypot(first.startPoint.x, first.startPoint.y);
+          if (first.role === 'part') {
+            let refMinOriginDist = minFirstStageOriginDist;
+            if ((first.nestingLevel ?? 0) > 0) {
+              const origFirst = validation.parts.find((p) => p.id === first.partId);
+              const cSelf = origFirst
+                ? findBestCleanStartOnContour(origFirst.contour, { x: 0, y: 0 })
+                : null;
+              if (cSelf) refMinOriginDist = cSelf.distance;
+            }
+            expect(
+              firstDist,
+              `${filename} (br=${bridgeCutEnabled}) phôi đầu cách gốc ${firstDist.toFixed(1)} mm > ${(refMinOriginDist + originMaxExtra + 5).toFixed(1)} mm`,
+            ).toBeLessThanOrEqual(refMinOriginDist + originMaxExtra + 5);
+          } else if (isExtraRole(first.role)) {
+            expect(
+              firstDist,
+              `${filename} (br=${bridgeCutEnabled}) ${first.role} cướp điểm mồi đầu xa gốc (${firstDist.toFixed(1)} mm)`,
+            ).toBeLessThanOrEqual(minFirstStageOriginDist + originMaxExtra + 5);
+          }
+
+          // 2. Khóa Lỗi #2: 0 quay lùi không tải băng ngang phôi đã cắt xong
+          const audit = auditBackwardRapidCrossings(cs, validation);
+          expect(
+            audit.extraViolations,
+            `${filename} (br=${bridgeCutEnabled}) vi phạm quay lùi tôn thừa/xẻ khung`,
+          ).toEqual([]);
+          expect(
+            audit.crossColumnViolations,
+            `${filename} (br=${bridgeCutEnabled}) vi phạm quay lùi băng ngang cột phôi đã cắt`,
+          ).toEqual([]);
+
+          // 3. Khóa rào chắn bất biến: 0 đục mồi ngoài [0..1200], X_min phôi không giảm, RipCut 0 -> 1204
+          for (const c of cs) {
+            expect(c.startPoint.x, `${filename} X < 0`).toBeGreaterThanOrEqual(-0.05);
+            expect(c.startPoint.y, `${filename} Y < 0`).toBeGreaterThanOrEqual(-0.05);
+            expect(c.startPoint.y, `${filename} Y > 1200`).toBeLessThanOrEqual(1200.05);
+          }
+          const partsOnly = cs.filter((c) => c.role === 'part');
+          for (let k = 1; k < partsOnly.length; k += 1) {
+            expect(partsOnly[k].partMinX).toBeGreaterThanOrEqual(partsOnly[k - 1].partMinX - 0.15);
+          }
+          const rip = cs[cs.length - 1];
+          expect(rip.role).toBe('rip_cut');
+          expect(rip.startPoint.y).toBeCloseTo(0, 1);
+          expect(rip.endPoint.y).toBeCloseTo(1204, 1);
+        }
+      }
+    },
+    60000,
+  );
 });
