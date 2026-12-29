@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { REMNANT_MODES } from '../core/index.js';
 
 const SAMPLE_FILES = ['197.CNC', '16617.CNC'];
+const EMPTY_SUBDIRS = [];
 
 const REMNANT_BADGE_MAP = {
   [REMNANT_MODES.OFF]: 'Tắt',
@@ -18,11 +19,22 @@ export function SheetListPanel({
   canDownloadBatch,
   isExportingBatch,
   supportsDirectoryAccess = false,
+  hasCncRoot = false,
+  cncRootName = '',
+  cncRootGranted = false,
+  needsDirectoryReconnect = false,
+  isReconnectingDirs = false,
+  cncSubdirs = EMPTY_SUBDIRS,
+  isLoadingSubdirs = false,
   activeDirectoryName = '',
   hasActiveDirectory = false,
   skippedRebuiltCount = 0,
   isOpeningDir = false,
   isSavingDir = false,
+  onPickCncRootDirectory,
+  onReconnectDirectories,
+  onRefreshCncSubdirectories,
+  onOpenSubdirectory,
   onOpenDirectory,
   onViewRebuiltFiles,
   onOverwriteDirectory,
@@ -34,8 +46,16 @@ export function SheetListPanel({
   loadingSample,
 }) {
   const [isDragging, setIsDragging] = useState(false);
+  const [subdirQuery, setSubdirQuery] = useState('');
+  const deferredSubdirQuery = useDeferredValue(subdirQuery);
   const fileInputRef = useRef(null);
   const itemRefs = useRef(new Map());
+
+  const filteredSubdirs = useMemo(() => {
+    const q = deferredSubdirQuery.trim().toLowerCase();
+    if (!q) return cncSubdirs;
+    return cncSubdirs.filter((dir) => dir.name.toLowerCase().includes(q));
+  }, [cncSubdirs, deferredSubdirQuery]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -72,6 +92,8 @@ export function SheetListPanel({
       e.target.value = '';
     }
   };
+
+  const busyDirAction = isOpeningDir || isSavingDir || isReconnectingDirs;
 
   return (
     <aside className="panel panel-left" aria-label="Danh sách tấm">
@@ -113,36 +135,137 @@ export function SheetListPanel({
           <p className="dropzone-hint">Tự động tối ưu khi nạp · Phím ↑↓←→ đổi tấm nhanh</p>
         </div>
 
-        {supportsDirectoryAccess && (
+        {supportsDirectoryAccess ? (
           <div className="dir-open-box">
+            {needsDirectoryReconnect ? (
+              <div className="dir-reconnect-card">
+                {hasCncRoot && cncRootName ? (
+                  <span className="dir-root-caption" title={`Thư mục gốc CNC: ${cncRootName}`}>
+                    Gốc CNC: <strong>{cncRootName}</strong>
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn-dir-reconnect btn-dir-open"
+                  disabled={busyDirAction}
+                  onClick={onReconnectDirectories}
+                  title="Xác nhận lại quyền đọc ghi 1 lần duy nhất cho cả phiên làm việc"
+                >
+                  {isReconnectingDirs ? 'Đang kết nối lại...' : 'Kết nối lại thư mục CNC'}
+                </button>
+              </div>
+            ) : null}
+
+            {!hasCncRoot ? (
+              <button
+                type="button"
+                className="btn-dir-root-pick btn-dir-open"
+                disabled={busyDirAction}
+                onClick={onPickCncRootDirectory}
+                title="Chọn 1 lần thư mục cha chứa các thư mục lệnh sản xuất để mở 1 chạm không hiện hộp thoại"
+              >
+                Chọn thư mục gốc CNC
+              </button>
+            ) : cncRootGranted ? (
+              <div className="cnc-root-browser">
+                <div className="cnc-root-header">
+                  <span className="cnc-root-title" title={`Thư mục gốc CNC: ${cncRootName}`}>
+                    Gốc: <strong>{cncRootName}</strong>
+                  </span>
+                  <div className="cnc-root-header-actions">
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      disabled={busyDirAction || isLoadingSubdirs}
+                      onClick={onRefreshCncSubdirectories}
+                      title="Quét lại danh sách thư mục lệnh sản xuất mới"
+                    >
+                      {isLoadingSubdirs ? '...' : 'Làm mới'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      disabled={busyDirAction}
+                      onClick={onPickCncRootDirectory}
+                      title="Đổi sang Thư mục gốc CNC khác"
+                    >
+                      Đổi
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="search"
+                  className="lsx-search-input"
+                  value={subdirQuery}
+                  onChange={(e) => setSubdirQuery(e.target.value)}
+                  placeholder="Tìm mã LSX..."
+                  aria-label="Tìm nhanh thư mục theo mã LSX"
+                />
+
+                {isLoadingSubdirs ? (
+                  <p className="lsx-list-empty">Đang quét danh sách LSX...</p>
+                ) : filteredSubdirs.length === 0 ? (
+                  <p className="lsx-list-empty">
+                    {cncSubdirs.length === 0
+                      ? 'Chưa có thư mục lệnh sản xuất nào'
+                      : 'Không tìm thấy mã LSX phù hợp'}
+                  </p>
+                ) : (
+                  <ul className="lsx-subdir-list" aria-label="Danh sách thư mục lệnh sản xuất">
+                    {filteredSubdirs.map((sub) => {
+                      const isCurrent =
+                        hasActiveDirectory &&
+                        activeDirectoryName.toLowerCase() === sub.name.toLowerCase();
+                      return (
+                        <li key={sub.name}>
+                          <button
+                            type="button"
+                            className={`lsx-subdir-btn ${isCurrent ? 'lsx-subdir-btn-active' : ''}`}
+                            disabled={busyDirAction}
+                            onClick={() => onOpenSubdirectory(sub)}
+                            title={`Mở nhanh thư mục ${sub.name}`}
+                          >
+                            <span className="lsx-subdir-name">{sub.name}</span>
+                            {isCurrent ? <span className="lsx-subdir-dot" aria-hidden="true" /> : null}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            ) : null}
+
             <button
               type="button"
               className="btn-secondary btn-dir-open"
-              disabled={isOpeningDir || isSavingDir}
+              disabled={busyDirAction}
               onClick={onOpenDirectory}
-              title="Mở thẳng thư mục chứa tệp .CNC trên máy tính hoặc Google Drive cục bộ"
+              title="Mở một thư mục cắt lẻ nằm ngoài Thư mục gốc CNC"
             >
-              {isOpeningDir ? 'Đang quét thư mục...' : 'Mở thư mục .CNC'}
+              {isOpeningDir ? 'Đang quét thư mục...' : 'Mở thư mục lẻ'}
             </button>
-            {hasActiveDirectory && activeDirectoryName && (
+
+            {hasActiveDirectory && activeDirectoryName ? (
               <div className="active-dir-chip" title={`Thư mục đang mở: ${activeDirectoryName}`}>
-                <span>Thư mục:</span>
+                <span>Đang mở:</span>
                 <strong>{activeDirectoryName}</strong>
               </div>
-            )}
-            {hasActiveDirectory && skippedRebuiltCount > 0 && (
+            ) : null}
+            {hasActiveDirectory && skippedRebuiltCount > 0 ? (
               <button
                 type="button"
                 className="btn-ghost btn-sm"
-                disabled={isOpeningDir || isSavingDir}
+                disabled={busyDirAction}
                 onClick={onViewRebuiltFiles}
-                title="Mở xem mô phỏng các tệp đã có đuôi _Rebuild.CNC trong thư mục đang chọn"
+                title="Mở xem mô phỏng các tệp đã tối ưu trong thư mục đang chọn"
               >
                 Xem lại tệp đã tối ưu ({skippedRebuiltCount})
               </button>
-            )}
+            ) : null}
           </div>
-        )}
+        ) : null}
 
         <div className="sample-bar">
           <span className="sample-label">Nạp nhanh tệp mẫu xưởng:</span>

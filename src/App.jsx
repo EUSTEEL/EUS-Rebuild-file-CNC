@@ -39,19 +39,26 @@ import {
   buildBatchZipFilename,
   buildRebuiltFilename,
   clearSavedBackupRootHandle,
+  clearSavedCncRootHandle,
   exportBatchCncZip,
   exportCncFile,
   isBackupLocationInsideSource,
   isBackupRootDirName,
   isDirectoryAccessSupported,
   isRebuiltCncFilename,
+  listCncSubdirectories,
   loadSampleCncFile,
   loadSavedBackupRootHandle,
+  loadSavedCncRootHandle,
   openCncDirectory,
+  openCncSubdirectory,
   overwriteCncDirectory,
   pickTargetDirectory,
+  queryDirectoryPermission,
   readCncFiles,
+  reconnectWorkshopDirectories,
   saveBackupRootHandle,
+  saveCncRootHandle,
 } from './services/fileService.js';
 import {
   loadWorkshopSettings,
@@ -373,22 +380,71 @@ export function App() {
   const [activeDirHandle, setActiveDirHandle] = useState(null);
   const [activeDirectoryName, setActiveDirectoryName] = useState('');
   const [skippedRebuiltCount, setSkippedRebuiltCount] = useState(0);
+  const [cncRootHandle, setCncRootHandle] = useState(null);
+  const [cncRootName, setCncRootName] = useState('');
+  const [cncRootPermission, setCncRootPermission] = useState('missing');
+  const [cncSubdirs, setCncSubdirs] = useState([]);
+  const [isLoadingSubdirs, setIsLoadingSubdirs] = useState(false);
+  const [isReconnectingDirs, setIsReconnectingDirs] = useState(false);
   const [backupRootHandle, setBackupRootHandle] = useState(null);
   const [backupRootName, setBackupRootName] = useState('');
+  const [backupRootPermission, setBackupRootPermission] = useState('missing');
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
   const [noticeMsg, setNoticeMsg] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
   const headerInputRef = useRef(null);
   const supportsDirectoryAccess = isDirectoryAccessSupported();
 
+  const needsDirectoryReconnect =
+    (Boolean(cncRootHandle) && cncRootPermission !== 'granted') ||
+    (Boolean(backupRootHandle) && backupRootPermission !== 'granted');
+
   useEffect(() => {
     if (!supportsDirectoryAccess) return undefined;
     let active = true;
-    loadSavedBackupRootHandle().then((savedHandle) => {
-      if (!active || !savedHandle) return;
-      setBackupRootHandle(savedHandle);
-      setBackupRootName(savedHandle.name || BACKUP_ROOT_DIR_NAME);
-    });
+    (async () => {
+      const [savedCnc, savedBackup] = await Promise.all([
+        loadSavedCncRootHandle(),
+        loadSavedBackupRootHandle(),
+      ]);
+      if (!active) return;
+
+      const [cncPerm, backupPerm] = await Promise.all([
+        queryDirectoryPermission(savedCnc, 'readwrite'),
+        queryDirectoryPermission(savedBackup, 'readwrite'),
+      ]);
+      if (!active) return;
+
+      if (savedCnc) {
+        setCncRootHandle(savedCnc);
+        setCncRootName(savedCnc.name || 'Thư mục gốc CNC');
+        setCncRootPermission(cncPerm);
+      }
+      if (savedBackup) {
+        setBackupRootHandle(savedBackup);
+        setBackupRootName(savedBackup.name || BACKUP_ROOT_DIR_NAME);
+        setBackupRootPermission(backupPerm);
+      }
+
+      if (savedCnc && cncPerm === 'granted') {
+        setIsLoadingSubdirs(true);
+        try {
+          const subdirs = await listCncSubdirectories(savedCnc);
+          if (active) {
+            setCncSubdirs(subdirs);
+          }
+        } catch {
+          if (active) {
+            setCncRootPermission('prompt');
+            setCncSubdirs([]);
+          }
+        } finally {
+          if (active) {
+            setIsLoadingSubdirs(false);
+          }
+        }
+      }
+    })();
     return () => {
       active = false;
     };
@@ -534,6 +590,118 @@ export function App() {
     }
   };
 
+  const refreshCncSubdirectories = async (rootHandleOverride = null) => {
+    const targetRoot = rootHandleOverride ?? cncRootHandle;
+    if (!targetRoot) {
+      setCncSubdirs([]);
+      return [];
+    }
+    setIsLoadingSubdirs(true);
+    try {
+      const list = await listCncSubdirectories(targetRoot);
+      setCncSubdirs(list);
+      setCncRootPermission('granted');
+      return list;
+    } catch (err) {
+      if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+        setCncRootPermission('prompt');
+      }
+      setCncSubdirs([]);
+      throw err;
+    } finally {
+      setIsLoadingSubdirs(false);
+    }
+  };
+
+  const handlePickCncRootDirectory = async () => {
+    if (!supportsDirectoryAccess) return null;
+    try {
+      const picked = await pickTargetDirectory();
+      if (!picked) return null;
+      if (isBackupRootDirName(picked.name)) {
+        setErrorMsg(
+          `Vui lòng chọn thư mục cha chứa các thư mục lệnh sản xuất, không chọn thư mục sao lưu ${BACKUP_ROOT_DIR_NAME}.`,
+        );
+        return null;
+      }
+      await saveCncRootHandle(picked);
+      setCncRootHandle(picked);
+      setCncRootName(picked.name || 'Thư mục gốc CNC');
+      setCncRootPermission('granted');
+      const subdirs = await refreshCncSubdirectories(picked);
+      if (backupRootHandle) {
+        const nextBackupPerm = await queryDirectoryPermission(backupRootHandle, 'readwrite');
+        setBackupRootPermission(nextBackupPerm);
+      }
+      setNoticeMsg(
+        `Đã liên kết Thư mục gốc CNC "${picked.name}" (${subdirs.length} thư mục lệnh sản xuất).`,
+      );
+      setErrorMsg(null);
+      return picked;
+    } catch (err) {
+      setErrorMsg(err?.message || 'Không thể chọn Thư mục gốc CNC.');
+      return null;
+    }
+  };
+
+  const handleClearCncRootDirectory = async () => {
+    await clearSavedCncRootHandle();
+    setCncRootHandle(null);
+    setCncRootName('');
+    setCncRootPermission('missing');
+    setCncSubdirs([]);
+    setNoticeMsg('Đã xóa liên kết Thư mục gốc CNC.');
+  };
+
+  const handleRefreshCncSubdirectories = async () => {
+    if (!cncRootHandle || isLoadingSubdirs) return;
+    setErrorMsg(null);
+    try {
+      const list = await refreshCncSubdirectories(cncRootHandle);
+      setNoticeMsg(`Đã cập nhật danh sách (${list.length} thư mục lệnh sản xuất).`);
+    } catch {
+      setErrorMsg('Cần bấm Kết nối lại thư mục CNC để xác nhận quyền truy cập cho phiên mới.');
+    }
+  };
+
+  const handleReconnectWorkshopDirectories = async () => {
+    if (!supportsDirectoryAccess || isReconnectingDirs) return;
+    if (!cncRootHandle && !backupRootHandle) return;
+    setIsReconnectingDirs(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const res = await reconnectWorkshopDirectories(
+        { cncRootHandle, backupRootHandle },
+        'readwrite',
+      );
+      setCncRootPermission(res.cncPermission);
+      setBackupRootPermission(res.backupPermission);
+
+      let subdirCount = 0;
+      if (cncRootHandle && res.cncPermission === 'granted') {
+        const list = await refreshCncSubdirectories(cncRootHandle);
+        subdirCount = list.length;
+      }
+
+      if (res.allGranted) {
+        setNoticeMsg(
+          cncRootHandle
+            ? `Đã kết nối lại thư mục CNC cho phiên làm việc (${subdirCount} thư mục lệnh sản xuất).`
+            : 'Đã kết nối lại quyền ghi cho thư mục lưu bản gốc ngoài.',
+        );
+      } else {
+        setErrorMsg(
+          'Trình duyệt chưa được cấp đủ quyền đọc ghi cho thư mục đã lưu. Vui lòng bấm lại và chọn Cho phép.',
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Không thể kết nối lại quyền thư mục CNC.');
+    } finally {
+      setIsReconnectingDirs(false);
+    }
+  };
+
   const handlePickBackupRootDirectory = async (sourceHandleOverride = null) => {
     if (!supportsDirectoryAccess) return null;
     try {
@@ -549,6 +717,7 @@ export function App() {
       await saveBackupRootHandle(picked);
       setBackupRootHandle(picked);
       setBackupRootName(picked.name || BACKUP_ROOT_DIR_NAME);
+      setBackupRootPermission('granted');
       const targetDesc = isBackupRootDirName(picked.name)
         ? `thư mục ${BACKUP_ROOT_DIR_NAME}`
         : `${picked.name}/${BACKUP_ROOT_DIR_NAME}`;
@@ -565,7 +734,45 @@ export function App() {
     await clearSavedBackupRootHandle();
     setBackupRootHandle(null);
     setBackupRootName('');
+    setBackupRootPermission('missing');
     setNoticeMsg('Đã xóa vị trí lưu bản gốc ngoài. Phần mềm sẽ hỏi lại ở lần lưu đè tới.');
+  };
+
+  const applyOpenedDirectoryResult = (result) => {
+    setActiveDirHandle(result.dirHandle);
+    setActiveDirectoryName(result.directoryName || 'Thư mục đã chọn');
+    setSkippedRebuiltCount(result.skippedRebuiltCount || 0);
+
+    if (result.files.length === 0) {
+      setRawSheets([]);
+      setSelectedId(null);
+      setSheetConfigsById({});
+      setMicroJointOverridesBySheet({});
+      setBridgeCutOverridesBySheet({});
+      setCustomStartPointsBySheet({});
+      setCustomRemnantRectsBySheet({});
+      setEditHistoryBySheet({});
+      setIsEdit2DMode(false);
+      setEdit2DDraft(null);
+      setPendingEditExitAction(null);
+      if (result.skippedRebuiltCount > 0) {
+        setNoticeMsg(
+          `Thư mục ${result.directoryName} đã tối ưu đủ ${result.skippedRebuiltCount}/${result.totalCncCount} tấm (không có tệp gốc mới).`,
+        );
+      } else {
+        setErrorMsg(`Không tìm thấy tệp .CNC nào trong thư mục "${result.directoryName}".`);
+      }
+      return;
+    }
+
+    addParsedSheets(result.files, { replaceAll: true });
+    if (result.skippedRebuiltCount > 0) {
+      setNoticeMsg(
+        `Đã mở thư mục ${result.directoryName}: nạp ${result.files.length} tấm mới, bỏ qua ${result.skippedRebuiltCount} tấm đã tối ưu.`,
+      );
+    } else {
+      setNoticeMsg(`Đã mở thư mục "${result.directoryName}" (${result.files.length} tấm).`);
+    }
   };
 
   const handleOpenDirectory = async () => {
@@ -576,40 +783,33 @@ export function App() {
     try {
       const result = await openCncDirectory();
       if (!result) return;
-      setActiveDirHandle(result.dirHandle);
-      setActiveDirectoryName(result.directoryName || 'Thư mục đã chọn');
-      setSkippedRebuiltCount(result.skippedRebuiltCount || 0);
-
-      if (result.files.length === 0) {
-        setRawSheets([]);
-        setSelectedId(null);
-        setSheetConfigsById({});
-        setMicroJointOverridesBySheet({});
-        setBridgeCutOverridesBySheet({});
-        setCustomStartPointsBySheet({});
-        setCustomRemnantRectsBySheet({});
-        setEditHistoryBySheet({});
-        setIsEdit2DMode(false);
-        if (result.skippedRebuiltCount > 0) {
-          setNoticeMsg(
-            `Thư mục ${result.directoryName} đã tối ưu đủ ${result.skippedRebuiltCount}/${result.totalCncCount} tấm (không có tệp gốc mới).`,
-          );
-        } else {
-          setErrorMsg(`Không tìm thấy tệp .CNC nào trong thư mục "${result.directoryName}".`);
-        }
-        return;
-      }
-
-      addParsedSheets(result.files, { replaceAll: true });
-      if (result.skippedRebuiltCount > 0) {
-        setNoticeMsg(
-          `Đã mở thư mục ${result.directoryName}: nạp ${result.files.length} tấm mới, bỏ qua ${result.skippedRebuiltCount} tấm đã tối ưu.`,
-        );
-      } else {
-        setNoticeMsg(`Đã mở thư mục "${result.directoryName}" (${result.files.length} tấm).`);
-      }
+      applyOpenedDirectoryResult(result);
     } catch (err) {
       setErrorMsg(err?.message || 'Không thể mở thư mục .CNC.');
+    } finally {
+      setIsOpeningDir(false);
+    }
+  };
+
+  const handleOpenSubdirectory = async (subdirEntry) => {
+    if (!supportsDirectoryAccess || !cncRootHandle || isOpeningDir || isSavingDir) return;
+    setIsOpeningDir(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const result = await openCncSubdirectory(
+        cncRootHandle,
+        subdirEntry?.dirHandle ?? subdirEntry?.name ?? subdirEntry,
+      );
+      if (!result) return;
+      applyOpenedDirectoryResult(result);
+    } catch (err) {
+      if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+        setCncRootPermission('prompt');
+        setErrorMsg('Phiên trình duyệt cần xác nhận lại quyền. Vui lòng bấm Kết nối lại thư mục CNC.');
+      } else {
+        setErrorMsg(err?.message || 'Không thể mở thư mục lệnh sản xuất đã chọn.');
+      }
     } finally {
       setIsOpeningDir(false);
     }
@@ -1989,6 +2189,7 @@ export function App() {
         effectiveBackupHandle,
         changedEntries,
       );
+      setBackupRootPermission('granted');
       const savedEntryMap = new Map(
         changedEntries.map((item) => [item.filename.toLowerCase(), item.content]),
       );
@@ -2124,21 +2325,32 @@ export function App() {
             type="button"
             className="btn-ghost"
             onClick={() => setIsSettingsOpen(true)}
-            title="Cài đặt tập trung khổ tôn, ngưỡng tôn thừa, khe an toàn, khung chữ L, ngưỡng tắt An Toàn, Gap giữ phôi và nơi lưu bản gốc ngoài"
+            title="Cài đặt khổ tôn, ngưỡng tôn thừa, khe an toàn, khung chữ L, Gap giữ phôi, Thư mục gốc CNC và nơi sao lưu bản gốc"
           >
             Cài đặt xưởng
           </button>
-          {supportsDirectoryAccess && (
+          {supportsDirectoryAccess && needsDirectoryReconnect ? (
+            <button
+              type="button"
+              className="btn-dir-reconnect"
+              disabled={isReconnectingDirs || isOpeningDir || isSavingDir}
+              onClick={handleReconnectWorkshopDirectories}
+              title="Xác nhận lại quyền đọc ghi 1 lần duy nhất cho phiên làm việc hiện tại"
+            >
+              {isReconnectingDirs ? 'Đang kết nối lại...' : 'Kết nối lại thư mục CNC'}
+            </button>
+          ) : null}
+          {supportsDirectoryAccess ? (
             <button
               type="button"
               className="btn-secondary"
               disabled={isOpeningDir || isSavingDir}
               onClick={handleOpenDirectory}
-              title="Mở trực tiếp thư mục chứa tệp .CNC trên máy tính hoặc Google Drive cục bộ"
+              title="Mở một thư mục cắt lẻ nằm ngoài Thư mục gốc CNC"
             >
-              {isOpeningDir ? 'Đang mở...' : 'Mở thư mục'}
+              {isOpeningDir ? 'Đang mở...' : 'Mở thư mục lẻ'}
             </button>
-          )}
+          ) : null}
           <button
             type="button"
             className="btn-secondary"
@@ -2146,7 +2358,7 @@ export function App() {
           >
             Nạp tệp .CNC
           </button>
-          {supportsDirectoryAccess && activeDirHandle && (
+          {supportsDirectoryAccess && activeDirHandle ? (
             <button
               type="button"
               className="btn-dir-overwrite"
@@ -2156,7 +2368,7 @@ export function App() {
             >
               {isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}
             </button>
-          )}
+          ) : null}
           <button
             type="button"
             className="btn-secondary"
@@ -2188,11 +2400,22 @@ export function App() {
           canDownloadBatch={canDownloadBatch}
           isExportingBatch={isExportingBatch}
           supportsDirectoryAccess={supportsDirectoryAccess}
+          hasCncRoot={Boolean(cncRootHandle)}
+          cncRootName={cncRootName}
+          cncRootGranted={cncRootPermission === 'granted'}
+          needsDirectoryReconnect={needsDirectoryReconnect}
+          isReconnectingDirs={isReconnectingDirs}
+          cncSubdirs={cncSubdirs}
+          isLoadingSubdirs={isLoadingSubdirs}
           activeDirectoryName={activeDirectoryName}
           hasActiveDirectory={Boolean(activeDirHandle)}
           skippedRebuiltCount={skippedRebuiltCount}
           isOpeningDir={isOpeningDir}
           isSavingDir={isSavingDir}
+          onPickCncRootDirectory={handlePickCncRootDirectory}
+          onReconnectDirectories={handleReconnectWorkshopDirectories}
+          onRefreshCncSubdirectories={handleRefreshCncSubdirectories}
+          onOpenSubdirectory={handleOpenSubdirectory}
           onOpenDirectory={handleOpenDirectory}
           onViewRebuiltFiles={handleViewRebuiltFiles}
           onOverwriteDirectory={handleRequestOverwriteDirectory}
@@ -2290,9 +2513,16 @@ export function App() {
         onSave={handleSaveWorkshopSettings}
         onClose={() => setIsSettingsOpen(false)}
         supportsDirectoryAccess={supportsDirectoryAccess}
+        cncRootName={cncRootName}
+        cncRootNeedsReconnect={Boolean(cncRootHandle) && cncRootPermission !== 'granted'}
+        onPickCncRootDirectory={handlePickCncRootDirectory}
+        onClearCncRootDirectory={handleClearCncRootDirectory}
         backupRootName={backupRootName}
+        backupRootNeedsReconnect={Boolean(backupRootHandle) && backupRootPermission !== 'granted'}
         onPickBackupRootDirectory={handlePickBackupRootDirectory}
         onClearBackupRootDirectory={handleClearBackupRootDirectory}
+        onReconnectDirectories={handleReconnectWorkshopDirectories}
+        isReconnectingDirs={isReconnectingDirs}
       />
 
       {pendingEditExitAction && (

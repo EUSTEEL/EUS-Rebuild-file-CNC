@@ -7,10 +7,20 @@ import {
   buildBatchZipFilename,
   buildRebuildOutputFilename,
   buildRebuiltFilename,
+  clearSavedBackupRootHandle,
+  clearSavedCncRootHandle,
   isRebuiltCncFilename,
+  listCncSubdirectories,
   loadSampleCncFile,
+  loadSavedBackupRootHandle,
+  loadSavedCncRootHandle,
   openCncDirectory,
+  openCncSubdirectory,
   overwriteCncDirectory,
+  queryDirectoryPermission,
+  reconnectWorkshopDirectories,
+  saveBackupRootHandle,
+  saveCncRootHandle,
 } from '../../src/services/fileService.js';
 import { createInitialSheetConfig } from '../../src/App.jsx';
 import {
@@ -461,6 +471,256 @@ describe('fileService — Đọc & lưu đè thư mục .CNC (di chuyển bản 
     expect(valAsRebuilt.errorContourIds).toEqual([]);
   });
 });
+
+function createMockIndexedDb() {
+  const stores = new Map();
+  return {
+    open(_name, _version) {
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+      };
+      const db = {
+        objectStoreNames: {
+          contains(storeName) {
+            return stores.has(storeName);
+          },
+        },
+        createObjectStore(storeName) {
+          if (!stores.has(storeName)) stores.set(storeName, new Map());
+        },
+        transaction(storeName) {
+          if (!stores.has(storeName)) stores.set(storeName, new Map());
+          const map = stores.get(storeName);
+          const tx = {
+            oncomplete: null,
+            onerror: null,
+            objectStore() {
+              return {
+                get(key) {
+                  const r = { result: map.get(key), error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    r.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return r;
+                },
+                put(value, key) {
+                  map.set(key, value);
+                  const r = { result: key, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    r.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return r;
+                },
+                delete(key) {
+                  map.delete(key);
+                  const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    r.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return r;
+                },
+              };
+            },
+          };
+          return tx;
+        },
+        close() {},
+      };
+      req.result = db;
+      queueMicrotask(() => {
+        req.onupgradeneeded?.();
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+}
+
+describe('fileService — Thư mục gốc CNC mở 1 chạm & kích hoạt lại quyền phiên mới', () => {
+  it('Ca 8: Quét danh sách thư mục con LSX tự động bỏ qua BackupOriginal (hoa/thường), thư mục ẩn và tệp lẻ', async () => {
+    const cncRoot = createMockDirectoryHandle('GoogleDrive_CNC', {
+      'loose.CNC': 'G00 X0.0 Y0.0\r\nM03\r\n',
+      'Readme.txt': 'note',
+    });
+    cncRoot._addSubdir(createMockDirectoryHandle('LSX_10'));
+    cncRoot._addSubdir(createMockDirectoryHandle('LSX_2'));
+    cncRoot._addSubdir(createMockDirectoryHandle('9925'));
+    cncRoot._addSubdir(createMockDirectoryHandle(BACKUP_ROOT_DIR_NAME));
+    cncRoot._addSubdir(createMockDirectoryHandle('.hidden_sync'));
+
+    const subdirs = await listCncSubdirectories(cncRoot);
+    expect(subdirs.map((d) => d.name)).toEqual(['9925', 'LSX_2', 'LSX_10']);
+    expect(subdirs.some((d) => d.name.toLowerCase() === BACKUP_ROOT_DIR_NAME.toLowerCase())).toBe(
+      false,
+    );
+
+    // Kiểm tra thêm biến thể chữ thường `backuporiginal`
+    const cncRootLower = createMockDirectoryHandle('Drive_CNC_2');
+    cncRootLower._addSubdir(createMockDirectoryHandle('backuporiginal'));
+    cncRootLower._addSubdir(createMockDirectoryHandle('LSX_01'));
+    const subdirsLower = await listCncSubdirectories(cncRootLower);
+    expect(subdirsLower.map((d) => d.name)).toEqual(['LSX_01']);
+  });
+
+  it('Ca 9: Mở 1 chạm thư mục con LSX không hiện hộp thoại, mặc định lọc bỏ *_Rebuild.CNC và chặn mở BackupOriginal', async () => {
+    const f1 = await loadSampleCncFile('197.CNC');
+    const f2 = await loadSampleCncFile('16617.CNC');
+
+    const cncRoot = createMockDirectoryHandle('Drive_CNC');
+    const lsxDir = createMockDirectoryHandle('LSX_9925', {
+      '197.CNC': f1.rawText,
+      '16617_Rebuild.CNC': f2.rawText,
+      '273_rebuild.cnc': f1.rawText,
+      'BanVe.PDF': '%PDF-1.4',
+    });
+    const backupDir = createMockDirectoryHandle(BACKUP_ROOT_DIR_NAME, {
+      '999.CNC': f1.rawText,
+    });
+    cncRoot._addSubdir(lsxDir);
+    cncRoot._addSubdir(backupDir);
+
+    // Mở 1 chạm bằng handle thư mục con -> lọc bỏ toàn bộ *_Rebuild.CNC
+    const opened = await openCncSubdirectory(cncRoot, lsxDir);
+    expect(opened.directoryName).toBe('LSX_9925');
+    expect(opened.files.map((f) => f.name)).toEqual(['197.CNC']);
+    expect(opened.skippedRebuiltCount).toBe(2);
+    expect(opened.totalCncCount).toBe(3);
+
+    // Mở 1 chạm bằng tên thư mục con với onlyRebuilt: true -> xem lại các tệp đã tối ưu
+    const reopened = await openCncSubdirectory(cncRoot, 'LSX_9925', { onlyRebuilt: true });
+    expect(reopened.files.map((f) => f.name)).toEqual(['273_rebuild.cnc', '16617_Rebuild.CNC']);
+    expect(reopened.files.every((f) => f.isRebuiltFile && f.alreadyOptimized)).toBe(true);
+
+    // Cấm mở trực tiếp BackupOriginal làm thư mục cắt
+    await expect(openCncSubdirectory(cncRoot, backupDir)).rejects.toThrow(/BackupOriginal/i);
+    await expect(openCncSubdirectory(cncRoot, BACKUP_ROOT_DIR_NAME)).rejects.toThrow(
+      /BackupOriginal/i,
+    );
+  });
+
+  it('Ca 10: Lưu đè đúng thư mục con đang mở 1 chạm (ghi *_Rebuild.CNC vào đúng thư mục con, di chuyển gốc sang BackupOriginal/<TênCon>_Backup, 0 file phụ)', async () => {
+    const raw197 = 'G00 X0.0 Y0.0\r\n; RAW_197\r\nM03\r\n';
+    const opt197 = 'G00 X0.0 Y0.0\r\n; OPT_197\r\nM03\r\n';
+    const rawOther = 'G00 X0.0 Y0.0\r\n; RAW_LSX_02\r\nM03\r\n';
+
+    const cncRoot = createMockDirectoryHandle('GoogleDrive_CNC');
+    const lsx10 = createMockDirectoryHandle('LSX_10', {
+      '197.CNC': raw197,
+      'BanVe_LSX_10.PDF': '%PDF-1.4',
+    });
+    const lsx02 = createMockDirectoryHandle('LSX_02', {
+      '273.CNC': rawOther,
+    });
+    const backupRoot = createMockDirectoryHandle(BACKUP_ROOT_DIR_NAME);
+    cncRoot._addSubdir(lsx10);
+    cncRoot._addSubdir(lsx02);
+    cncRoot._addSubdir(backupRoot);
+
+    const subdirs = await listCncSubdirectories(cncRoot);
+    const targetSub = subdirs.find((d) => d.name === 'LSX_10');
+    expect(targetSub).toBeTruthy();
+
+    const opened = await openCncSubdirectory(cncRoot, targetSub.dirHandle);
+    const saveRes = await overwriteCncDirectory(opened.dirHandle, backupRoot, [
+      { filename: '197.CNC', content: opt197, rawText: raw197 },
+    ]);
+
+    expect(saveRes.savedFiles).toEqual([
+      { originalName: '197.CNC', outputName: '197_Rebuild.CNC', movedOriginal: true },
+    ]);
+    expect(saveRes.backupSubdirName).toBe('LSX_10_Backup');
+
+    // Đúng thư mục con LSX_10 được lưu đè sạch sẽ (0 thư mục con, 0 file phụ .json, giữ nguyên .PDF)
+    expect(lsx10._listSubdirNames()).toEqual([]);
+    expect(lsx10._listFileNames()).toEqual(['197_Rebuild.CNC', 'BanVe_LSX_10.PDF']);
+    expect(lsx10._getText('197_Rebuild.CNC')).toBe(opt197);
+    expect(lsx10._getText('197.CNC')).toBeNull();
+
+    // Bản gốc được di chuyển đúng sang BackupOriginal/LSX_10_Backup/197.CNC (không lồng đôi)
+    expect(backupRoot._getSubdir(BACKUP_ROOT_DIR_NAME)).toBeNull();
+    const backupSub = backupRoot._getSubdir('LSX_10_Backup');
+    expect(backupSub).not.toBeNull();
+    expect(backupSub._getText('197.CNC')).toBe(raw197);
+
+    // Thư mục con anh em LSX_02 hoàn toàn không bị đụng tới
+    expect(lsx02._listFileNames()).toEqual(['273.CNC']);
+    expect(lsx02._getText('273.CNC')).toBe(rawOther);
+  });
+
+  it('Ca 11: Kích hoạt lại quyền đọc-ghi gọn 1 chạm (thừa hưởng quyền thư mục con, không hỏi thừa) và lưu độc lập 2 khóa trong IndexedDB', async () => {
+    let rootPerm = 'prompt';
+    let rootRequestCount = 0;
+    let backupRequestCount = 0;
+
+    const mockRoot = {
+      kind: 'directory',
+      name: 'GoogleDrive_CNC',
+      async queryPermission() {
+        return rootPerm;
+      },
+      async requestPermission() {
+        rootRequestCount += 1;
+        rootPerm = 'granted';
+        return 'granted';
+      },
+    };
+    // BackupOriginal nằm bên trong GoogleDrive_CNC -> tự thừa hưởng quyền khi cha được cấp quyền
+    const nestedBackup = {
+      kind: 'directory',
+      name: BACKUP_ROOT_DIR_NAME,
+      async queryPermission() {
+        return rootPerm;
+      },
+      async requestPermission() {
+        backupRequestCount += 1;
+        return 'granted';
+      },
+    };
+
+    expect(await queryDirectoryPermission(mockRoot)).toBe('prompt');
+    expect(await queryDirectoryPermission(null)).toBe('missing');
+
+    const reconnectRes = await reconnectWorkshopDirectories({
+      cncRootHandle: mockRoot,
+      backupRootHandle: nestedBackup,
+    });
+    expect(reconnectRes).toEqual({
+      cncPermission: 'granted',
+      backupPermission: 'granted',
+      allGranted: true,
+    });
+    expect(rootRequestCount).toBe(1);
+    expect(backupRequestCount).toBe(0);
+
+    // Kiểm tra lưu độc lập 2 khóa (Thư mục gốc CNC cạnh BackupOriginal) trong IndexedDB
+    const prevIndexedDb = globalThis.indexedDB;
+    globalThis.indexedDB = createMockIndexedDb();
+    try {
+      await saveCncRootHandle(mockRoot);
+      await saveBackupRootHandle(nestedBackup);
+
+      expect(await loadSavedCncRootHandle()).toBe(mockRoot);
+      expect(await loadSavedBackupRootHandle()).toBe(nestedBackup);
+
+      await clearSavedCncRootHandle();
+      expect(await loadSavedCncRootHandle()).toBeNull();
+      expect(await loadSavedBackupRootHandle()).toBe(nestedBackup);
+
+      await clearSavedBackupRootHandle();
+      expect(await loadSavedBackupRootHandle()).toBeNull();
+    } finally {
+      globalThis.indexedDB = prevIndexedDb;
+    }
+  });
+});
+
 
 
 

@@ -9,9 +9,16 @@ export function WorkshopSettingsModal({
   onSave,
   onClose,
   supportsDirectoryAccess = false,
+  cncRootName = '',
+  cncRootNeedsReconnect = false,
+  onPickCncRootDirectory,
+  onClearCncRootDirectory,
   backupRootName = '',
+  backupRootNeedsReconnect = false,
   onPickBackupRootDirectory,
   onClearBackupRootDirectory,
+  onReconnectDirectories,
+  isReconnectingDirs = false,
 }) {
   const [draft, setDraft] = useState(settings);
 
@@ -334,15 +341,61 @@ export function WorkshopSettingsModal({
               </p>
             </fieldset>
 
-            {supportsDirectoryAccess && (
+            {supportsDirectoryAccess ? (
               <fieldset className="modal-group">
-                <legend>4. Thư mục lưu bản gốc ngoài ({BACKUP_ROOT_DIR_NAME})</legend>
+                <legend>4. Thư mục gốc CNC và sao lưu bản gốc</legend>
+
                 <div className="backup-dir-setting-row">
                   <div className="backup-dir-status">
+                    <span className="backup-dir-label">Thư mục gốc CNC</span>
+                    {cncRootName ? (
+                      <>
+                        <span>
+                          Đã chọn: <strong>{cncRootName}</strong>
+                          {cncRootNeedsReconnect ? (
+                            <span className="dir-perm-pill">Cần kết nối lại</span>
+                          ) : null}
+                        </span>
+                        <span className="field-note">
+                          Liệt kê toàn bộ thư mục con lệnh sản xuất bên trong (tự bỏ qua {BACKUP_ROOT_DIR_NAME}) để bấm 1 chạm mở thẳng không hiện hộp thoại Windows.
+                        </span>
+                      </>
+                    ) : (
+                      <span className="field-note">
+                        Chưa chọn thư mục cha chứa các thư mục lệnh sản xuất trên máy tính hoặc Google Drive.
+                      </span>
+                    )}
+                  </div>
+                  <div className="backup-dir-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      onClick={onPickCncRootDirectory}
+                    >
+                      {cncRootName ? 'Đổi thư mục gốc CNC' : 'Chọn thư mục gốc CNC'}
+                    </button>
+                    {cncRootName ? (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={onClearCncRootDirectory}
+                      >
+                        Xóa
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="backup-dir-setting-row backup-dir-setting-divider">
+                  <div className="backup-dir-status">
+                    <span className="backup-dir-label">Thư mục lưu bản gốc ngoài</span>
                     {backupRootName ? (
                       <>
                         <span>
                           Đã chọn: <strong>{backupRootName}</strong>
+                          {backupRootNeedsReconnect ? (
+                            <span className="dir-perm-pill">Cần kết nối lại</span>
+                          ) : null}
                         </span>
                         <span className="field-note">
                           {isBackupRootDirName(backupRootName)
@@ -362,9 +415,9 @@ export function WorkshopSettingsModal({
                       className="btn-secondary btn-sm"
                       onClick={onPickBackupRootDirectory}
                     >
-                      {backupRootName ? 'Đổi thư mục gốc' : 'Chọn thư mục gốc'}
+                      {backupRootName ? 'Đổi nơi sao lưu' : 'Chọn nơi sao lưu'}
                     </button>
-                    {backupRootName && (
+                    {backupRootName ? (
                       <button
                         type="button"
                         className="btn-ghost btn-sm"
@@ -372,16 +425,33 @@ export function WorkshopSettingsModal({
                       >
                         Xóa
                       </button>
-                    )}
+                    ) : null}
                   </div>
                 </div>
+
+                {(cncRootNeedsReconnect || backupRootNeedsReconnect) && onReconnectDirectories ? (
+                  <div className="backup-dir-setting-row backup-dir-setting-divider">
+                    <span className="field-note">
+                      Phiên làm việc mới cần xác nhận lại quyền đọc ghi 1 lần duy nhất cho các thư mục đã nhớ.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-dir-reconnect btn-sm"
+                      disabled={isReconnectingDirs}
+                      onClick={onReconnectDirectories}
+                    >
+                      {isReconnectingDirs ? 'Đang kết nối lại...' : 'Kết nối lại thư mục CNC'}
+                    </button>
+                  </div>
+                ) : null}
+
                 <p className="field-note">
                   Mỗi khi bấm Lưu đè thư mục, bản gốc chưa tối ưu được di chuyển nguyên tên sang{' '}
                   <code>{BACKUP_ROOT_DIR_NAME}/&lt;TênThưMục&gt;_Backup</code> và tệp thành phẩm lưu dưới tên{' '}
                   <code>*_Rebuild.CNC</code> (giữ sạch 100% thư mục cắt CNC, không được chọn trùng hoặc nằm trong thư mục cắt).
                 </p>
               </fieldset>
-            )}
+            ) : null}
           </div>
 
           <div className="workshop-modal-footer">

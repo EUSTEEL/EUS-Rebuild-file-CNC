@@ -121,6 +121,7 @@ export const BACKUP_INSIDE_SOURCE_ERROR_CODE = 'BACKUP_INSIDE_SOURCE';
 const HANDLE_DB_NAME = 'eus-rebuild-cnc-handles';
 const HANDLE_STORE_NAME = 'directory-handles';
 const BACKUP_ROOT_HANDLE_KEY = 'backupRootDir';
+const CNC_ROOT_HANDLE_KEY = 'cncRootDir';
 
 /**
  * Kiểm tra trình duyệt có hỗ trợ chọn/ghi thư mục cục bộ trực tiếp hay không (Chrome/Edge).
@@ -180,14 +181,14 @@ function openHandleDatabase() {
   });
 }
 
-export async function loadSavedBackupRootHandle() {
+async function loadSavedDirectoryHandle(storageKey) {
   try {
     const db = await openHandleDatabase();
     if (!db) return null;
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(HANDLE_STORE_NAME, 'readonly');
       const store = tx.objectStore(HANDLE_STORE_NAME);
-      const req = store.get(BACKUP_ROOT_HANDLE_KEY);
+      const req = store.get(storageKey);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
       tx.oncomplete = () => db.close();
@@ -198,7 +199,7 @@ export async function loadSavedBackupRootHandle() {
   }
 }
 
-export async function saveBackupRootHandle(dirHandle) {
+async function saveDirectoryHandle(storageKey, dirHandle) {
   try {
     const db = await openHandleDatabase();
     if (!db) return false;
@@ -206,8 +207,8 @@ export async function saveBackupRootHandle(dirHandle) {
       const tx = db.transaction(HANDLE_STORE_NAME, 'readwrite');
       const store = tx.objectStore(HANDLE_STORE_NAME);
       const req = dirHandle
-        ? store.put(dirHandle, BACKUP_ROOT_HANDLE_KEY)
-        : store.delete(BACKUP_ROOT_HANDLE_KEY);
+        ? store.put(dirHandle, storageKey)
+        : store.delete(storageKey);
       req.onsuccess = () => resolve(true);
       req.onerror = () => reject(req.error);
       tx.oncomplete = () => db.close();
@@ -218,8 +219,45 @@ export async function saveBackupRootHandle(dirHandle) {
   }
 }
 
+export async function loadSavedBackupRootHandle() {
+  return loadSavedDirectoryHandle(BACKUP_ROOT_HANDLE_KEY);
+}
+
+export async function saveBackupRootHandle(dirHandle) {
+  return saveDirectoryHandle(BACKUP_ROOT_HANDLE_KEY, dirHandle);
+}
+
 export async function clearSavedBackupRootHandle() {
-  return saveBackupRootHandle(null);
+  return saveDirectoryHandle(BACKUP_ROOT_HANDLE_KEY, null);
+}
+
+export async function loadSavedCncRootHandle() {
+  return loadSavedDirectoryHandle(CNC_ROOT_HANDLE_KEY);
+}
+
+export async function saveCncRootHandle(dirHandle) {
+  return saveDirectoryHandle(CNC_ROOT_HANDLE_KEY, dirHandle);
+}
+
+export async function clearSavedCncRootHandle() {
+  return saveDirectoryHandle(CNC_ROOT_HANDLE_KEY, null);
+}
+
+/**
+ * Kiểm tra trạng thái quyền hiện tại của thư mục mà không bật hộp thoại trình duyệt.
+ * Trả về `'granted' | 'prompt' | 'denied' | 'missing'`.
+ */
+export async function queryDirectoryPermission(dirHandle, mode = 'readwrite') {
+  if (!dirHandle) return 'missing';
+  if (typeof dirHandle.queryPermission !== 'function') {
+    return 'granted';
+  }
+  try {
+    const state = await dirHandle.queryPermission({ mode });
+    return state || 'prompt';
+  } catch {
+    return 'prompt';
+  }
 }
 
 async function ensureDirectoryPermission(dirHandle, mode = 'readwrite', allowPrompt = true) {
@@ -235,6 +273,39 @@ async function ensureDirectoryPermission(dirHandle, mode = 'readwrite', allowPro
     return requested === 'granted';
   }
   return false;
+}
+
+export async function requestDirectoryPermission(dirHandle, mode = 'readwrite') {
+  return ensureDirectoryPermission(dirHandle, mode, true);
+}
+
+/**
+ * Kích hoạt lại quyền đọc-ghi gọn trong 1 thao tác cho Thư mục gốc CNC và BackupOriginal.
+ * Ưu tiên xin quyền Thư mục gốc CNC trước để nếu BackupOriginal nằm bên trong thì tự thừa hưởng quyền.
+ */
+export async function reconnectWorkshopDirectories(
+  { cncRootHandle = null, backupRootHandle = null } = {},
+  mode = 'readwrite',
+) {
+  let cncPermission = await queryDirectoryPermission(cncRootHandle, mode);
+  if (cncRootHandle && cncPermission !== 'granted') {
+    const granted = await ensureDirectoryPermission(cncRootHandle, mode, true);
+    cncPermission = granted ? 'granted' : await queryDirectoryPermission(cncRootHandle, mode);
+  }
+
+  let backupPermission = await queryDirectoryPermission(backupRootHandle, mode);
+  if (backupRootHandle && backupPermission !== 'granted') {
+    const granted = await ensureDirectoryPermission(backupRootHandle, mode, true);
+    backupPermission = granted ? 'granted' : await queryDirectoryPermission(backupRootHandle, mode);
+  }
+
+  return {
+    cncPermission,
+    backupPermission,
+    allGranted:
+      (!cncRootHandle || cncPermission === 'granted') &&
+      (!backupRootHandle || backupPermission === 'granted'),
+  };
 }
 
 async function writeTextToFileHandle(fileHandle, content) {
@@ -416,6 +487,72 @@ export async function openCncDirectory(options = {}) {
     rebuiltCount: rebuiltEntries.length,
     totalCncCount: allCncEntries.length,
   };
+}
+
+/**
+ * Quét danh sách thư mục con LSX trong Thư mục gốc CNC:
+ * - Chỉ lấy thư mục con trực tiếp (`kind === 'directory'`).
+ * - Tự động bỏ qua thư mục sao lưu `BackupOriginal` (không phân biệt hoa/thường) và thư mục ẩn (`.`).
+ * - Sắp xếp tự nhiên theo tên mã lệnh sản xuất.
+ */
+export async function listCncSubdirectories(cncRootHandle) {
+  if (!cncRootHandle) return [];
+  const entries = await iterateDirectoryEntries(cncRootHandle);
+  return entries
+    .filter((entry) => {
+      if (!entry || entry.kind !== 'directory' || typeof entry.name !== 'string') {
+        return false;
+      }
+      const name = entry.name.trim();
+      if (!name || name.startsWith('.')) return false;
+      if (isBackupRootDirName(name)) return false;
+      return true;
+    })
+    .sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }),
+    )
+    .map((entry) => ({
+      name: entry.name,
+      dirHandle: entry,
+    }));
+}
+
+/**
+ * Mở 1 chạm một thư mục con LSX thuộc Thư mục gốc CNC mà không hiện hộp thoại chọn thư mục Windows.
+ * Giữ nguyên 100% quy tắc lọc tệp `*_Rebuild.CNC` của `openCncDirectory`.
+ */
+export async function openCncSubdirectory(cncRootHandle, subdirOrName, options = {}) {
+  let targetDirHandle = null;
+  if (subdirOrName && typeof subdirOrName === 'object' && subdirOrName.kind === 'directory') {
+    targetDirHandle = subdirOrName;
+  } else if (typeof subdirOrName === 'string' && cncRootHandle) {
+    const trimmed = subdirOrName.trim();
+    if (!trimmed) {
+      throw new Error('Tên thư mục lệnh sản xuất không hợp lệ.');
+    }
+    if (isBackupRootDirName(trimmed)) {
+      throw new Error('Không mở trực tiếp thư mục sao lưu BackupOriginal làm thư mục cắt.');
+    }
+    targetDirHandle = await cncRootHandle.getDirectoryHandle(trimmed);
+  }
+
+  if (!targetDirHandle) {
+    throw new Error('Không tìm thấy thư mục lệnh sản xuất đã chọn.');
+  }
+  if (isBackupRootDirName(targetDirHandle.name)) {
+    throw new Error('Không mở trực tiếp thư mục sao lưu BackupOriginal làm thư mục cắt.');
+  }
+
+  const granted = await ensureDirectoryPermission(targetDirHandle, 'readwrite', true);
+  if (!granted) {
+    throw new Error('Chưa được cấp quyền đọc ghi cho thư mục lệnh sản xuất đã chọn.');
+  }
+
+  return openCncDirectory({
+    dirHandle: targetDirHandle,
+    includeRebuilt: Boolean(options?.includeRebuilt),
+    onlyRebuilt: Boolean(options?.onlyRebuilt),
+  });
 }
 
 /**
