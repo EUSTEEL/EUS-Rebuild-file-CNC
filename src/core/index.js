@@ -14,6 +14,7 @@ export {
   identifyRipCut,
   classifyContours,
   detectCamductErrors,
+  resolveActualYMaxLimit,
   validateSheet,
 } from './sheetValidator.js';
 export {

@@ -154,6 +154,19 @@ function buildPathRemnantParams(params, sheetRemnantMode, sheetCustomRects = nul
   };
 }
 
+function buildSheetValidationOptions(params, extra = {}) {
+  return {
+    maxY: params.maxY,
+    maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+    actualSheetWidthMm: params.actualSheetWidthMm,
+    edgeSeekOffsetY: params.edgeSeekOffsetY,
+    overcutMm: params.overcutMm,
+    clampYToZero: params.clampYToZero,
+    excludeRipCutFromYCheck: true,
+    ...extra,
+  };
+}
+
 function runAutoPilotForSheet(
   sheetItem,
   params,
@@ -295,10 +308,7 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
         buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects),
       );
       if (sheetRemnantPlan?.cutContours?.length > 0) {
-        const val = validateSheet(baseProgram, {
-          maxY: params.maxY,
-          excludeRipCutFromYCheck: true,
-        });
+        const val = validateSheet(baseProgram, buildSheetValidationOptions(params));
         const body = val.classifiedContours
           .filter((c) => c.role !== 'rip_cut')
           .map((c) => ({
@@ -463,12 +473,10 @@ export function App() {
       const existing = existingMap.get(key);
       const isRebuiltFile = Boolean(file.isRebuiltFile || isRebuiltCncFilename(file.name));
       const parsed = parseSeYoungCnc(file.rawText);
-      const val = validateSheet(parsed, {
-        maxY: params.maxY,
-        maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
-        excludeRipCutFromYCheck: true,
-        isRebuiltFile,
-      });
+      const val = validateSheet(
+        parsed,
+        buildSheetValidationOptions(params, { isRebuiltFile }),
+      );
       const alreadyOptimized = Boolean(file.alreadyOptimized || isRebuiltFile);
       return {
         id: existing ? existing.id : `sheet-${sheetSeq++}`,
@@ -932,14 +940,21 @@ export function App() {
       rawSheets.map((s) => ({
         ...s,
         hasGeometryEdits: hasProgramGeometryChanged(s.originalParsed, s.parsed),
-        validation: validateSheet(s.parsed, {
-          maxY: params.maxY,
-          maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
-          excludeRipCutFromYCheck: true,
-          isRebuiltFile: Boolean(s.isRebuiltFile),
-        }),
+        validation: validateSheet(
+          s.parsed,
+          buildSheetValidationOptions(params, {
+            isRebuiltFile: Boolean(s.isRebuiltFile),
+          }),
+        ),
       })),
-    [rawSheets, params.maxY],
+    [
+      rawSheets,
+      params.maxY,
+      params.actualSheetWidthMm,
+      params.edgeSeekOffsetY,
+      params.overcutMm,
+      params.clampYToZero,
+    ],
   );
 
   // Hàng đợi Auto-Pilot cuốn chiếu không chặn giao diện (ưu tiên tấm đang chọn trước)
@@ -1245,12 +1260,16 @@ export function App() {
   // Dữ liệu bản nháp 60 FPS cho chế độ Chỉnh sửa 2D (tự tính lại lớp tham chiếu Tôn thừa & Xẻ khung chữ L sau mỗi lần thả chuột/xoay/xóa)
   const draftValidation = useMemo(() => {
     if (!isDraftActive || !edit2DDraft?.parsed) return null;
-    return validateSheet(edit2DDraft.parsed, {
-      maxY: params.maxY,
-      maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
-      excludeRipCutFromYCheck: true,
-    });
-  }, [isDraftActive, edit2DDraft?.parsed, params.maxY]);
+    return validateSheet(edit2DDraft.parsed, buildSheetValidationOptions(params));
+  }, [
+    isDraftActive,
+    edit2DDraft?.parsed,
+    params.maxY,
+    params.actualSheetWidthMm,
+    params.edgeSeekOffsetY,
+    params.overcutMm,
+    params.clampYToZero,
+  ]);
 
   const draftAdjustedResult = useMemo(() => {
     if (!isDraftActive || !edit2DDraft?.parsed) return null;

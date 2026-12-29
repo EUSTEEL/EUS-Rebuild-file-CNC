@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
 import {
@@ -720,6 +722,115 @@ describe('fileService — Thư mục gốc CNC mở 1 chạm & kích hoạt lạ
     }
   });
 });
+
+describe('fileService + sheetValidator (TDD) — Phân biệt giới hạn Y cho tệp *_Rebuild.CNC (0 báo giả Vượt khổ Y)', () => {
+  const FIXTURES_DIR = resolve(process.cwd(), 'tests/fixtures/cnc');
+
+  it('Ca 12 (TDD): 541, 544, 551.CNC qua optimizeCuttingPath (smart) -> generateSeYoungCnc -> parseSeYoungCnc -> validateSheet(isRebuiltFile: true) đạt 0 lỗi Vượt khổ Y và isValid === true', () => {
+    const workshopParams = {
+      maxY: CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      actualSheetWidthMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.ACTUAL_SHEET_WIDTH_DEFAULT_MM,
+      edgeSeekOffsetY: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.EDGE_SEEK_OFFSET_Y_MM,
+      overcutMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.OVERCUT_MM,
+      clampYToZero: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.CLAMP_Y_TO_ZERO,
+    };
+
+    for (const filename of ['541.CNC', '544.CNC', '551.CNC']) {
+      const rawText = readFileSync(resolve(FIXTURES_DIR, filename), 'utf8');
+      const parsed = parseSeYoungCnc(rawText);
+      const adjusted = adjustRipCut(parsed, workshopParams);
+      const opt = optimizeCuttingPath(adjusted.program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        holeCutMode: 'before',
+        microJointEnabled: true,
+        microJointMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.WIDTH_MM,
+        bridgeCutEnabled: true,
+        bridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
+        skeletonBridgeMaxDistanceMm:
+          CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_DISTANCE_MM,
+        remnantMode: REMNANT_MODES.SMART,
+        ...workshopParams,
+      });
+
+      const rebuiltCnc = generateSeYoungCnc(opt.program);
+      const reparsed = parseSeYoungCnc(rebuiltCnc);
+      const val = validateSheet(reparsed, {
+        ...workshopParams,
+        excludeRipCutFromYCheck: true,
+        isRebuiltFile: true,
+      });
+
+      // Xác nhận chương trình đã tối ưu thật sự có đường cắt biên Trên đạt 1204.0 mm
+      expect(val.bounds.maxY).toBeCloseTo(1204.0, 1);
+      // Nhưng tuyệt đối KHÔNG báo giả Vượt khổ Y và KHÔNG gắn đỏ đường nào
+      expect(val.exceedsMaxY, `${filename} không được báo giả Vượt khổ Y`).toBe(false);
+      expect(val.warnings.filter((w) => w.code === 'EXCEEDS_MAX_Y')).toEqual([]);
+      expect(val.overYContourIds).toEqual([]);
+      expect(val.isValid, `${filename} sau lưu *_Rebuild.CNC phải hợp lệ hoàn toàn`).toBe(true);
+    }
+  });
+
+  it('Ca 13 (TDD): Phân biệt chặt giới hạn Y — tệp gốc giữ 1200 mm (riêng rip_cut tới actualYMax), tệp *_Rebuild.CNC chỉ báo khi Y < -0.5, đường hở > actualYMax + 0.5 hoặc phôi kín > 1200.5', () => {
+    const workshopParams = {
+      maxY: 1200,
+      actualSheetWidthMm: 1205,
+      edgeSeekOffsetY: 2,
+      overcutMm: 1,
+      clampYToZero: true,
+    };
+
+    // 1. Tệp gốc CAMduct có phôi kín <= 1200 và rip_cut đã kéo lố 1204.0 -> hợp lệ
+    const rawWithAdjustedRip = parseSeYoungCnc([
+      'N00 G00 X10.0 Y10.0 Z0.0', 'N01 T01', 'N02 T10',
+      'N03 G01 X300.0 Y10.0 Z0.0', 'N04 G01 X300.0 Y1198.0 Z0.0',
+      'N05 G01 X10.0 Y1198.0 Z0.0', 'N06 G01 X10.0 Y10.0 Z0.0', 'N07 T20', 'N08 T02',
+      'N09 G00 X350.0 Y0.0 Z0.0', 'N10 T01', 'N11 T10',
+      'N12 G01 X350.0 Y1204.0 Z0.0', 'N13 T20', 'N14 T02', 'N15 M03',
+    ].join('\r\n'));
+    const valRawRip = validateSheet(rawWithAdjustedRip, { ...workshopParams, isRebuiltFile: false });
+    expect(valRawRip.exceedsMaxY).toBe(false);
+    expect(valRawRip.isValid).toBe(true);
+
+    // 2. Tệp gốc CAMduct có phôi kín vượt 1200 (1202.0 mm) -> PHẢI báo Vượt khổ Y
+    const rawOverPart = parseSeYoungCnc([
+      'N00 G00 X10.0 Y10.0 Z0.0', 'N01 T01', 'N02 T10',
+      'N03 G01 X300.0 Y10.0 Z0.0', 'N04 G01 X300.0 Y1202.0 Z0.0',
+      'N05 G01 X10.0 Y1202.0 Z0.0', 'N06 G01 X10.0 Y10.0 Z0.0', 'N07 T20', 'N08 T02',
+      'N09 M03',
+    ].join('\r\n'));
+    const valRawOver = validateSheet(rawOverPart, { ...workshopParams, isRebuiltFile: false });
+    expect(valRawOver.exceedsMaxY).toBe(true);
+    expect(valRawOver.overYContourIds).toEqual([1]);
+
+    // 3. Tệp *_Rebuild.CNC có đường cắt hở vượt actualYMax + 0.5 (1206.0 > 1204.5) -> PHẢI báo Vượt khổ Y
+    const rebuiltOpenTooHigh = parseSeYoungCnc([
+      'N00 G00 X10.0 Y10.0 Z0.0', 'N01 T01', 'N02 T10',
+      'N03 G01 X300.0 Y10.0 Z0.0', 'N04 G01 X300.0 Y1100.0 Z0.0',
+      'N05 G01 X10.0 Y1100.0 Z0.0', 'N06 G01 X10.0 Y10.0 Z0.0', 'N07 T20', 'N08 T02',
+      'N09 G00 X150.0 Y1105.0 Z0.0', 'N10 T01', 'N11 T10',
+      'N12 G01 X150.0 Y1206.0 Z0.0', 'N13 T20', 'N14 T02', 'N15 M03',
+    ].join('\r\n'));
+    const valOpenHigh = validateSheet(rebuiltOpenTooHigh, { ...workshopParams, isRebuiltFile: true });
+    expect(valOpenHigh.exceedsMaxY).toBe(true);
+    expect(valOpenHigh.overYContourIds).toEqual([2]);
+
+    // 4. Tệp *_Rebuild.CNC có tọa độ âm Y < -0.5 (-1.2 mm) -> PHẢI báo Vượt khổ Y
+    const rebuiltNegY = parseSeYoungCnc([
+      'N00 G00 X150.0 Y-1.2 Z0.0', 'N01 T01', 'N02 T10',
+      'N03 G01 X150.0 Y1204.0 Z0.0', 'N04 T20', 'N05 T02', 'N06 M03',
+    ].join('\r\n'));
+    const valNegY = validateSheet(rebuiltNegY, { ...workshopParams, isRebuiltFile: true });
+    expect(valNegY.exceedsMaxY).toBe(true);
+    expect(valNegY.overYContourIds).toEqual([1]);
+
+    // 5. Tệp *_Rebuild.CNC có phôi kín độc lập vượt sheetWidthY + 0.5 (1202.0 > 1200.5) -> PHẢI báo Vượt khổ Y
+    const valClosedOverRebuilt = validateSheet(rawOverPart, { ...workshopParams, isRebuiltFile: true });
+    expect(valClosedOverRebuilt.exceedsMaxY).toBe(true);
+    expect(valClosedOverRebuilt.overYContourIds).toEqual([1]);
+  });
+});
+
 
 
 

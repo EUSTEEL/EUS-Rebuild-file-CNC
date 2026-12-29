@@ -350,7 +350,7 @@ export function SheetListPanel({
                         {isRebuiltFile && (
                           <span
                             className="status-pill status-optimized"
-                            title="Tệp đã có đuôi _Rebuild.CNC — chế độ chỉ xem mô phỏng, không chạy lại Tối Ưu"
+                            title="Tệp đã tối ưu — chế độ chỉ xem mô phỏng, không chạy lại tối ưu"
                           >
                             Đã tối ưu
                           </span>

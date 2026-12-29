@@ -1540,8 +1540,9 @@ export function CadCanvasPanel({
       ctx.fillStyle = edit2DActive ? 'rgba(14, 116, 144, 0.13)' : 'rgba(30, 41, 59, 0.35)';
       ctx.fillRect(p00.sx, pMax.sy, pMax.sx - p00.sx, p00.sy - pMax.sy);
 
-      if (validation.partsBounds.maxY > params.maxY + 1e-4) {
-        const overTop = worldToScreen(sheetLengthX, validation.partsBounds.maxY);
+      const overYHeight = validation.maxViolatingY ?? validation.partsBounds.maxY;
+      if (validation.exceedsMaxY && overYHeight > params.maxY + 1e-4) {
+        const overTop = worldToScreen(sheetLengthX, overYHeight);
         ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
         ctx.fillRect(p00.sx, overTop.sy, pMax.sx - p00.sx, pMax.sy - overTop.sy);
       }
@@ -1583,9 +1584,10 @@ export function CadCanvasPanel({
         ctx.restore();
       }
 
-      // Lớp nền phôi & chi tiết (tô đỏ nổi bật các đối tượng lỗi CAMduct, vượt khổ Y, hoặc va chạm 2D)
+      // Lớp nền phôi & chi tiết (tô đỏ nổi bật các đối tượng lỗi CAMduct, vượt khổ Y thực sự, hoặc va chạm 2D)
       const isMidSim = !edit2DActive && timeline && simDistance < timeline.totalLength - 1e-3;
       const errorIdSet = new Set(validation.errorContourIds || []);
+      const overYIdSet = new Set(validation.overYContourIds || []);
       const editViolationIds = new Set(
         edit2DActive && activeEditCollision
           ? [
@@ -1602,7 +1604,7 @@ export function CadCanvasPanel({
         if (item.role === 'rip_cut') continue;
 
         const isCamductErr = errorIdSet.has(item.id);
-        const isOverY = item.bounds.maxY > params.maxY + 1e-4;
+        const isOverY = overYIdSet.has(item.id);
         const isEditViolation = editViolationIds.has(item.id);
         const isSelected = edit2DActive && selectedSubtreeIds.has(item.id);
         const isBeingTransformed =
@@ -1610,6 +1612,7 @@ export function CadCanvasPanel({
         const hasGap = activeMicroJointIds?.has(item.id);
         const isHovered = hoveredPartId === item.id;
         const isFocused = quickEditPartInfo?.part?.id === item.id;
+        const isOpenRebuiltCut = Boolean(validation.isRebuiltFile && item.isClosedStrict === false);
 
         ctx.save();
         if (isBeingTransformed) {
@@ -1620,7 +1623,7 @@ export function CadCanvasPanel({
         traceContourPath(ctx, item.contour, worldToScreen);
 
         if ((isEditViolation && !isBeingTransformed) || isCamductErr || isOverY) {
-          if (item.role !== 'internal_divider') {
+          if (item.role !== 'internal_divider' && !isOpenRebuiltCut) {
             ctx.fillStyle =
               isCamductErr || isEditViolation
                 ? 'rgba(239, 68, 68, 0.26)'
@@ -1661,16 +1664,18 @@ export function CadCanvasPanel({
               : '#fbbf24';
           ctx.lineWidth = edit2DActive ? 1.5 : 1.4;
         } else {
-          if (isFocused) {
-            ctx.fillStyle = 'rgba(59, 130, 246, 0.24)';
-          } else if (isHovered) {
-            ctx.fillStyle = edit2DActive ? 'rgba(56, 189, 248, 0.28)' : 'rgba(56, 189, 248, 0.16)';
-          } else if (hasGap) {
-            ctx.fillStyle = edit2DActive ? 'rgba(248, 113, 113, 0.18)' : 'rgba(239, 68, 68, 0.10)';
-          } else {
-            ctx.fillStyle = edit2DActive ? 'rgba(14, 165, 233, 0.18)' : 'rgba(56, 189, 248, 0.08)';
+          if (!isOpenRebuiltCut) {
+            if (isFocused) {
+              ctx.fillStyle = 'rgba(59, 130, 246, 0.24)';
+            } else if (isHovered) {
+              ctx.fillStyle = edit2DActive ? 'rgba(56, 189, 248, 0.28)' : 'rgba(56, 189, 248, 0.16)';
+            } else if (hasGap) {
+              ctx.fillStyle = edit2DActive ? 'rgba(248, 113, 113, 0.18)' : 'rgba(239, 68, 68, 0.10)';
+            } else {
+              ctx.fillStyle = edit2DActive ? 'rgba(14, 165, 233, 0.18)' : 'rgba(56, 189, 248, 0.08)';
+            }
+            ctx.fill();
           }
-          ctx.fill();
           ctx.strokeStyle = isFocused
             ? '#60a5fa'
             : isHovered

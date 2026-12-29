@@ -556,6 +556,7 @@ export function classifyContours(contours) {
       id,
       bounds,
       area,
+      isClosedStrict,
       role,
       nestingLevel,
       isNestedPart,
@@ -567,6 +568,7 @@ export function classifyContours(contours) {
       contour,
       bounds,
       area,
+      isClosedStrict,
       role,
       nestingLevel,
       isNestedPart,
@@ -894,10 +896,48 @@ export function detectCamductErrors(classifiedContours) {
   return errors;
 }
 
+function round1(value) {
+  const r = Math.round(value * 10) / 10;
+  return Object.is(r, -0) ? 0 : r;
+}
+
+/**
+ * Tính biên cắt thực trục Y (`actualYMax = actualSheetWidthMm - edgeSeekOffsetY + overcutMm`,
+ * mặc định 1205 - 2 + 1 = 1204.0 mm, tối đa `actualSheetWidthMm` khi tính từ cài đặt xưởng).
+ */
+export function resolveActualYMaxLimit(options = {}, maxY = CNC_GUARDRAILS.DEFAULT_MAX_Y_MM) {
+  const ws = options?.workshopSettings ?? options ?? {};
+  const defaults = CNC_GUARDRAILS.RIP_CUT_DEFAULTS;
+  const hasExplicitSheetWidth = Number.isFinite(ws.actualSheetWidthMm);
+  const actualSheetWidthMm = hasExplicitSheetWidth
+    ? ws.actualSheetWidthMm
+    : defaults.ACTUAL_SHEET_WIDTH_DEFAULT_MM;
+  const edgeSeekOffsetY = Number.isFinite(ws.edgeSeekOffsetY)
+    ? ws.edgeSeekOffsetY
+    : defaults.EDGE_SEEK_OFFSET_Y_MM;
+  const overcutMm = Number.isFinite(ws.overcutMm) ? ws.overcutMm : defaults.OVERCUT_MM;
+
+  const computedFromSettings = round1(actualSheetWidthMm - edgeSeekOffsetY + overcutMm);
+  const hasExplicitActualYMax = Number.isFinite(options?.actualYMax);
+  const rawActualYMax = hasExplicitActualYMax
+    ? round1(options.actualYMax)
+    : computedFromSettings;
+  const cap =
+    hasExplicitSheetWidth || !hasExplicitActualYMax
+      ? Math.max(actualSheetWidthMm, maxY)
+      : Math.max(rawActualYMax, maxY);
+
+  return Math.max(maxY, Math.min(rawActualYMax, cap));
+}
+
 /**
  * Kiểm định toàn bộ tấm CNC:
  * - Bounding box (cả cung G02/G03)
- * - Cảnh báo vượt khổ Y (mặc định 1200 mm) và chốt phụ X <= 6100 mm
+ * - Phân biệt giới hạn trục Y:
+ *   + Tệp gốc CAMduct (`isRebuiltFile: false`): phôi/lỗ trong `[0 .. maxY]` (1200 mm), riêng `rip_cut` hợp lệ tới `actualYMax` (1204.0 mm).
+ *   + Tệp đã tối ưu (`isRebuiltFile: true`): mọi đường cắt hở (cắt đứt cuối tấm, nét xẻ khung chữ L biên Trên, chia đoạn tôn thừa)
+ *     hợp lệ trong `[-0.5 .. actualYMax + 0.5]`, phôi kín độc lập hợp lệ trong `[-0.5 .. maxY + 0.5]`.
+ * - Chốt phụ trục X <= 6100 mm
  * - Cây phân cấp lồng phôi đa tầng (part, hole, nestedParts, internal_divider, rip_cut)
  * - Bộ soi lỗi tệp CAMduct (4 loại lỗi hình học bắt buộc)
  */
@@ -906,8 +946,10 @@ export function validateSheet(programOrContours, options = {}) {
     ? programOrContours
     : programOrContours?.contours ?? [];
 
-  const maxY = options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
+  const ws = options?.workshopSettings ?? options ?? {};
+  const maxY = options.maxY ?? ws.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
   const maxX = options.maxX ?? CNC_GUARDRAILS.DEFAULT_MAX_X_MM;
+  const actualYMax = resolveActualYMaxLimit(options, maxY);
   const excludeRipCutFromYCheck = Boolean(options.excludeRipCutFromYCheck);
   const isRebuiltFile = Boolean(options.isRebuiltFile);
 
@@ -925,16 +967,63 @@ export function validateSheet(programOrContours, options = {}) {
     .map((c) => c.contour);
   const partsBounds = computeSheetBounds(nonRipContours);
 
-  const yCheckBounds = excludeRipCutFromYCheck ? partsBounds : bounds;
+  const Y_NEG_TOL_MM = 0.5;
+  const REBUILT_Y_TOL_MM = 0.5;
+  const RAW_Y_TOL_MM = 1e-4;
+
+  const overYContourIds = [];
+  let maxViolatingY = null;
+  let maxViolatingLimit = maxY;
+  let minViolatingY = null;
+
+  for (const item of classifiedContours) {
+    const isRipCut = item.role === 'rip_cut';
+    const isClosed = Boolean(item.isClosedStrict);
+
+    let upperLimit;
+    let upperTol;
+    if (isRebuiltFile) {
+      upperLimit = isRipCut || !isClosed ? actualYMax : maxY;
+      upperTol = REBUILT_Y_TOL_MM;
+    } else if (isRipCut) {
+      if (excludeRipCutFromYCheck) continue;
+      upperLimit = actualYMax;
+      upperTol = REBUILT_Y_TOL_MM;
+    } else {
+      upperLimit = maxY;
+      upperTol = RAW_Y_TOL_MM;
+    }
+
+    const violatesUpper = item.bounds.maxY > upperLimit + upperTol;
+    const violatesLower = item.bounds.minY < -Y_NEG_TOL_MM;
+
+    if (violatesUpper || violatesLower) {
+      overYContourIds.push(item.id);
+      if (violatesUpper && (maxViolatingY === null || item.bounds.maxY > maxViolatingY)) {
+        maxViolatingY = item.bounds.maxY;
+        maxViolatingLimit = upperLimit;
+      }
+      if (violatesLower && (minViolatingY === null || item.bounds.minY < minViolatingY)) {
+        minViolatingY = item.bounds.minY;
+      }
+    }
+  }
+
   const warnings = [];
 
-  if (yCheckBounds.maxY > maxY + 1e-4) {
+  if (overYContourIds.length > 0) {
+    const isUpperViolation = maxViolatingY !== null;
+    const actualVal = isUpperViolation ? maxViolatingY : minViolatingY;
+    const limitVal = isUpperViolation ? maxViolatingLimit : 0;
     warnings.push({
       code: 'EXCEEDS_MAX_Y',
       severity: 'error',
-      limit: maxY,
-      actual: Number(yCheckBounds.maxY.toFixed(1)),
-      message: `Vượt khổ tôn trục Y: ${yCheckBounds.maxY.toFixed(1)} mm > ${maxY} mm.`,
+      limit: limitVal,
+      actual: Number(actualVal.toFixed(1)),
+      contourIds: overYContourIds,
+      message: isUpperViolation
+        ? `Vượt khổ tôn trục Y: ${maxViolatingY.toFixed(1)} mm > ${maxViolatingLimit} mm.`
+        : `Vượt biên âm trục Y: ${minViolatingY.toFixed(1)} mm < 0 mm.`,
     });
   }
 
@@ -961,7 +1050,7 @@ export function validateSheet(programOrContours, options = {}) {
   return {
     bounds,
     partsBounds,
-    limits: { maxX, maxY },
+    limits: { maxX, maxY, actualYMax },
     classifiedContours,
     parts,
     nestedParts,
@@ -971,6 +1060,8 @@ export function validateSheet(programOrContours, options = {}) {
     warnings,
     camductErrors,
     errorContourIds,
+    overYContourIds,
+    maxViolatingY: maxViolatingY !== null ? Number(maxViolatingY.toFixed(1)) : null,
     isRebuiltFile,
     hasCamductErrors: camductErrors.length > 0,
     exceedsMaxY: warnings.some((w) => w.code === 'EXCEEDS_MAX_Y'),
