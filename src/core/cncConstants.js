@@ -135,6 +135,8 @@ export const CNC_GUARDRAILS = Object.freeze({
     RELIEF_PART_STANDOFF_MM: 0.4,
     /** Khoảng lùi mặc định từ đường xẻ khung tới đa giác tôn thừa Tầng 1 (đảm bảo sau làm tròn SeYoung >= 1.0 mm). */
     RELIEF_REMNANT_STANDOFF_MM: 1.1,
+    /** Cắt quá biên Trái (X = 0 -> X = -5.0 mm) cho đầu kết thúc thoát biên Trái của đường xẻ khung và đoạn cắt tôn thừa. */
+    LEFT_EDGE_OVERCUT_MM: 5.0,
     HEAVY_POCKET_MIN_AREA_MM2: 150000,
     /** Ngưỡng diện tích cho mảng phế liệu bám biên (X=0 hoặc Y=0) bị kẹp giữa phôi và tôn thừa Tầng 1 (0.11 m²). */
     TRAPPED_EDGE_POCKET_MIN_AREA_MM2: 110000,

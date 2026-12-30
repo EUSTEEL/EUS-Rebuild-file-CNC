@@ -1099,12 +1099,12 @@ describe('TDD Nâng cấp xẻ khung theo diện tích (17561.CNC), khóa hướ
     const scanBounds = opt.remnantPlan.scanBounds;
     expect(reliefs, '17561.CNC (tắt nối cầu) phải có đúng 3 nhát xẻ khung').toHaveLength(3);
 
-    // 1. Tam giác góc trên-trái sát biên X=0 (kẹp giữa Phôi #1 và tôn thừa rect-2)
+    // 1. Tam giác góc trên-trái sát biên X=0 (kẹp giữa Phôi #1 và tôn thừa rect-2) — cắt quá biên Trái tới X=-5.0
     const leftCut = reliefs.find((c) => c.reliefKind === 'heavy_pocket_left');
     expect(leftCut, 'Phải xẻ tam giác góc trên-trái sát biên X=0').toBeDefined();
     expect(leftCut.preserveDirection).toBe(true);
     expect(leftCut.startPoint.x).toBeGreaterThan(200);
-    expect(leftCut.endPoint.x).toBeLessThanOrEqual(0.1);
+    expect(leftCut.endPoint.x).toBe(-5.0);
     expect(leftCut.startPoint.y).toBeGreaterThanOrEqual(600);
     expect(leftCut.startPoint.y).toBeLessThanOrEqual(1045);
 
@@ -1275,8 +1275,8 @@ describe('TDD Nâng cấp xẻ khung theo diện tích (17561.CNC), khóa hướ
     expect(bothOver.startPoint.y).toBeGreaterThanOrEqual(0);
     expect(bothOver.startPoint.y).toBeLessThanOrEqual(1200);
 
-    // 7. Thực tế trên 17561.CNC khi mở khóa clampXToZero=false (X cắt lố -3.0):
-    //    nhát góc trên-trái vẫn đục mồi trong tấm (~333.6) và chẻ ra X=-3.0, không đục mồi ở X=-3.0!
+    // 7. Thực tế trên 17561.CNC khi mở khóa clampXToZero=false:
+    //    nhát góc trên-trái vẫn đục mồi trong tấm (~333.6) và chẻ ra X=-5.0, không đục mồi ở X < 0!
     const f17561 = loadAdjustedFixture('17561.CNC');
     const remUnlockedX = computeRemnantPlan(f17561.validation, {
       remnantMode: REMNANT_MODES.SMART,
@@ -1292,7 +1292,7 @@ describe('TDD Nâng cấp xẻ khung theo diện tích (17561.CNC), khóa hướ
     expect(leftUnlocked).toBeDefined();
     expect(leftUnlocked.preserveDirection).toBe(true);
     expect(leftUnlocked.startPoint.x).toBeGreaterThan(200);
-    expect(leftUnlocked.endPoint.x).toBeCloseTo(-3.0, 1);
+    expect(leftUnlocked.endPoint.x).toBeCloseTo(-5.0, 1);
     assertOutwardBoundaryLock(leftUnlocked, remUnlockedX.scanBounds, '17561 clampX=false');
   });
 
@@ -1572,4 +1572,192 @@ describe('TDD 1343.CNC (nét bán kính trong lỗ tyren), nón chụp xẻ bán
     expect(appSrc).toContain('Gap giữ phôi');
   });
 });
+
+describe('TDD Khóa cứng cắt quá biên Trái 5.0 mm (X = -5.0) & validateSheet(isRebuiltFile: true)', () => {
+  it('Hằng số LEFT_EDGE_OVERCUT_MM = 5.0 và 17561.CNC xẻ góc trên-trái từ trong tấm ra đúng X = -5.0 (cả khi clampXToZero = true)', () => {
+    expect(CNC_GUARDRAILS.REMNANT_DEFAULTS.LEFT_EDGE_OVERCUT_MM).toBe(5.0);
+
+    const { program, validation } = loadAdjustedFixture('17561.CNC');
+    for (const bridgeCutEnabled of [false, true]) {
+      const opt = optimizeCuttingPath(program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        holeCutMode: 'before',
+        bridgeCutEnabled,
+        microJointEnabled: false,
+        remnantMode: REMNANT_MODES.SMART,
+        precomputedValidation: validation,
+        ...DEFAULT_WORKSHOP_OPTS,
+      });
+
+      const leftRelief = opt.remnantPlan.reliefContours.find(
+        (c) => c.reliefKind === 'heavy_pocket_left',
+      );
+      expect(leftRelief).toBeDefined();
+      expect(leftRelief.startPoint.x).toBeGreaterThan(0);
+      expect(leftRelief.endPoint.x).toBe(-5.0);
+      expect(leftRelief.preserveDirection).toBe(true);
+
+      // Trong G-code xuất ra: đục mồi trong tấm (X > 0) và kết thúc đúng tại X = -5.0, không báo lỗi khi nạp lại isRebuiltFile: true
+      const cncText = generateSeYoungCnc(opt.program);
+      const reparsed = independentReadEmittedCnc(cncText);
+      expect(reparsed.errors).toEqual([]);
+      const emittedLeftExit = reparsed.contours.find(
+        (c) => c.start.x > 0 && Math.abs(c.end.x - -5.0) < 0.05,
+      );
+      expect(emittedLeftExit, 'G-code xuất ra phải có đường xẻ thoát biên Trái tới X=-5.0').toBeDefined();
+      expect(emittedLeftExit.start.y).toBeGreaterThanOrEqual(0);
+      expect(emittedLeftExit.start.y).toBeLessThanOrEqual(1200);
+      expect(emittedLeftExit.end.y).toBeGreaterThanOrEqual(0);
+      expect(emittedLeftExit.end.y).toBeLessThanOrEqual(1200);
+
+      // Mở xem lại tệp *_Rebuild.CNC (isRebuiltFile: true) không được báo lỗi giả vượt khổ X hay Y
+      const parsedRebuilt = parseSeYoungCnc(cncText);
+      const valRebuilt = validateSheet(parsedRebuilt, {
+        maxY: 1200,
+        maxX: 6100,
+        actualSheetWidthMm: 1205,
+        edgeSeekOffsetY: 2,
+        overcutMm: 1,
+        isRebuiltFile: true,
+      });
+      expect(valRebuilt.exceedsMaxX, 'isRebuiltFile=true không được báo giả vượt khổ X cho đầu thoát X=-5.0').toBe(false);
+      expect(valRebuilt.exceedsMaxY, 'isRebuiltFile=true không được báo giả vượt khổ Y').toBe(false);
+      expect(valRebuilt.warnings).toEqual([]);
+      expect(valRebuilt.isValid).toBe(true);
+    }
+  });
+
+  it('extendLeftBoundaryExit: kéo dài remnant_cut đi từ trong tấm ra X=0 tới đúng X=-5.0 (giữ phương & Y trong [0..maxY]), KHÔNG đảo mảng bắt đầu tại X=0 tiến +X', () => {
+    expect(typeof coreApi.extendLeftBoundaryExit).toBe('function');
+    const sb = {
+      minX: 0,
+      maxX: 5000,
+      minY: 0,
+      maxY: 1200,
+      actualXMin: 0,
+      actualYMin: 0,
+      actualYMax: 1204,
+    };
+
+    // 1. Đoạn remnant_cut ngang đi từ trong tấm ra chạm X=0 -> kéo dài tới X=-5.0, giữ Y, khóa preserveDirection=true
+    const horizExit = coreApi.extendLeftBoundaryExit(
+      {
+        role: 'remnant_cut',
+        startPoint: { x: 600, y: 400, z: 0 },
+        endPoint: { x: 0, y: 400, z: 0 },
+        segments: [{ type: 'G01', from: { x: 600, y: 400, z: 0 }, to: { x: 0, y: 400, z: 0 } }],
+        preserveDirection: false,
+      },
+      sb,
+    );
+    expect(horizExit.startPoint.x).toBe(600);
+    expect(horizExit.endPoint.x).toBe(-5.0);
+    expect(horizExit.endPoint.y).toBe(400);
+    expect(horizExit.preserveDirection).toBe(true);
+
+    // 2. Đoạn remnant_cut vát chéo đi từ (500, 700) ra (0, 200) (độ dốc dy/dx = 1) -> kéo tới (-5.0, 195.0)
+    const diagExit = coreApi.extendLeftBoundaryExit(
+      {
+        role: 'remnant_cut',
+        startPoint: { x: 500, y: 700, z: 0 },
+        endPoint: { x: 0, y: 200, z: 0 },
+        segments: [{ type: 'G01', from: { x: 500, y: 700, z: 0 }, to: { x: 0, y: 200, z: 0 } }],
+        preserveDirection: false,
+      },
+      sb,
+    );
+    expect(diagExit.startPoint.x).toBe(500);
+    expect(diagExit.endPoint.x).toBe(-5.0);
+    expect(diagExit.endPoint.y).toBe(195.0);
+    expect(diagExit.preserveDirection).toBe(true);
+
+    // 3. Đoạn xiên chạm sát góc (0, 1.0) mà kéo thẳng sẽ làm Y < 0 -> vẫn đạt X=-5.0 và giữ Y trong [0..1200]
+    const cornerExit = coreApi.extendLeftBoundaryExit(
+      {
+        role: 'remnant_cut',
+        startPoint: { x: 100, y: 101, z: 0 },
+        endPoint: { x: 0, y: 1, z: 0 },
+        segments: [{ type: 'G01', from: { x: 100, y: 101, z: 0 }, to: { x: 0, y: 1, z: 0 } }],
+        preserveDirection: false,
+      },
+      sb,
+    );
+    expect(cornerExit.endPoint.x).toBe(-5.0);
+    expect(cornerExit.endPoint.y).toBeGreaterThanOrEqual(0);
+    expect(cornerExit.endPoint.y).toBeLessThanOrEqual(1200);
+    expect(cornerExit.preserveDirection).toBe(true);
+
+    // 4. Mảng tôn thừa bắt đầu tại X=0 tiến +X (như 281.CNC, 551.CNC): tuyệt đối KHÔNG đảo chiều, KHÔNG đổi tọa độ
+    const forwardRemnant = {
+      role: 'remnant_cut',
+      startPoint: { x: 0, y: 999.5, z: 0 },
+      endPoint: { x: 2963, y: 999.5, z: 0 },
+      segments: [{ type: 'G01', from: { x: 0, y: 999.5, z: 0 }, to: { x: 2963, y: 999.5, z: 0 } }],
+      preserveDirection: false,
+    };
+    const untouched = coreApi.extendLeftBoundaryExit(forwardRemnant, sb);
+    expect(untouched.startPoint.x).toBe(0);
+    expect(untouched.endPoint.x).toBe(2963);
+    expect(untouched.preserveDirection).toBe(false);
+  });
+
+  it('validateSheet({ isRebuiltFile: true }): chấp nhận đường hở thoát biên Trái tới X=-5.0, vẫn cảnh báo khi vượt sâu quá ngưỡng hoặc phôi kín âm X', () => {
+    const makeRebuiltCnc = (openEndX, partMinX = 20.0) =>
+      [
+        `N00 G00 X${partMinX.toFixed(1)} Y20.0 Z0.0`,
+        'N01 T01',
+        'N02 T10',
+        `N03 G01 X${(partMinX + 400).toFixed(1)} Y20.0 Z0.0`,
+        `N04 G01 X${(partMinX + 400).toFixed(1)} Y420.0 Z0.0`,
+        `N05 G01 X${partMinX.toFixed(1)} Y420.0 Z0.0`,
+        `N06 G01 X${partMinX.toFixed(1)} Y20.0 Z0.0`,
+        'N07 T20',
+        'N08 T02',
+        // Đường hở xẻ thoát biên Trái
+        'N09 G00 X250.0 Y800.0 Z0.0',
+        'N10 T01',
+        'N11 T10',
+        `N12 G01 X${openEndX.toFixed(1)} Y800.0 Z0.0`,
+        'N13 T20',
+        'N14 T02',
+        // Đường cắt đứt cuối tấm
+        'N15 G00 X500.0 Y0.0 Z0.0',
+        'N16 T01',
+        'N17 T10',
+        'N18 G01 X500.0 Y1204.0 Z0.0',
+        'N19 T20',
+        'N20 T02',
+        'N21 M03',
+      ].join('\r\n');
+
+    // Hợp lệ: đường hở thoát biên Trái đúng X = -5.0
+    const valOk = validateSheet(parseSeYoungCnc(makeRebuiltCnc(-5.0)), {
+      maxY: 1200,
+      maxX: 6100,
+      isRebuiltFile: true,
+    });
+    expect(valOk.exceedsMaxX).toBe(false);
+    expect(valOk.warnings).toEqual([]);
+    expect(valOk.isValid).toBe(true);
+    expect(valOk.limits.actualXMin).toBe(-5.0);
+
+    // Không hợp lệ: đường hở vượt sâu quá -5.0 (ví dụ -15.0)
+    const valTooNeg = validateSheet(parseSeYoungCnc(makeRebuiltCnc(-15.0)), {
+      maxY: 1200,
+      maxX: 6100,
+      isRebuiltFile: true,
+    });
+    expect(valTooNeg.exceedsMaxX).toBe(true);
+
+    // Không hợp lệ: phôi kín bị lệch sang X = -5.0
+    const valClosedNeg = validateSheet(parseSeYoungCnc(makeRebuiltCnc(-5.0, -5.0)), {
+      maxY: 1200,
+      maxX: 6100,
+      isRebuiltFile: true,
+    });
+    expect(valClosedNeg.exceedsMaxX).toBe(true);
+  });
+});
+
 

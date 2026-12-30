@@ -1087,13 +1087,42 @@ export function resolveActualYMaxLimit(options = {}, maxY = CNC_GUARDRAILS.DEFAU
 }
 
 /**
+ * Tính biên cắt thực trục X phía Trái cho đầu kết thúc đường hở thoát biên Trái
+ * (mặc định -LEFT_EDGE_OVERCUT_MM = -5.0 mm, đồng bộ với biên Trên actualYMax = 1204.0 mm).
+ */
+export function resolveActualXMinLimit(options = {}) {
+  const ws = options?.workshopSettings ?? options ?? {};
+  const leftOvercutMm = Number.isFinite(Number(options?.leftEdgeOvercutMm))
+    ? Math.max(0, Number(options.leftEdgeOvercutMm))
+    : CNC_GUARDRAILS.REMNANT_DEFAULTS.LEFT_EDGE_OVERCUT_MM ?? 5.0;
+  const defaultLeftLimit = round1(-leftOvercutMm);
+
+  const ripDefaults = CNC_GUARDRAILS.RIP_CUT_DEFAULTS;
+  const clampXToZero =
+    typeof ws.clampXToZero === 'boolean' ? ws.clampXToZero : ripDefaults.CLAMP_X_TO_ZERO;
+  const edgeSeekOffsetX = Number.isFinite(Number(ws.edgeSeekOffsetX))
+    ? Number(ws.edgeSeekOffsetX)
+    : ripDefaults.EDGE_SEEK_OFFSET_X_MM;
+  const overcutMm = Number.isFinite(Number(ws.overcutMm))
+    ? Number(ws.overcutMm)
+    : ripDefaults.OVERCUT_MM;
+  const rawXLow = clampXToZero ? 0 : round1(-edgeSeekOffsetX - overcutMm);
+
+  if (Number.isFinite(options?.actualXMin)) {
+    return round1(Math.min(options.actualXMin, defaultLeftLimit));
+  }
+  return round1(Math.min(rawXLow, defaultLeftLimit));
+}
+
+/**
  * Kiểm định toàn bộ tấm CNC:
  * - Bounding box (cả cung G02/G03)
  * - Phân biệt giới hạn trục Y:
  *   + Tệp gốc CAMduct (`isRebuiltFile: false`): phôi/lỗ trong `[0 .. maxY]` (1200 mm), riêng `rip_cut` hợp lệ tới `actualYMax` (1204.0 mm).
  *   + Tệp đã tối ưu (`isRebuiltFile: true`): mọi đường cắt hở (cắt đứt cuối tấm, nét xẻ khung chữ L biên Trên, chia đoạn tôn thừa)
  *     hợp lệ trong `[-0.5 .. actualYMax + 0.5]`, phôi kín độc lập hợp lệ trong `[-0.5 .. maxY + 0.5]`.
- * - Chốt phụ trục X <= 6100 mm
+ * - Giới hạn trục X: chốt phụ `X <= 6100 mm`; khi xem lại tệp đã tối ưu (`isRebuiltFile: true`),
+ *   chấp nhận đầu kết thúc đường hở thoát biên Trái tới `actualXMin` (`-5.0 mm ± 0.5 mm`), phôi kín trong `[-0.5 .. maxX]`.
  * - Cây phân cấp lồng phôi đa tầng (part, hole, nestedParts, internal_divider, rip_cut)
  * - Bộ soi lỗi tệp CAMduct (4 loại lỗi hình học bắt buộc)
  */
@@ -1106,6 +1135,7 @@ export function validateSheet(programOrContours, options = {}) {
   const maxY = options.maxY ?? ws.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
   const maxX = options.maxX ?? CNC_GUARDRAILS.DEFAULT_MAX_X_MM;
   const actualYMax = resolveActualYMaxLimit(options, maxY);
+  const actualXMin = resolveActualXMinLimit(options);
   const excludeRipCutFromYCheck = Boolean(options.excludeRipCutFromYCheck);
   const isRebuiltFile = Boolean(options.isRebuiltFile);
 
@@ -1126,11 +1156,16 @@ export function validateSheet(programOrContours, options = {}) {
   const Y_NEG_TOL_MM = 0.5;
   const REBUILT_Y_TOL_MM = 0.5;
   const RAW_Y_TOL_MM = 1e-4;
+  const X_NEG_TOL_MM = 0.5;
 
   const overYContourIds = [];
   let maxViolatingY = null;
   let maxViolatingLimit = maxY;
   let minViolatingY = null;
+
+  const underXContourIds = [];
+  let minViolatingX = null;
+  let minViolatingXLimit = 0;
 
   for (const item of classifiedContours) {
     const isRipCut = item.role === 'rip_cut';
@@ -1163,6 +1198,15 @@ export function validateSheet(programOrContours, options = {}) {
         minViolatingY = item.bounds.minY;
       }
     }
+
+    const lowerXLimit = isRebuiltFile && !isClosed ? actualXMin : 0;
+    if (item.bounds.minX < lowerXLimit - X_NEG_TOL_MM) {
+      underXContourIds.push(item.id);
+      if (minViolatingX === null || item.bounds.minX < minViolatingX) {
+        minViolatingX = item.bounds.minX;
+        minViolatingXLimit = lowerXLimit;
+      }
+    }
   }
 
   const warnings = [];
@@ -1191,6 +1235,15 @@ export function validateSheet(programOrContours, options = {}) {
       actual: Number(bounds.maxX.toFixed(1)),
       message: `Vượt chốt phụ trục X: ${bounds.maxX.toFixed(1)} mm > ${maxX} mm.`,
     });
+  } else if (underXContourIds.length > 0) {
+    warnings.push({
+      code: 'EXCEEDS_MAX_X',
+      severity: 'warning',
+      limit: minViolatingXLimit,
+      actual: Number(minViolatingX.toFixed(1)),
+      contourIds: underXContourIds,
+      message: `Vượt biên âm trục X: ${minViolatingX.toFixed(1)} mm < ${minViolatingXLimit} mm.`,
+    });
   }
 
   // Tệp đã hậu kỳ (*_Rebuild.CNC) có đường nối cầu / xẻ nửa / Gap giữ phôi / tôn thừa / xẻ khung:
@@ -1206,7 +1259,7 @@ export function validateSheet(programOrContours, options = {}) {
   return {
     bounds,
     partsBounds,
-    limits: { maxX, maxY, actualYMax },
+    limits: { maxX, maxY, actualYMax, actualXMin },
     classifiedContours,
     parts,
     nestedParts,

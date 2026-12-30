@@ -15,6 +15,7 @@ export {
   classifyContours,
   detectCamductErrors,
   resolveActualYMaxLimit,
+  resolveActualXMinLimit,
   validateSheet,
 } from './sheetValidator.js';
 export {
@@ -50,6 +51,7 @@ export {
   normalizeRemnantMode,
   resolveScanBounds,
   enforceOutwardBoundaryDirection,
+  extendLeftBoundaryExit,
   measureMinClearanceToParts,
   checkContoursIntrudeParts,
   clampRemnantRectEdge,

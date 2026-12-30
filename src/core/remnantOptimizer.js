@@ -58,6 +58,8 @@ const RELIEF_AREA_BALANCE_MIN_RATIO =
   CNC_GUARDRAILS.REMNANT_DEFAULTS.RELIEF_AREA_BALANCE_MIN_RATIO;
 const RELIEF_AREA_BALANCE_MAX_RATIO =
   CNC_GUARDRAILS.REMNANT_DEFAULTS.RELIEF_AREA_BALANCE_MAX_RATIO;
+const LEFT_EDGE_OVERCUT_MM =
+  CNC_GUARDRAILS.REMNANT_DEFAULTS.LEFT_EDGE_OVERCUT_MM ?? 5.0;
 const HEAVY_POCKET_MIN_AREA_MM2 = CNC_GUARDRAILS.REMNANT_DEFAULTS.HEAVY_POCKET_MIN_AREA_MM2;
 const RELIEF_REMNANT_STANDOFF_MM =
   CNC_GUARDRAILS.REMNANT_DEFAULTS.RELIEF_REMNANT_STANDOFF_MM ?? 1.1;
@@ -4639,6 +4641,100 @@ export function enforceOutwardBoundaryDirection(contour, scanBounds) {
 }
 
 /**
+ * Tọa độ thoát biên Trái cứng (mặc định -5.0 mm), bỏ qua giới hạn chặn 0.0 của clampXToZero
+ * để đầu kết thúc đường xẻ ra biên X = 0 luôn cắt đứt hoàn toàn mép tôn.
+ */
+function resolveLeftEdgeExitX(scanBounds, overcutMm = LEFT_EDGE_OVERCUT_MM) {
+  const minX = scanBounds?.minX ?? 0;
+  const effOvercut = Number.isFinite(Number(overcutMm))
+    ? Math.max(0, Number(overcutMm))
+    : LEFT_EDGE_OVERCUT_MM;
+  const actualXMin = Number.isFinite(Number(scanBounds?.actualXMin))
+    ? Number(scanBounds.actualXMin)
+    : minX;
+  return round1(Math.min(actualXMin, minX - effOvercut));
+}
+
+/**
+ * Kéo dài đầu kết thúc thoát biên Trái (X = 0 -> X = -5.0 mm) cho đường xẻ khung (`frame_relief`)
+ * và đoạn cắt tôn thừa (`remnant_cut`) đi từ trong tấm ra chạm biên Trái:
+ * - Chỉ áp dụng khi contour hở có `startPoint.x > minX + 0.1` và `endPoint.x <= minX + 0.1`
+ *   với đoạn cuối G01 thực sự tiến về `-X` (`to.x < from.x`).
+ * - Giữ nguyên phương đoạn cắt và giữ `Y` nằm gọn trong `[minY .. maxY]` (nếu đoạn xiên sát góc
+ *   kéo thẳng vượt `[minY .. maxY]`, giữ nguyên thân đoạn đến biên X=0 rồi nối thêm đoạn ngang ngắn thoát ra X=-5.0).
+ * - Khóa cứng `preserveDirection: true` (`startPoint.x > 0`, `endPoint.x = -5.0`, tuyệt đối 0 đục mồi tại X < 0).
+ * - Tuyệt đối KHÔNG đảo chiều hay đụng tới mảng tôn thừa bắt đầu tại `X = 0` tiến `+X`.
+ */
+export function extendLeftBoundaryExit(contour, scanBounds, overcutMm = LEFT_EDGE_OVERCUT_MM) {
+  if (!contour || !contour.startPoint || !contour.endPoint || !Array.isArray(contour.segments) || contour.segments.length === 0) {
+    return contour;
+  }
+  const minX = scanBounds?.minX ?? 0;
+  const minY = scanBounds?.minY ?? 0;
+  const maxY = scanBounds?.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
+
+  // Bỏ qua contour khép kín hoặc contour bắt đầu ở biên Trái tiến +X
+  if (dist2D(contour.startPoint, contour.endPoint) < 0.2) {
+    return contour;
+  }
+  if (contour.startPoint.x <= minX + 0.1 || contour.endPoint.x > minX + 0.1) {
+    return contour;
+  }
+
+  const lastSeg = contour.segments[contour.segments.length - 1];
+  if (!lastSeg || lastSeg.type !== 'G01') {
+    return contour;
+  }
+  const dx = lastSeg.to.x - lastSeg.from.x;
+  const dy = lastSeg.to.y - lastSeg.from.y;
+  if (dx >= -1e-6) {
+    return contour;
+  }
+
+  const targetX = resolveLeftEdgeExitX(scanBounds, overcutMm);
+  if (contour.endPoint.x <= targetX + 1e-4) {
+    return {
+      ...contour,
+      preserveDirection: true,
+    };
+  }
+
+  const z = lastSeg.to.z ?? contour.endPoint.z ?? 0;
+  const t = (targetX - lastSeg.from.x) / dx;
+  const rawY = Math.abs(dy) <= 1e-6 ? lastSeg.to.y : lastSeg.from.y + dy * t;
+  const segs = contour.segments.map((s) => ({
+    ...s,
+    from: { ...s.from },
+    to: { ...s.to },
+  }));
+
+  let newEnd;
+  if (rawY >= minY - 1e-4 && rawY <= maxY + 1e-4) {
+    newEnd = {
+      x: targetX,
+      y: round1(Math.max(minY, Math.min(maxY, rawY))),
+      z,
+    };
+    segs[segs.length - 1].to = { ...newEnd };
+  } else {
+    const clampedY = round1(Math.max(minY, Math.min(maxY, lastSeg.to.y)));
+    newEnd = { x: targetX, y: clampedY, z };
+    segs.push({
+      type: 'G01',
+      from: { ...lastSeg.to },
+      to: { ...newEnd },
+    });
+  }
+
+  return {
+    ...contour,
+    endPoint: newEnd,
+    segments: segs,
+    preserveDirection: true,
+  };
+}
+
+/**
  * Dựng prefix-sum 1D theo cột (axis = 'x') hoặc hàng (axis = 'y') cho pocket.cells
  * để đo chính xác tỷ lệ chia diện tích 2 nửa tại bất kỳ tọa độ cắt nào trong O(1).
  */
@@ -4837,7 +4933,7 @@ function computeReliefContourForPocket(pocket, rawPartGeos, keepOuterPolygons, s
     const yStartLim = Math.max(scanBounds.minY + 10, pb.y1 + 20);
     const yEndLim = Math.min(scanBounds.maxY - 10, pb.y2 - 20);
     const stopX = pocket.trappedLeft
-      ? scanBounds.actualXMin
+      ? resolveLeftEdgeExitX(scanBounds)
       : round1(Math.max(1.0, scanBounds.partsMinX));
 
     for (let y = yStartLim; y <= yEndLim; y += 5) {
@@ -4887,14 +4983,17 @@ function computeReliefContourForPocket(pocket, rawPartGeos, keepOuterPolygons, s
       }
     }
     if (best) {
-      return enforceOutwardBoundaryDirection(
-        makeContourFromPoints([best.p1, best.p2], 'frame_relief', {
-          reliefKind: 'heavy_pocket_left',
-          pocketId: pocket.id,
-          chopX: round1(best.p1.x),
-          triggerX: round1(best.p1.x),
-          preserveDirection: true,
-        }),
+      return extendLeftBoundaryExit(
+        enforceOutwardBoundaryDirection(
+          makeContourFromPoints([best.p1, best.p2], 'frame_relief', {
+            reliefKind: 'heavy_pocket_left',
+            pocketId: pocket.id,
+            chopX: round1(best.p1.x),
+            triggerX: round1(best.p1.x),
+            preserveDirection: true,
+          }),
+          scanBounds,
+        ),
         scanBounds,
       );
     }
@@ -5643,10 +5742,10 @@ export function computeTier1RemnantPlan(programOrValidation, options = {}) {
   );
 
   const keepOuterPolygons = [...extRes.workingItems, ...diagPolys];
-  const remnantContours = attachSchedulingMetadata(
-    [...diagRes.diagonalContours, ...extRes.contours],
-    allPartGeos,
+  const rawRemnantContours = [...diagRes.diagonalContours, ...extRes.contours].map((c) =>
+    c?.role === 'remnant_cut' ? extendLeftBoundaryExit(c, scanBounds) : c,
   );
+  const remnantContours = attachSchedulingMetadata(rawRemnantContours, allPartGeos);
 
   // 5. Chuẩn bị danh sách túi đặc nặng >= 0.15 m² (Opening R = minShort/2) & dải đặc biên Trên (R = 25 mm) khi SMART
   const residualRaw =
@@ -5770,12 +5869,15 @@ export function finalizeTier2RemnantPlan(tier1Plan, validationOverride = null, o
       if (handledSet.has(pocket.id)) continue;
       let cached = cache.get(pocket.id);
       if (cached === undefined) {
-        const computed = computeReliefContourForPocket(
+        const computedRaw = computeReliefContourForPocket(
           pocket,
           tier1Plan.allPartGeos,
           tier1Plan.keepOuterPolygons,
           tier1Plan.scanBounds,
         );
+        const computed = computedRaw
+          ? extendLeftBoundaryExit(computedRaw, tier1Plan.scanBounds)
+          : null;
         cached = computed ? attachSchedulingMetadata([computed], tier1Plan.allPartGeos)[0] : null;
         cache.set(pocket.id, cached);
       }
