@@ -13,6 +13,7 @@ import {
   cloneProgram,
   collectSubtreeContourIds,
   compareCuttingModes,
+  computeProgramMetrics,
   computeRemnantPlan,
   computeSelectionPivot,
   computeTier1RemnantPlan,
@@ -46,11 +47,11 @@ import {
   isBackupRootDirName,
   isDirectoryAccessSupported,
   isRebuiltCncFilename,
-  listCncSubdirectories,
   loadSampleCncFile,
   loadSavedBackupRootHandle,
   loadSavedCncRootHandle,
   openCncDirectory,
+  openCncRootLooseFiles,
   openCncSubdirectory,
   overwriteCncDirectory,
   pickTargetDirectory,
@@ -59,6 +60,7 @@ import {
   reconnectWorkshopDirectories,
   saveBackupRootHandle,
   saveCncRootHandle,
+  scanCncRootContents,
 } from './services/fileService.js';
 import {
   loadWorkshopSettings,
@@ -419,11 +421,17 @@ export function App() {
   const [isSavingDir, setIsSavingDir] = useState(false);
   const [activeDirHandle, setActiveDirHandle] = useState(null);
   const [activeDirectoryName, setActiveDirectoryName] = useState('');
+  const [activeDirIsRootLoose, setActiveDirIsRootLoose] = useState(false);
   const [skippedRebuiltCount, setSkippedRebuiltCount] = useState(0);
   const [cncRootHandle, setCncRootHandle] = useState(null);
   const [cncRootName, setCncRootName] = useState('');
   const [cncRootPermission, setCncRootPermission] = useState('missing');
   const [cncSubdirs, setCncSubdirs] = useState([]);
+  const [cncRootLooseCounts, setCncRootLooseCounts] = useState({
+    original: 0,
+    rebuilt: 0,
+    total: 0,
+  });
   const [isLoadingSubdirs, setIsLoadingSubdirs] = useState(false);
   const [isReconnectingDirs, setIsReconnectingDirs] = useState(false);
   const [backupRootHandle, setBackupRootHandle] = useState(null);
@@ -507,14 +515,20 @@ export function App() {
       if (savedCnc && cncPerm === 'granted') {
         setIsLoadingSubdirs(true);
         try {
-          const subdirs = await listCncSubdirectories(savedCnc);
+          const scanned = await scanCncRootContents(savedCnc);
           if (active) {
-            setCncSubdirs(subdirs);
+            setCncSubdirs(scanned.subdirs);
+            setCncRootLooseCounts({
+              original: scanned.looseOriginalCount,
+              rebuilt: scanned.looseRebuiltCount,
+              total: scanned.looseTotalCount,
+            });
           }
         } catch {
           if (active) {
             setCncRootPermission('prompt');
             setCncSubdirs([]);
+            setCncRootLooseCounts({ original: 0, rebuilt: 0, total: 0 });
           }
         } finally {
           if (active) {
@@ -670,19 +684,26 @@ export function App() {
     const targetRoot = rootHandleOverride ?? cncRootHandle;
     if (!targetRoot) {
       setCncSubdirs([]);
+      setCncRootLooseCounts({ original: 0, rebuilt: 0, total: 0 });
       return [];
     }
     setIsLoadingSubdirs(true);
     try {
-      const list = await listCncSubdirectories(targetRoot);
-      setCncSubdirs(list);
+      const scanned = await scanCncRootContents(targetRoot);
+      setCncSubdirs(scanned.subdirs);
+      setCncRootLooseCounts({
+        original: scanned.looseOriginalCount,
+        rebuilt: scanned.looseRebuiltCount,
+        total: scanned.looseTotalCount,
+      });
       setCncRootPermission('granted');
-      return list;
+      return scanned.subdirs;
     } catch (err) {
       if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
         setCncRootPermission('prompt');
       }
       setCncSubdirs([]);
+      setCncRootLooseCounts({ original: 0, rebuilt: 0, total: 0 });
       throw err;
     } finally {
       setIsLoadingSubdirs(false);
@@ -726,6 +747,8 @@ export function App() {
     setCncRootName('');
     setCncRootPermission('missing');
     setCncSubdirs([]);
+    setCncRootLooseCounts({ original: 0, rebuilt: 0, total: 0 });
+    setActiveDirIsRootLoose(false);
     setNoticeMsg('Đã xóa liên kết Thư mục gốc CNC.');
   };
 
@@ -778,13 +801,17 @@ export function App() {
     }
   };
 
-  const handlePickBackupRootDirectory = async (sourceHandleOverride = null) => {
+  const handlePickBackupRootDirectory = async (sourceHandleOverride = null, options = {}) => {
     if (!supportsDirectoryAccess) return null;
     try {
       const picked = await pickTargetDirectory();
       if (!picked) return null;
       const sourceToCheck = sourceHandleOverride ?? activeDirHandle;
-      if (sourceToCheck && (await isBackupLocationInsideSource(sourceToCheck, picked))) {
+      const allowDirectBackupChild = Boolean(options?.allowDirectBackupChild);
+      if (
+        sourceToCheck &&
+        (await isBackupLocationInsideSource(sourceToCheck, picked, { allowDirectBackupChild }))
+      ) {
         setErrorMsg(
           `Vị trí lưu bản gốc (${BACKUP_ROOT_DIR_NAME}) không được trùng hoặc nằm bên trong thư mục cắt đang mở. Vui lòng chọn một thư mục khác ở bên ngoài.`,
         );
@@ -795,7 +822,7 @@ export function App() {
       setBackupRootName(picked.name || BACKUP_ROOT_DIR_NAME);
       setBackupRootPermission('granted');
       const targetDesc = isBackupRootDirName(picked.name)
-        ? `thư mục ${BACKUP_ROOT_DIR_NAME}`
+        ? `thư mục ${picked.name}`
         : `${picked.name}/${BACKUP_ROOT_DIR_NAME}`;
       setNoticeMsg(`Đã lưu vị trí bản gốc ngoài tại "${targetDesc}".`);
       setErrorMsg(null);
@@ -817,6 +844,7 @@ export function App() {
   const applyOpenedDirectoryResult = (result) => {
     setActiveDirHandle(result.dirHandle);
     setActiveDirectoryName(result.directoryName || 'Thư mục đã chọn');
+    setActiveDirIsRootLoose(Boolean(result.isRootLooseMode));
     setSkippedRebuiltCount(result.skippedRebuiltCount || 0);
 
     if (result.files.length === 0) {
@@ -836,18 +864,34 @@ export function App() {
           `Thư mục ${result.directoryName} đã tối ưu đủ ${result.skippedRebuiltCount}/${result.totalCncCount} tấm (không có tệp gốc mới).`,
         );
       } else {
-        setErrorMsg(`Không tìm thấy tệp .CNC nào trong thư mục "${result.directoryName}".`);
+        setErrorMsg(
+          result.isRootLooseMode
+            ? `Không tìm thấy tệp .CNC lẻ nào trực tiếp trong thư mục gốc "${result.directoryName}".`
+            : `Không tìm thấy tệp .CNC nào trong thư mục "${result.directoryName}".`,
+        );
       }
       return;
     }
 
     addParsedSheets(result.files, { replaceAll: true });
-    if (result.skippedRebuiltCount > 0) {
+    if (result.isRebuiltReviewMode) {
       setNoticeMsg(
-        `Đã mở thư mục ${result.directoryName}: nạp ${result.files.length} tấm mới, bỏ qua ${result.skippedRebuiltCount} tấm đã tối ưu.`,
+        result.isRootLooseMode
+          ? `Các tệp lẻ ở thư mục gốc "${result.directoryName}" đã tối ưu đủ ${result.files.length}/${result.totalCncCount} tấm — đang mở chế độ chỉ xem lại tệp đã tối ưu.`
+          : `Thư mục "${result.directoryName}" đã tối ưu đủ ${result.files.length}/${result.totalCncCount} tấm — đang mở chế độ chỉ xem lại tệp đã tối ưu.`,
+      );
+    } else if (result.skippedRebuiltCount > 0) {
+      setNoticeMsg(
+        result.isRootLooseMode
+          ? `Đã mở tệp lẻ ở thư mục gốc "${result.directoryName}": nạp ${result.files.length} tấm mới, bỏ qua ${result.skippedRebuiltCount} tấm đã tối ưu.`
+          : `Đã mở thư mục ${result.directoryName}: nạp ${result.files.length} tấm mới, bỏ qua ${result.skippedRebuiltCount} tấm đã tối ưu.`,
       );
     } else {
-      setNoticeMsg(`Đã mở thư mục "${result.directoryName}" (${result.files.length} tấm).`);
+      setNoticeMsg(
+        result.isRootLooseMode
+          ? `Đã mở ${result.files.length} tệp lẻ ở thư mục gốc "${result.directoryName}".`
+          : `Đã mở thư mục "${result.directoryName}" (${result.files.length} tấm).`,
+      );
     }
   };
 
@@ -857,11 +901,32 @@ export function App() {
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
-      const result = await openCncDirectory();
+      const result = await openCncDirectory({ fallbackToRebuilt: true });
       if (!result) return;
       applyOpenedDirectoryResult(result);
     } catch (err) {
       setErrorMsg(err?.message || 'Không thể mở thư mục .CNC.');
+    } finally {
+      setIsOpeningDir(false);
+    }
+  };
+
+  const handleOpenRootLooseFiles = async () => {
+    if (!supportsDirectoryAccess || !cncRootHandle || isOpeningDir || isSavingDir) return;
+    setIsOpeningDir(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const result = await openCncRootLooseFiles(cncRootHandle, { fallbackToRebuilt: true });
+      if (!result) return;
+      applyOpenedDirectoryResult(result);
+    } catch (err) {
+      if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+        setCncRootPermission('prompt');
+        setErrorMsg('Phiên trình duyệt cần xác nhận lại quyền. Vui lòng bấm Kết nối lại thư mục CNC.');
+      } else {
+        setErrorMsg(err?.message || 'Không thể mở các tệp .CNC lẻ trong Thư mục gốc CNC.');
+      }
     } finally {
       setIsOpeningDir(false);
     }
@@ -876,6 +941,7 @@ export function App() {
       const result = await openCncSubdirectory(
         cncRootHandle,
         subdirEntry?.dirHandle ?? subdirEntry?.name ?? subdirEntry,
+        { fallbackToRebuilt: true },
       );
       if (!result) return;
       applyOpenedDirectoryResult(result);
@@ -900,6 +966,7 @@ export function App() {
       const result = await openCncDirectory({
         dirHandle: activeDirHandle,
         onlyRebuilt: true,
+        isRootLooseMode: activeDirIsRootLoose,
       });
       if (!result || result.files.length === 0) {
         setNoticeMsg(`Không có tệp đã tối ưu (_Rebuild.CNC) nào trong thư mục "${activeDirectoryName}".`);
@@ -909,10 +976,17 @@ export function App() {
       addParsedSheets(result.files, { replaceAll: true });
       setSkippedRebuiltCount(0);
       setNoticeMsg(
-        `Đang xem lại ${result.files.length} tệp đã tối ưu trong thư mục ${result.directoryName} (chế độ chỉ xem mô phỏng).`,
+        activeDirIsRootLoose
+          ? `Đang xem lại ${result.files.length} tệp lẻ đã tối ưu ở thư mục gốc "${result.directoryName}" (chế độ chỉ xem mô phỏng).`
+          : `Đang xem lại ${result.files.length} tệp đã tối ưu trong thư mục "${result.directoryName}" (chế độ chỉ xem mô phỏng).`,
       );
     } catch (err) {
-      setErrorMsg(err?.message || 'Không thể mở lại tệp đã tối ưu.');
+      if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+        setCncRootPermission('prompt');
+        setErrorMsg('Phiên trình duyệt cần xác nhận lại quyền. Vui lòng bấm Kết nối lại thư mục CNC.');
+      } else {
+        setErrorMsg(err?.message || 'Không thể mở lại tệp đã tối ưu.');
+      }
     } finally {
       setIsOpeningDir(false);
     }
@@ -1183,7 +1257,9 @@ export function App() {
     }
     return (
       sheetConfigsById[selectedSheet.id] ??
-      createInitialSheetConfig(params, selectedSheet.validation)
+      createInitialSheetConfig(params, selectedSheet.validation, {
+        alreadyOptimized: Boolean(selectedSheet.isRebuiltFile || selectedSheet.alreadyOptimized),
+      })
     );
   }, [selectedSheet, sheetConfigsById, params]);
 
@@ -1270,14 +1346,39 @@ export function App() {
   const comparison = useMemo(() => {
     if (!adjustedResult) return null;
     if (selectedSheet?.isRebuiltFile) {
-      return compareCuttingModes(selectedSheet.parsed, {
-        safeCutEnabled: true,
-        holeCutMode: 'before',
-        microJointEnabled: false,
-        bridgeCutEnabled: false,
-        remnantMode: REMNANT_MODES.OFF,
-        maxY: params.maxY,
-      });
+      const rebuiltMetrics = computeProgramMetrics(selectedSheet.parsed);
+      const originalPlan = {
+        program: selectedSheet.parsed,
+        baseProgram: selectedSheet.parsed,
+        metrics: rebuiltMetrics,
+        baseMetrics: rebuiltMetrics,
+        fullMetrics: rebuiltMetrics,
+        remnantTravelMetrics: null,
+        microJoints: [],
+        bridges: [],
+        remnantPlan: null,
+        activeMicroJointPartIds: [],
+      };
+      return {
+        original: originalPlan,
+        optimized: originalPlan,
+        modes: { [OPTIMIZE_MODES.OPTIMAL]: originalPlan },
+        comparisonRows: [
+          {
+            id: 'original',
+            shortLabel: 'Đã tối ưu',
+            label: 'Tệp đã tối ưu (chế độ chỉ xem mô phỏng)',
+            metrics: rebuiltMetrics,
+            baseMetrics: rebuiltMetrics,
+            rapidReductionPercent: 0,
+            totalReductionPercent: 0,
+            totalDiffPercent: 0,
+            microJointCount: 0,
+            bridgeCount: 0,
+          },
+        ],
+        remnantPlan: null,
+      };
     }
     return compareCuttingModes(adjustedResult.program, {
       safeCutEnabled: activeConfig.safeCutEnabled,
@@ -1678,6 +1779,7 @@ export function App() {
     setEditBlockedNotice(null);
     setActiveDirHandle(null);
     setActiveDirectoryName('');
+    setActiveDirIsRootLoose(false);
     setSkippedRebuiltCount(0);
     setConfirmOverwriteOpen(false);
     setIsDirMenuOpen(false);
@@ -2244,16 +2346,25 @@ export function App() {
     if (!activeDirHandle || !sheetsWithValidation.length || !canDownloadBatch || isSavingDir) {
       return;
     }
+    const allowDirectBackupChild = activeDirIsRootLoose;
     let effectiveBackup = backupRootHandle;
     if (!effectiveBackup) {
-      effectiveBackup = await handlePickBackupRootDirectory(activeDirHandle);
+      effectiveBackup = await handlePickBackupRootDirectory(activeDirHandle, {
+        allowDirectBackupChild,
+      });
       if (!effectiveBackup) return;
     }
-    if (await isBackupLocationInsideSource(activeDirHandle, effectiveBackup)) {
+    if (
+      await isBackupLocationInsideSource(activeDirHandle, effectiveBackup, {
+        allowDirectBackupChild,
+      })
+    ) {
       setErrorMsg(
         `Vị trí lưu bản gốc (${BACKUP_ROOT_DIR_NAME}) không được trùng hoặc nằm bên trong thư mục cắt đang mở. Vui lòng chọn một thư mục khác ở bên ngoài.`,
       );
-      const repicked = await handlePickBackupRootDirectory(activeDirHandle);
+      const repicked = await handlePickBackupRootDirectory(activeDirHandle, {
+        allowDirectBackupChild,
+      });
       if (!repicked) return;
     }
     setConfirmOverwriteOpen(true);
@@ -2261,18 +2372,25 @@ export function App() {
 
   const handleConfirmOverwriteDirectory = async () => {
     if (!activeDirHandle || !sheetsWithValidation.length || isSavingDir) return;
+    const allowDirectBackupChild = activeDirIsRootLoose;
     let effectiveBackupHandle = backupRootHandle;
     if (!effectiveBackupHandle) {
-      effectiveBackupHandle = await handlePickBackupRootDirectory(activeDirHandle);
+      effectiveBackupHandle = await handlePickBackupRootDirectory(activeDirHandle, {
+        allowDirectBackupChild,
+      });
       if (!effectiveBackupHandle) return;
     }
 
-    if (await isBackupLocationInsideSource(activeDirHandle, effectiveBackupHandle)) {
+    if (
+      await isBackupLocationInsideSource(activeDirHandle, effectiveBackupHandle, {
+        allowDirectBackupChild,
+      })
+    ) {
       setConfirmOverwriteOpen(false);
       setErrorMsg(
         `Vị trí lưu bản gốc (${BACKUP_ROOT_DIR_NAME}) không được trùng hoặc nằm bên trong thư mục cắt đang mở. Vui lòng chọn một thư mục khác ở bên ngoài.`,
       );
-      await handlePickBackupRootDirectory(activeDirHandle);
+      await handlePickBackupRootDirectory(activeDirHandle, { allowDirectBackupChild });
       return;
     }
 
@@ -2314,6 +2432,7 @@ export function App() {
         activeDirHandle,
         effectiveBackupHandle,
         changedEntries,
+        { isRootLooseFiles: activeDirIsRootLoose },
       );
       setBackupRootPermission('granted');
       const savedEntryMap = new Map(
@@ -2355,8 +2474,15 @@ export function App() {
         });
       }
 
+      if (activeDirIsRootLoose && cncRootHandle) {
+        refreshCncSubdirectories(cncRootHandle).catch(() => {});
+      }
+
       const dirLabel = result.directoryName || activeDirectoryName || 'thư mục hiện tại';
-      const backupPathLabel = `${BACKUP_ROOT_DIR_NAME}/${result.backupSubdirName}`;
+      const backupRootLabel = result.backupRootDir?.name || BACKUP_ROOT_DIR_NAME;
+      const backupPathLabel = result.backupSubdirName
+        ? `${backupRootLabel}/${result.backupSubdirName}`
+        : backupRootLabel;
       const backupNote =
         result.backedUpFiles.length > 0
           ? ` · di chuyển ${result.backedUpFiles.length} bản gốc sang ${backupPathLabel}`
@@ -2376,19 +2502,24 @@ export function App() {
     } catch (err) {
       setErrorMsg(err?.message || 'Lỗi khi lưu đè vào thư mục.');
       if (err?.code === BACKUP_INSIDE_SOURCE_ERROR_CODE) {
-        await handlePickBackupRootDirectory(activeDirHandle);
+        await handlePickBackupRootDirectory(activeDirHandle, {
+          allowDirectBackupChild: activeDirIsRootLoose,
+        });
       }
     } finally {
       setIsSavingDir(false);
     }
   };
 
-  const backupSubdirPreview = buildBackupSubdirName(activeDirectoryName);
-  const backupTargetPathPreview = backupRootName
+  const backupSubdirPreview = activeDirIsRootLoose ? '' : buildBackupSubdirName(activeDirectoryName);
+  const backupRootDisplayPreview = backupRootName
     ? isBackupRootDirName(backupRootName)
-      ? `${BACKUP_ROOT_DIR_NAME}/${backupSubdirPreview}`
-      : `${backupRootName}/${BACKUP_ROOT_DIR_NAME}/${backupSubdirPreview}`
-    : `${BACKUP_ROOT_DIR_NAME}/${backupSubdirPreview}`;
+      ? backupRootName
+      : `${backupRootName}/${BACKUP_ROOT_DIR_NAME}`
+    : BACKUP_ROOT_DIR_NAME;
+  const backupTargetPathPreview = backupSubdirPreview
+    ? `${backupRootDisplayPreview}/${backupSubdirPreview}`
+    : backupRootDisplayPreview;
 
   const selectedSheetIndex = useMemo(
     () => sheetsWithValidation.findIndex((s) => s.id === selectedId),
@@ -2418,10 +2549,16 @@ export function App() {
           {supportsDirectoryAccess && activeDirHandle && activeDirectoryName && (
             <span
               className="active-dir-header-chip"
-              title={`Thư mục đang mở: ${activeDirectoryName}`}
+              title={
+                activeDirIsRootLoose
+                  ? `Tệp lẻ trực tiếp ở thư mục gốc: ${activeDirectoryName}`
+                  : `Thư mục đang mở: ${activeDirectoryName}`
+              }
             >
               <IconFolder className="ui-icon-xs" />
-              <strong>{activeDirectoryName}</strong>
+              <strong>
+                {activeDirIsRootLoose ? `${activeDirectoryName} (tệp lẻ)` : activeDirectoryName}
+              </strong>
             </span>
           )}
         </div>
@@ -2481,7 +2618,7 @@ export function App() {
                     <span className="popover-title">Thư mục làm việc CNC</span>
                     {activeDirHandle && activeDirectoryName ? (
                       <span className="dir-popover-active-pill" title={activeDirectoryName}>
-                        Đang mở: {activeDirectoryName}
+                        Đang mở: {activeDirIsRootLoose ? `${activeDirectoryName} (tệp lẻ)` : activeDirectoryName}
                       </span>
                     ) : null}
                   </div>
@@ -2556,6 +2693,28 @@ export function App() {
                         </div>
                       </div>
 
+                      {cncRootLooseCounts.total > 0 && (
+                        <button
+                          type="button"
+                          className={`lsx-root-loose-btn ${
+                            activeDirIsRootLoose ? 'lsx-subdir-btn-active' : ''
+                          }`}
+                          disabled={busyDirAction}
+                          onClick={() => {
+                            setIsDirMenuOpen(false);
+                            handleOpenRootLooseFiles();
+                          }}
+                          title="Nạp các tệp .CNC lẻ nằm trực tiếp trong Thư mục gốc CNC (lọc bỏ *_Rebuild.CNC)"
+                        >
+                          <span className="lsx-subdir-name">Tệp lẻ ở thư mục gốc</span>
+                          <span className="lsx-loose-badge mono">
+                            {cncRootLooseCounts.original > 0
+                              ? `${cncRootLooseCounts.original} mới`
+                              : `${cncRootLooseCounts.rebuilt} đã tối ưu`}
+                          </span>
+                        </button>
+                      )}
+
                       <div className="search-input-wrap">
                         <IconSearch className="search-input-icon" />
                         <input
@@ -2584,6 +2743,7 @@ export function App() {
                           {filteredCncSubdirs.map((sub) => {
                             const isCurrent =
                               Boolean(activeDirHandle) &&
+                              !activeDirIsRootLoose &&
                               activeDirectoryName.toLowerCase() === sub.name.toLowerCase();
                             return (
                               <li key={sub.name}>

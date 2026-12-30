@@ -113,7 +113,8 @@ export async function splitCamductPdf(_file) {
   throw new Error('Chưa triển khai tách trang PDF CAMduct (chờ tệp mẫu .PDF thật).');
 }
 
-export const BACKUP_ROOT_DIR_NAME = 'BackupOriginal';
+export const BACKUP_ROOT_DIR_NAME = '_BackupOriginal';
+export const LEGACY_BACKUP_ROOT_DIR_NAME = 'BackupOriginal';
 export const BACKUP_SUBDIR_SUFFIX = '_Backup';
 export const REBUILD_FILE_SUFFIX = '_Rebuild.CNC';
 export const BACKUP_INSIDE_SOURCE_ERROR_CODE = 'BACKUP_INSIDE_SOURCE';
@@ -159,8 +160,15 @@ export function buildBackupSubdirName(sourceDirName) {
   return `${base}${BACKUP_SUBDIR_SUFFIX}`;
 }
 
+/**
+ * Nhận diện thư mục sao lưu gốc: hỗ trợ cả `_BackupOriginal` mới lẫn `BackupOriginal` cũ (không phân biệt hoa/thường).
+ */
 export function isBackupRootDirName(dirName) {
-  return String(dirName || '').trim().toLowerCase() === BACKUP_ROOT_DIR_NAME.toLowerCase();
+  const lower = String(dirName || '').trim().toLowerCase();
+  return (
+    lower === BACKUP_ROOT_DIR_NAME.toLowerCase() ||
+    lower === LEGACY_BACKUP_ROOT_DIR_NAME.toLowerCase()
+  );
 }
 
 function openHandleDatabase() {
@@ -352,25 +360,49 @@ async function iterateDirectoryEntries(dirHandle) {
 /**
  * Kiểm tra `backupBaseDirHandle` có trùng hoặc nằm bên trong `sourceDirHandle` hay không
  * (dùng `isSameEntry` và `resolve` của File System Access).
+ * - Ngoại lệ an toàn (`allowDirectBackupChild: true`): chỉ dùng khi lưu đè tệp lẻ trực tiếp
+ *   trong `Thư mục gốc CNC` vào con trực tiếp `_BackupOriginal` (hoặc chọn chính `Thư mục gốc CNC`
+ *   để `resolveBackupOriginalDir` tự trỏ vào con `_BackupOriginal` bên trong).
+ * - Mọi thư mục con LSX hoặc thư mục sâu hơn vẫn bị chặn tuyệt đối.
  */
-export async function isBackupLocationInsideSource(sourceDirHandle, backupBaseDirHandle) {
+export async function isBackupLocationInsideSource(
+  sourceDirHandle,
+  backupBaseDirHandle,
+  options = {},
+) {
   if (!sourceDirHandle || !backupBaseDirHandle) return false;
-  if (sourceDirHandle === backupBaseDirHandle) return true;
+  const allowDirectBackupChild = Boolean(options?.allowDirectBackupChild);
+  const requireChildOnly = Boolean(options?.requireChildOnly);
+  const sourceIsBackupDir = isBackupRootDirName(sourceDirHandle.name);
 
-  if (typeof sourceDirHandle.isSameEntry === 'function') {
+  let isSame = sourceDirHandle === backupBaseDirHandle;
+  if (!isSame && typeof sourceDirHandle.isSameEntry === 'function') {
     try {
-      if (await sourceDirHandle.isSameEntry(backupBaseDirHandle)) {
-        return true;
-      }
+      isSame = Boolean(await sourceDirHandle.isSameEntry(backupBaseDirHandle));
     } catch {
       // Bỏ qua nếu khác gốc hệ thống tệp
     }
+  }
+
+  if (isSame) {
+    if (allowDirectBackupChild && !requireChildOnly && !sourceIsBackupDir) {
+      return false;
+    }
+    return true;
   }
 
   if (typeof sourceDirHandle.resolve === 'function') {
     try {
       const relativePath = await sourceDirHandle.resolve(backupBaseDirHandle);
       if (Array.isArray(relativePath)) {
+        if (allowDirectBackupChild && !sourceIsBackupDir) {
+          if (relativePath.length === 0 && !requireChildOnly) {
+            return false;
+          }
+          if (relativePath.length === 1 && isBackupRootDirName(relativePath[0])) {
+            return false;
+          }
+        }
         return true;
       }
     } catch {
@@ -382,9 +414,9 @@ export async function isBackupLocationInsideSource(sourceDirHandle, backupBaseDi
 }
 
 /**
- * Xác định thư mục gốc `BackupOriginal`:
- * - Nếu người dùng chọn đúng thư mục tên `BackupOriginal` -> dùng trực tiếp (không lồng đôi).
- * - Nếu tên khác -> lấy/tạo thư mục con `BackupOriginal` bên trong.
+ * Xác định thư mục gốc `_BackupOriginal`:
+ * - Nếu người dùng chọn đúng thư mục tên `_BackupOriginal` (hoặc `BackupOriginal` cũ) -> dùng trực tiếp (không lồng đôi).
+ * - Nếu tên khác -> lấy/tạo thư mục con `_BackupOriginal` bên trong.
  */
 export async function resolveBackupOriginalDir(baseDirHandle, options = {}) {
   if (!baseDirHandle) return null;
@@ -415,13 +447,16 @@ export async function pickTargetDirectory() {
 
 /**
  * Mở thư mục chứa tệp .CNC (chỉ quét tệp .CNC trực tiếp ở cấp thư mục đó, bỏ qua mọi thư mục con và tệp ẩn).
- * - Mặc định (`includeRebuilt: false`, `onlyRebuilt: false`): BỎ QUA hoàn toàn mọi tệp đã có đuôi `_Rebuild.CNC`,
- *   chỉ nạp các tệp `.CNC` gốc chưa tối ưu và trả về `skippedRebuiltCount` + `totalCncCount`.
+ * - Mặc định (`includeRebuilt: false`, `onlyRebuilt: false`, `fallbackToRebuilt: false`): BỎ QUA hoàn toàn mọi tệp
+ *   đã có đuôi `_Rebuild.CNC`, chỉ nạp các tệp `.CNC` gốc chưa tối ưu và trả về `skippedRebuiltCount` + `totalCncCount`.
+ * - Khi `fallbackToRebuilt: true` và thư mục chỉ còn tệp `*_Rebuild.CNC` (0 tệp gốc): tự động nạp ở chế độ chỉ xem
+ *   (`isRebuiltReviewMode: true`, `isRebuiltFile: true`, `alreadyOptimized: true`).
  * - Khi người dùng chủ động muốn xem lại (`onlyRebuilt: true` hoặc `includeRebuilt: true`): nạp tệp `*_Rebuild.CNC`
  *   kèm cờ `isRebuiltFile: true`, `alreadyOptimized: true`.
  */
 export async function openCncDirectory(options = {}) {
   let dirHandle = options?.dirHandle || null;
+  const pickedFresh = !dirHandle;
   if (!dirHandle) {
     dirHandle = await pickTargetDirectory();
     if (!dirHandle) return null;
@@ -429,6 +464,20 @@ export async function openCncDirectory(options = {}) {
 
   const includeRebuilt = Boolean(options?.includeRebuilt);
   const onlyRebuilt = Boolean(options?.onlyRebuilt);
+  const fallbackToRebuilt = Boolean(options?.fallbackToRebuilt);
+
+  if (!pickedFresh) {
+    const requiredMode = onlyRebuilt ? 'read' : 'readwrite';
+    const granted = await ensureDirectoryPermission(dirHandle, requiredMode, true);
+    if (!granted) {
+      throw new Error(
+        onlyRebuilt
+          ? 'Chưa được cấp quyền đọc thư mục để xem lại tệp đã tối ưu.'
+          : 'Chưa được cấp quyền đọc ghi cho thư mục đã chọn.',
+      );
+    }
+  }
+
   const directoryName = dirHandle.name || '';
   const backupSubdirName = buildBackupSubdirName(directoryName);
   const entries = await iterateDirectoryEntries(dirHandle);
@@ -456,10 +505,17 @@ export async function openCncDirectory(options = {}) {
 
   let selectedEntries;
   let skippedRebuiltCount = 0;
+  let isRebuiltReviewMode = false;
   if (onlyRebuilt) {
     selectedEntries = rebuiltEntries;
+    isRebuiltReviewMode = rebuiltEntries.length > 0;
   } else if (includeRebuilt) {
     selectedEntries = allCncEntries;
+    isRebuiltReviewMode = originalEntries.length === 0 && rebuiltEntries.length > 0;
+  } else if (fallbackToRebuilt && originalEntries.length === 0 && rebuiltEntries.length > 0) {
+    selectedEntries = rebuiltEntries;
+    skippedRebuiltCount = 0;
+    isRebuiltReviewMode = true;
   } else {
     selectedEntries = originalEntries;
     skippedRebuiltCount = rebuiltEntries.length;
@@ -486,40 +542,99 @@ export async function openCncDirectory(options = {}) {
     skippedRebuiltCount,
     rebuiltCount: rebuiltEntries.length,
     totalCncCount: allCncEntries.length,
+    isRebuiltReviewMode,
+    isRootLooseMode: Boolean(options?.isRootLooseMode),
+  };
+}
+
+/**
+ * Quét 1 lượt nội dung cấp 1 của Thư mục gốc CNC:
+ * - `subdirs`: danh sách thư mục con LSX (bỏ qua `_BackupOriginal`, `BackupOriginal` cũ và thư mục ẩn `.`),
+ *   sắp xếp **giảm dần theo giá trị số tự nhiên** (`13000 > 11000 > 9999 > 0001`).
+ * - `looseOriginalCount` / `looseRebuiltCount` / `looseTotalCount`: thống kê tệp `.CNC` lẻ nằm trực tiếp tại gốc.
+ */
+export async function scanCncRootContents(cncRootHandle) {
+  if (!cncRootHandle) {
+    return {
+      subdirs: [],
+      looseOriginalCount: 0,
+      looseRebuiltCount: 0,
+      looseTotalCount: 0,
+    };
+  }
+  const entries = await iterateDirectoryEntries(cncRootHandle);
+  const subdirs = [];
+  let looseOriginalCount = 0;
+  let looseRebuiltCount = 0;
+
+  for (const entry of entries) {
+    if (!entry || typeof entry.name !== 'string') continue;
+    const name = entry.name.trim();
+    if (!name || name.startsWith('.')) continue;
+
+    if (entry.kind === 'directory') {
+      if (isBackupRootDirName(name)) continue;
+      subdirs.push({ name: entry.name, dirHandle: entry });
+    } else if (entry.kind === 'file' && /\.cnc$/i.test(name)) {
+      if (isRebuiltCncFilename(name)) {
+        looseRebuiltCount += 1;
+      } else {
+        looseOriginalCount += 1;
+      }
+    }
+  }
+
+  subdirs.sort((a, b) =>
+    b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' }),
+  );
+
+  return {
+    subdirs,
+    looseOriginalCount,
+    looseRebuiltCount,
+    looseTotalCount: looseOriginalCount + looseRebuiltCount,
   };
 }
 
 /**
  * Quét danh sách thư mục con LSX trong Thư mục gốc CNC:
  * - Chỉ lấy thư mục con trực tiếp (`kind === 'directory'`).
- * - Tự động bỏ qua thư mục sao lưu `BackupOriginal` (không phân biệt hoa/thường) và thư mục ẩn (`.`).
- * - Sắp xếp tự nhiên theo tên mã lệnh sản xuất.
+ * - Tự động bỏ qua cả `_BackupOriginal` lẫn `BackupOriginal` cũ (không phân biệt hoa/thường) và thư mục ẩn (`.`).
+ * - Sắp xếp giảm dần theo giá trị số tự nhiên (`13000 > 11000 > 9999 > 0001`).
  */
 export async function listCncSubdirectories(cncRootHandle) {
-  if (!cncRootHandle) return [];
-  const entries = await iterateDirectoryEntries(cncRootHandle);
-  return entries
-    .filter((entry) => {
-      if (!entry || entry.kind !== 'directory' || typeof entry.name !== 'string') {
-        return false;
-      }
-      const name = entry.name.trim();
-      if (!name || name.startsWith('.')) return false;
-      if (isBackupRootDirName(name)) return false;
-      return true;
-    })
-    .sort((a, b) =>
-      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }),
-    )
-    .map((entry) => ({
-      name: entry.name,
-      dirHandle: entry,
-    }));
+  const { subdirs } = await scanCncRootContents(cncRootHandle);
+  return subdirs;
+}
+
+/**
+ * Mở các tệp `.CNC` lẻ nằm trực tiếp trong `Thư mục gốc CNC` (mặc định lọc bỏ `*_Rebuild.CNC`).
+ */
+export async function openCncRootLooseFiles(cncRootHandle, options = {}) {
+  if (!cncRootHandle) {
+    throw new Error('Chưa chọn Thư mục gốc CNC.');
+  }
+  if (isBackupRootDirName(cncRootHandle.name)) {
+    throw new Error(`Không mở trực tiếp thư mục sao lưu ${BACKUP_ROOT_DIR_NAME} làm thư mục cắt.`);
+  }
+  const requiredMode = options?.onlyRebuilt ? 'read' : 'readwrite';
+  const granted = await ensureDirectoryPermission(cncRootHandle, requiredMode, true);
+  if (!granted) {
+    throw new Error('Chưa được cấp quyền đọc ghi cho Thư mục gốc CNC.');
+  }
+
+  return openCncDirectory({
+    dirHandle: cncRootHandle,
+    includeRebuilt: Boolean(options?.includeRebuilt),
+    onlyRebuilt: Boolean(options?.onlyRebuilt),
+    fallbackToRebuilt: Boolean(options?.fallbackToRebuilt),
+    isRootLooseMode: true,
+  });
 }
 
 /**
  * Mở 1 chạm một thư mục con LSX thuộc Thư mục gốc CNC mà không hiện hộp thoại chọn thư mục Windows.
- * Giữ nguyên 100% quy tắc lọc tệp `*_Rebuild.CNC` của `openCncDirectory`.
+ * Giữ nguyên 100% quy tắc lọc tệp `*_Rebuild.CNC` (và tự động mở chế độ chỉ xem nếu bật `fallbackToRebuilt`).
  */
 export async function openCncSubdirectory(cncRootHandle, subdirOrName, options = {}) {
   let targetDirHandle = null;
@@ -531,7 +646,7 @@ export async function openCncSubdirectory(cncRootHandle, subdirOrName, options =
       throw new Error('Tên thư mục lệnh sản xuất không hợp lệ.');
     }
     if (isBackupRootDirName(trimmed)) {
-      throw new Error('Không mở trực tiếp thư mục sao lưu BackupOriginal làm thư mục cắt.');
+      throw new Error(`Không mở trực tiếp thư mục sao lưu ${BACKUP_ROOT_DIR_NAME} làm thư mục cắt.`);
     }
     targetDirHandle = await cncRootHandle.getDirectoryHandle(trimmed);
   }
@@ -540,10 +655,11 @@ export async function openCncSubdirectory(cncRootHandle, subdirOrName, options =
     throw new Error('Không tìm thấy thư mục lệnh sản xuất đã chọn.');
   }
   if (isBackupRootDirName(targetDirHandle.name)) {
-    throw new Error('Không mở trực tiếp thư mục sao lưu BackupOriginal làm thư mục cắt.');
+    throw new Error(`Không mở trực tiếp thư mục sao lưu ${BACKUP_ROOT_DIR_NAME} làm thư mục cắt.`);
   }
 
-  const granted = await ensureDirectoryPermission(targetDirHandle, 'readwrite', true);
+  const requiredMode = options?.onlyRebuilt ? 'read' : 'readwrite';
+  const granted = await ensureDirectoryPermission(targetDirHandle, requiredMode, true);
   if (!granted) {
     throw new Error('Chưa được cấp quyền đọc ghi cho thư mục lệnh sản xuất đã chọn.');
   }
@@ -552,29 +668,40 @@ export async function openCncSubdirectory(cncRootHandle, subdirOrName, options =
     dirHandle: targetDirHandle,
     includeRebuilt: Boolean(options?.includeRebuilt),
     onlyRebuilt: Boolean(options?.onlyRebuilt),
+    fallbackToRebuilt: Boolean(options?.fallbackToRebuilt),
+    isRootLooseMode: false,
   });
 }
 
 /**
  * Lưu đè thư mục cắt đang mở theo quy ước di chuyển bản gốc & đổi tên `*_Rebuild.CNC`:
- * - Cấm tuyệt đối `backupBaseDirHandle` trùng hoặc nằm bên trong `sourceDirHandle`.
- * - Với tệp gốc (chưa có đuôi `_Rebuild.CNC`, ví dụ `273.CNC`):
- *   1. Sao lưu nguyên tên cũ (`273.CNC`) sang `BackupOriginal/<TênThưMụcĐangMở>_Backup/`.
- *   2. Ghi tệp thành phẩm vào thư mục cắt với tên mới `273_Rebuild.CNC`.
- *   3. CHỈ xóa tệp gốc `273.CNC` khỏi thư mục cắt sau khi cả bước (1) và (2) đều thành công.
+ * - Thư mục LSX bình thường (`isRootLooseFiles: false`):
+ *   + Cấm tuyệt đối `backupBaseDirHandle` trùng hoặc nằm bên trong `sourceDirHandle`.
+ *   + Sao lưu bản gốc nguyên tên vào `_BackupOriginal/<TênThưMụcĐangMở>_Backup/<TênGốc>.CNC`.
+ * - Tệp lẻ nằm trực tiếp trong `Thư mục gốc CNC` (`isRootLooseFiles: true`):
+ *   + Mở ngoại lệ an toàn cho phép lưu vào con `_BackupOriginal` ngay trong `Thư mục gốc CNC`.
+ *   + Chuyển bản gốc nguyên tên thẳng vào `_BackupOriginal/<TênGốc>.CNC` (không tạo thư mục con, không thêm đuôi).
+ * - CHỈ xóa tệp gốc khỏi thư mục cắt sau khi cả bản sao lưu lẫn tệp `*_Rebuild.CNC` đã ghi xong.
  * - Với tệp đã có đuôi `_Rebuild.CNC`: ghi đè đúng tên đó (không sinh `_Rebuild_Rebuild.CNC`),
  *   không ghi đè mất bản gốc đã sao lưu.
- * - Giữ sạch 100% thư mục cắt (0 thư mục con, 0 tệp nhật ký phụ, không đụng tới tệp ngoài `.CNC`).
  */
-export async function overwriteCncDirectory(sourceDirHandle, backupBaseDirHandle, items) {
+export async function overwriteCncDirectory(
+  sourceDirHandle,
+  backupBaseDirHandle,
+  items,
+  options = {},
+) {
   if (!sourceDirHandle) {
     throw new Error('Chưa có thư mục đang mở để lưu đè.');
   }
   if (!backupBaseDirHandle) {
-    throw new Error('Chưa chọn vị trí lưu bản gốc ngoài (BackupOriginal).');
+    throw new Error(`Chưa chọn vị trí lưu bản gốc ngoài (${BACKUP_ROOT_DIR_NAME}).`);
   }
 
-  const isInside = await isBackupLocationInsideSource(sourceDirHandle, backupBaseDirHandle);
+  const isRootLooseFiles = Boolean(options?.isRootLooseFiles);
+  const isInside = await isBackupLocationInsideSource(sourceDirHandle, backupBaseDirHandle, {
+    allowDirectBackupChild: isRootLooseFiles,
+  });
   if (isInside) {
     const err = new Error(
       `Vị trí lưu bản gốc (${BACKUP_ROOT_DIR_NAME}) không được trùng hoặc nằm bên trong thư mục cắt đang mở. Vui lòng chọn một thư mục khác ở bên ngoài.`,
@@ -594,9 +721,10 @@ export async function overwriteCncDirectory(sourceDirHandle, backupBaseDirHandle
   }
 
   const directoryName = sourceDirHandle.name || '';
-  const backupSubdirName = buildBackupSubdirName(directoryName);
+  const backupSubdirName = isRootLooseFiles ? '' : buildBackupSubdirName(directoryName);
   let backupRootDir = null;
   let backupSubdir = null;
+  let backupTargetDir = null;
 
   const savedFiles = [];
   const failedFiles = [];
@@ -612,13 +740,16 @@ export async function overwriteCncDirectory(sourceDirHandle, backupBaseDirHandle
 
     try {
       if (!isAlreadyRebuilt) {
-        // 1. Khởi tạo thư mục sao lưu ngoài BackupOriginal/<TênThưMục>_Backup
+        // 1. Khởi tạo thư mục sao lưu ngoài (_BackupOriginal hoặc _BackupOriginal/<TênThưMục>_Backup)
         if (!backupRootDir) {
           backupRootDir = await resolveBackupOriginalDir(backupBaseDirHandle, { create: true });
           if (!backupRootDir) {
             throw new Error(`Không thể khởi tạo thư mục lưu bản gốc ${BACKUP_ROOT_DIR_NAME}.`);
           }
-          const rootInside = await isBackupLocationInsideSource(sourceDirHandle, backupRootDir);
+          const rootInside = await isBackupLocationInsideSource(sourceDirHandle, backupRootDir, {
+            allowDirectBackupChild: isRootLooseFiles,
+            requireChildOnly: true,
+          });
           if (rootInside) {
             const err = new Error(
               `Vị trí lưu bản gốc (${BACKUP_ROOT_DIR_NAME}) không được trùng hoặc nằm bên trong thư mục cắt đang mở.`,
@@ -626,14 +757,24 @@ export async function overwriteCncDirectory(sourceDirHandle, backupBaseDirHandle
             err.code = BACKUP_INSIDE_SOURCE_ERROR_CODE;
             throw err;
           }
-          backupSubdir = await backupRootDir.getDirectoryHandle(backupSubdirName, { create: true });
+          if (isRootLooseFiles) {
+            backupSubdir = null;
+            backupTargetDir = backupRootDir;
+          } else {
+            backupSubdir = await backupRootDir.getDirectoryHandle(backupSubdirName, {
+              create: true,
+            });
+            backupTargetDir = backupSubdir;
+          }
         }
 
-        // 2. Đọc tệp gốc thực tế trên đĩa và ghi bản gốc nguyên tên cũ sang thư mục sao lưu ngoài
+        // 2. Đọc tệp gốc thực tế trên đĩa và ghi bản gốc nguyên tên cũ sang thư mục sao lưu
         const diskText = await readTextIfFileExists(sourceDirHandle, originalName);
         const originalContent =
           diskText !== null ? diskText : typeof item.rawText === 'string' ? item.rawText : '';
-        const backupFileHandle = await backupSubdir.getFileHandle(originalName, { create: true });
+        const backupFileHandle = await backupTargetDir.getFileHandle(originalName, {
+          create: true,
+        });
         await writeTextToFileHandle(backupFileHandle, originalContent);
         backedUpFiles.push(originalName);
 
@@ -675,6 +816,7 @@ export async function overwriteCncDirectory(sourceDirHandle, backupBaseDirHandle
   return {
     dirHandle: sourceDirHandle,
     directoryName,
+    isRootLooseFiles,
     backupRootDir,
     backupSubdir,
     backupSubdirName,

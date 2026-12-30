@@ -503,7 +503,7 @@ export function WorkshopSettingsModal({
                           </span>
                           <span className="field-note">
                             {isBackupRootDirName(backupRootName)
-                              ? `Dùng trực tiếp thư mục ${BACKUP_ROOT_DIR_NAME}.`
+                              ? `Dùng trực tiếp thư mục ${backupRootName}.`
                               : `Tự tạo thư mục con ${BACKUP_ROOT_DIR_NAME} bên trong "${backupRootName}".`}
                           </span>
                         </>
