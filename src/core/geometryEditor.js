@@ -603,32 +603,54 @@ export function applyAutoShiftRipCutIfNeeded(program, knownRipCutId, options = {
 // BỘ KIỂM TRA VA CHẠM & VƯỢT KHỔ THEO THỜI GIAN THỰC (60 FPS)
 // ============================================================================
 
-function orientation(a, b, c) {
-  return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-}
+function segmentsIntersectInclusiveXY(a1x, a1y, a2x, a2y, b1x, b1y, b2x, b2y) {
+  const o1 = (a2x - a1x) * (b1y - a1y) - (a2y - a1y) * (b1x - a1x);
+  const o2 = (a2x - a1x) * (b2y - a1y) - (a2y - a1y) * (b2x - a1x);
+  const o3 = (b2x - b1x) * (a1y - b1y) - (b2y - b1y) * (a1x - b1x);
+  const o4 = (b2x - b1x) * (a2y - b1y) - (b2y - b1y) * (a2x - b1x);
 
-function onSegment(a, b, p) {
-  return (
-    p.x >= Math.min(a.x, b.x) - EPS &&
-    p.x <= Math.max(a.x, b.x) + EPS &&
-    p.y >= Math.min(a.y, b.y) - EPS &&
-    p.y <= Math.max(a.y, b.y) + EPS
-  );
-}
-
-function segmentsIntersectInclusive(a1, a2, b1, b2) {
-  const o1 = orientation(a1, a2, b1);
-  const o2 = orientation(a1, a2, b2);
-  const o3 = orientation(b1, b2, a1);
-  const o4 = orientation(b1, b2, a2);
-
-  if (((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS)) && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))) {
+  if (
+    ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS)) &&
+    ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
+  ) {
     return true;
   }
-  if (Math.abs(o1) <= EPS && onSegment(a1, a2, b1)) return true;
-  if (Math.abs(o2) <= EPS && onSegment(a1, a2, b2)) return true;
-  if (Math.abs(o3) <= EPS && onSegment(b1, b2, a1)) return true;
-  if (Math.abs(o4) <= EPS && onSegment(b1, b2, a2)) return true;
+  if (
+    Math.abs(o1) <= EPS &&
+    b1x >= (a1x < a2x ? a1x : a2x) - EPS &&
+    b1x <= (a1x > a2x ? a1x : a2x) + EPS &&
+    b1y >= (a1y < a2y ? a1y : a2y) - EPS &&
+    b1y <= (a1y > a2y ? a1y : a2y) + EPS
+  ) {
+    return true;
+  }
+  if (
+    Math.abs(o2) <= EPS &&
+    b2x >= (a1x < a2x ? a1x : a2x) - EPS &&
+    b2x <= (a1x > a2x ? a1x : a2x) + EPS &&
+    b2y >= (a1y < a2y ? a1y : a2y) - EPS &&
+    b2y <= (a1y > a2y ? a1y : a2y) + EPS
+  ) {
+    return true;
+  }
+  if (
+    Math.abs(o3) <= EPS &&
+    a1x >= (b1x < b2x ? b1x : b2x) - EPS &&
+    a1x <= (b1x > b2x ? b1x : b2x) + EPS &&
+    a1y >= (b1y < b2y ? b1y : b2y) - EPS &&
+    a1y <= (b1y > b2y ? b1y : b2y) + EPS
+  ) {
+    return true;
+  }
+  if (
+    Math.abs(o4) <= EPS &&
+    a2x >= (b1x < b2x ? b1x : b2x) - EPS &&
+    a2x <= (b1x > b2x ? b1x : b2x) + EPS &&
+    a2y >= (b1y < b2y ? b1y : b2y) - EPS &&
+    a2y <= (b1y > b2y ? b1y : b2y) + EPS
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -641,26 +663,69 @@ function aabbOverlap(a, b, pad = 0) {
   );
 }
 
-function polygonsEdgeIntersect(polyA, polyB) {
-  for (let i = 0; i < polyA.length - 1; i += 1) {
-    const a1 = polyA[i];
-    const a2 = polyA[i + 1];
-    const aMinX = Math.min(a1.x, a2.x);
-    const aMaxX = Math.max(a1.x, a2.x);
-    const aMinY = Math.min(a1.y, a2.y);
-    const aMaxY = Math.max(a1.y, a2.y);
-    for (let j = 0; j < polyB.length - 1; j += 1) {
+function polygonsEdgeIntersectOffset(polyA, dxA, dyA, boundsA, polyB, boundsB) {
+  const lenA = polyA.length - 1;
+  const lenB = polyB.length - 1;
+  if (lenA <= 0 || lenB <= 0) return false;
+
+  const bMinXAll = boundsB.minX - EPS;
+  const bMaxXAll = boundsB.maxX + EPS;
+  const bMinYAll = boundsB.minY - EPS;
+  const bMaxYAll = boundsB.maxY + EPS;
+
+  const aMinXAll = boundsA.minX - EPS;
+  const aMaxXAll = boundsA.maxX + EPS;
+  const aMinYAll = boundsA.minY - EPS;
+  const aMaxYAll = boundsA.maxY + EPS;
+
+  // Tiền lọc các cạnh của polyB có hộp bao chạm boundsA (giảm mạnh O(N*M) trên cung tròn lớn như 304.CNC)
+  const activeB = [];
+  for (let j = 0; j < lenB; j += 1) {
+    const b1 = polyB[j];
+    const b2 = polyB[j + 1];
+    const bxMin = b1.x < b2.x ? b1.x : b2.x;
+    const bxMax = b1.x > b2.x ? b1.x : b2.x;
+    const byMin = b1.y < b2.y ? b1.y : b2.y;
+    const byMax = b1.y > b2.y ? b1.y : b2.y;
+    if (bxMax < aMinXAll || bxMin > aMaxXAll || byMax < aMinYAll || byMin > aMaxYAll) {
+      continue;
+    }
+    activeB.push(j);
+  }
+  const activeBLen = activeB.length;
+  if (activeBLen === 0) return false;
+
+  for (let i = 0; i < lenA; i += 1) {
+    const p1 = polyA[i];
+    const p2 = polyA[i + 1];
+    const a1x = p1.x + dxA;
+    const a1y = p1.y + dyA;
+    const a2x = p2.x + dxA;
+    const a2y = p2.y + dyA;
+    const aMinX = a1x < a2x ? a1x : a2x;
+    const aMaxX = a1x > a2x ? a1x : a2x;
+    const aMinY = a1y < a2y ? a1y : a2y;
+    const aMaxY = a1y > a2y ? a1y : a2y;
+    if (aMaxX < bMinXAll || aMinX > bMaxXAll || aMaxY < bMinYAll || aMinY > bMaxYAll) {
+      continue;
+    }
+    for (let k = 0; k < activeBLen; k += 1) {
+      const j = activeB[k];
       const b1 = polyB[j];
       const b2 = polyB[j + 1];
+      const bxMin = b1.x < b2.x ? b1.x : b2.x;
+      const bxMax = b1.x > b2.x ? b1.x : b2.x;
+      const byMin = b1.y < b2.y ? b1.y : b2.y;
+      const byMax = b1.y > b2.y ? b1.y : b2.y;
       if (
-        aMaxX < Math.min(b1.x, b2.x) - EPS ||
-        aMinX > Math.max(b1.x, b2.x) + EPS ||
-        aMaxY < Math.min(b1.y, b2.y) - EPS ||
-        aMinY > Math.max(b1.y, b2.y) + EPS
+        aMaxX < bxMin - EPS ||
+        aMinX > bxMax + EPS ||
+        aMaxY < byMin - EPS ||
+        aMinY > byMax + EPS
       ) {
         continue;
       }
-      if (segmentsIntersectInclusive(a1, a2, b1, b2)) {
+      if (segmentsIntersectInclusiveXY(a1x, a1y, a2x, a2y, b1.x, b1.y, b2.x, b2.y)) {
         return true;
       }
     }
@@ -668,28 +733,28 @@ function polygonsEdgeIntersect(polyA, polyB) {
   return false;
 }
 
-function pointToSegmentDistSq(p, s1, s2) {
-  const dx = s2.x - s1.x;
-  const dy = s2.y - s1.y;
+function pointToSegmentDistSqXY(px, py, s1x, s1y, s2x, s2y) {
+  const dx = s2x - s1x;
+  const dy = s2y - s1y;
   const lenSq = dx * dx + dy * dy;
   if (lenSq <= 1e-12) {
-    const px = p.x - s1.x;
-    const py = p.y - s1.y;
-    return px * px + py * py;
+    const rx = px - s1x;
+    const ry = py - s1y;
+    return rx * rx + ry * ry;
   }
-  let t = ((p.x - s1.x) * dx + (p.y - s1.y) * dy) / lenSq;
+  let t = ((px - s1x) * dx + (py - s1y) * dy) / lenSq;
   if (t < 0) t = 0;
   else if (t > 1) t = 1;
-  const cx = s1.x + t * dx - p.x;
-  const cy = s1.y + t * dy - p.y;
+  const cx = s1x + t * dx - px;
+  const cy = s1y + t * dy - py;
   return cx * cx + cy * cy;
 }
 
-function segmentToSegmentDistSq(a1, a2, b1, b2) {
-  const d1 = pointToSegmentDistSq(a1, b1, b2);
-  const d2 = pointToSegmentDistSq(a2, b1, b2);
-  const d3 = pointToSegmentDistSq(b1, a1, a2);
-  const d4 = pointToSegmentDistSq(b2, a1, a2);
+function segmentToSegmentDistSqXY(a1x, a1y, a2x, a2y, b1x, b1y, b2x, b2y) {
+  const d1 = pointToSegmentDistSqXY(a1x, a1y, b1x, b1y, b2x, b2y);
+  const d2 = pointToSegmentDistSqXY(a2x, a2y, b1x, b1y, b2x, b2y);
+  const d3 = pointToSegmentDistSqXY(b1x, b1y, a1x, a1y, a2x, a2y);
+  const d4 = pointToSegmentDistSqXY(b2x, b2y, a1x, a1y, a2x, a2y);
   let minD = d1 < d2 ? d1 : d2;
   if (d3 < minD) minD = d3;
   if (d4 < minD) minD = d4;
@@ -697,31 +762,68 @@ function segmentToSegmentDistSq(a1, a2, b1, b2) {
 }
 
 /**
- * Kiểm tra nhanh 2 đa giác có cặp cạnh nào tiến gần nhau hơn threshold (mm) hay không.
- * Lọc AABB từng đoạn + thoát sớm ngay khi phát hiện vi phạm đầu tiên để giữ 60 FPS.
+ * Kiểm tra nhanh 2 đa giác (có hỗ trợ độ dời trực tiếp cho polyA) xem có cặp cạnh nào gần hơn threshold (mm).
+ * Tiền lọc AABB 2 chiều theo boundsA/boundsB + thoát sớm ngay khi phát hiện vi phạm đầu tiên để giữ 60 FPS.
  */
-function polygonsWithinDistance(polyA, polyB, threshold) {
+function polygonsWithinDistanceOffset(polyA, dxA, dyA, boundsA, polyB, boundsB, threshold) {
   if (threshold <= EPS) return false;
+  const lenA = polyA.length - 1;
+  const lenB = polyB.length - 1;
+  if (lenA <= 0 || lenB <= 0) return false;
+
   const thresholdSq = threshold * threshold;
-  for (let i = 0; i < polyA.length - 1; i += 1) {
-    const a1 = polyA[i];
-    const a2 = polyA[i + 1];
-    const aMinX = Math.min(a1.x, a2.x) - threshold;
-    const aMaxX = Math.max(a1.x, a2.x) + threshold;
-    const aMinY = Math.min(a1.y, a2.y) - threshold;
-    const aMaxY = Math.max(a1.y, a2.y) + threshold;
-    for (let j = 0; j < polyB.length - 1; j += 1) {
+  const bMinXAll = boundsB.minX - threshold;
+  const bMaxXAll = boundsB.maxX + threshold;
+  const bMinYAll = boundsB.minY - threshold;
+  const bMaxYAll = boundsB.maxY + threshold;
+
+  const aMinXAll = boundsA.minX - threshold;
+  const aMaxXAll = boundsA.maxX + threshold;
+  const aMinYAll = boundsA.minY - threshold;
+  const aMaxYAll = boundsA.maxY + threshold;
+
+  const activeB = [];
+  for (let j = 0; j < lenB; j += 1) {
+    const b1 = polyB[j];
+    const b2 = polyB[j + 1];
+    const bxMin = b1.x < b2.x ? b1.x : b2.x;
+    const bxMax = b1.x > b2.x ? b1.x : b2.x;
+    const byMin = b1.y < b2.y ? b1.y : b2.y;
+    const byMax = b1.y > b2.y ? b1.y : b2.y;
+    if (bxMax < aMinXAll || bxMin > aMaxXAll || byMax < aMinYAll || byMin > aMaxYAll) {
+      continue;
+    }
+    activeB.push(j);
+  }
+  const activeBLen = activeB.length;
+  if (activeBLen === 0) return false;
+
+  for (let i = 0; i < lenA; i += 1) {
+    const p1 = polyA[i];
+    const p2 = polyA[i + 1];
+    const a1x = p1.x + dxA;
+    const a1y = p1.y + dyA;
+    const a2x = p2.x + dxA;
+    const a2y = p2.y + dyA;
+    const aMinX = (a1x < a2x ? a1x : a2x) - threshold;
+    const aMaxX = (a1x > a2x ? a1x : a2x) + threshold;
+    const aMinY = (a1y < a2y ? a1y : a2y) - threshold;
+    const aMaxY = (a1y > a2y ? a1y : a2y) + threshold;
+    if (aMaxX < boundsB.minX || aMinX > boundsB.maxX || aMaxY < boundsB.minY || aMinY > boundsB.maxY) {
+      continue;
+    }
+    for (let k = 0; k < activeBLen; k += 1) {
+      const j = activeB[k];
       const b1 = polyB[j];
       const b2 = polyB[j + 1];
-      if (
-        aMaxX < Math.min(b1.x, b2.x) ||
-        aMinX > Math.max(b1.x, b2.x) ||
-        aMaxY < Math.min(b1.y, b2.y) ||
-        aMinY > Math.max(b1.y, b2.y)
-      ) {
+      const bxMin = b1.x < b2.x ? b1.x : b2.x;
+      const bxMax = b1.x > b2.x ? b1.x : b2.x;
+      const byMin = b1.y < b2.y ? b1.y : b2.y;
+      const byMax = b1.y > b2.y ? b1.y : b2.y;
+      if (aMaxX < bxMin || aMinX > bxMax || aMaxY < byMin || aMinY > byMax) {
         continue;
       }
-      if (segmentToSegmentDistSq(a1, a2, b1, b2) < thresholdSq) {
+      if (segmentToSegmentDistSqXY(a1x, a1y, a2x, a2y, b1.x, b1.y, b2.x, b2.y) < thresholdSq) {
         return true;
       }
     }
@@ -729,66 +831,131 @@ function polygonsWithinDistance(polyA, polyB, threshold) {
   return false;
 }
 
-function isPolygonStrictlyInsideHole(innerPoly, innerBounds, holeEntry, minGapMm = 0) {
+function isPolygonStrictlyInsideHoleOffset(
+  innerPoly,
+  innerDx,
+  innerDy,
+  innerBounds,
+  holeEntry,
+  holeDx,
+  holeDy,
+  minGapMm = 0,
+) {
   const effGap = Math.max(0, minGapMm - GAP_TOL_MM);
+  const hBounds =
+    holeDx === 0 && holeDy === 0
+      ? holeEntry.bounds
+      : {
+          minX: holeEntry.bounds.minX + holeDx,
+          maxX: holeEntry.bounds.maxX + holeDx,
+          minY: holeEntry.bounds.minY + holeDy,
+          maxY: holeEntry.bounds.maxY + holeDy,
+        };
   if (
-    innerBounds.minX < holeEntry.bounds.minX + effGap - 0.05 ||
-    innerBounds.maxX > holeEntry.bounds.maxX - effGap + 0.05 ||
-    innerBounds.minY < holeEntry.bounds.minY + effGap - 0.05 ||
-    innerBounds.maxY > holeEntry.bounds.maxY - effGap + 0.05
+    innerBounds.minX < hBounds.minX + effGap - 0.05 ||
+    innerBounds.maxX > hBounds.maxX - effGap + 0.05 ||
+    innerBounds.minY < hBounds.minY + effGap - 0.05 ||
+    innerBounds.maxY > hBounds.maxY - effGap + 0.05
   ) {
     return false;
   }
-  if (polygonsEdgeIntersect(innerPoly, holeEntry.polygon)) {
+  // Đưa về hệ tọa độ tương đối với holeEntry (bớt 1 cặp cộng)
+  const relDx = innerDx - holeDx;
+  const relDy = innerDy - holeDy;
+  const relInnerBounds =
+    holeDx === 0 && holeDy === 0
+      ? innerBounds
+      : {
+          minX: innerBounds.minX - holeDx,
+          maxX: innerBounds.maxX - holeDx,
+          minY: innerBounds.minY - holeDy,
+          maxY: innerBounds.maxY - holeDy,
+        };
+  if (
+    polygonsEdgeIntersectOffset(
+      innerPoly,
+      relDx,
+      relDy,
+      relInnerBounds,
+      holeEntry.polygon,
+      holeEntry.bounds,
+    )
+  ) {
     return false;
   }
   const probe = innerPoly[0];
-  if (!probe || !isPointInPolygon(probe, holeEntry.polygon)) {
+  if (
+    !probe ||
+    !isPointInPolygon({ x: probe.x + relDx, y: probe.y + relDy }, holeEntry.polygon)
+  ) {
     return false;
   }
-  if (effGap > EPS && polygonsWithinDistance(innerPoly, holeEntry.polygon, effGap)) {
+  if (
+    effGap > EPS &&
+    polygonsWithinDistanceOffset(
+      innerPoly,
+      relDx,
+      relDy,
+      relInnerBounds,
+      holeEntry.polygon,
+      holeEntry.bounds,
+      effGap,
+    )
+  ) {
     return false;
   }
   return true;
 }
 
 /**
- * Kiểm tra va chạm cứng hoặc vi phạm khe hở tối thiểu (minGapMm, mặc định 4.0 mm) giữa 2 phôi.
+ * Kiểm tra va chạm cứng hoặc vi phạm khe hở tối thiểu (minGapMm, mặc định 2.0 mm) giữa 2 phôi,
+ * hỗ trợ độ dời trực tiếp (dxA, dyA) cho partA để không cấp phát mảng đa giác mới trong vòng lặp 60 FPS.
  * Trả về: null (an toàn) | 'overlap' (cắt/đè trực tiếp) | 'gap' (vi phạm khe hở tối thiểu).
  */
-function checkPartPairCollision(partA, partB, minGapMm = DEFAULT_MIN_PART_GAP_MM) {
+function checkPartPairCollisionTranslated(
+  partA,
+  dxA,
+  dyA,
+  boundsA,
+  partB,
+  minGapMm = DEFAULT_MIN_PART_GAP_MM,
+) {
   const effGap = Math.max(0, minGapMm - GAP_TOL_MM);
-  if (!aabbOverlap(partA.bounds, partB.bounds, Math.max(0.05, effGap))) return null;
+  if (!aabbOverlap(boundsA, partB.bounds, Math.max(0.05, effGap))) return null;
 
   // 1. Cắt biên ngoài giữa 2 phôi -> chắc chắn va chạm
-  if (polygonsEdgeIntersect(partA.polygon, partB.polygon)) {
+  if (
+    polygonsEdgeIntersectOffset(partA.polygon, dxA, dyA, boundsA, partB.polygon, partB.bounds)
+  ) {
     return 'overlap';
   }
 
   // 2. Kiểm tra partA nằm trong partB (chỉ hợp lệ nếu lọt hoàn toàn trong 1 lỗ con của partB cách biên lỗ >= minGapMm)
   const sampleA = partA.polygon[0];
-  const centerA = {
+  const centerALocal = {
     x: (partA.bounds.minX + partA.bounds.maxX) / 2,
     y: (partA.bounds.minY + partA.bounds.maxY) / 2,
   };
+  const centerAWorld = { x: centerALocal.x + dxA, y: centerALocal.y + dyA };
   const centerAInOwnHole = (partA.childHoles || []).some((h) =>
-    isPointInPolygon(centerA, h.polygon),
+    isPointInPolygon(centerALocal, h.polygon),
   );
   const aInB =
-    (sampleA && isPointInPolygon(sampleA, partB.polygon)) ||
+    (sampleA &&
+      isPointInPolygon({ x: sampleA.x + dxA, y: sampleA.y + dyA }, partB.polygon)) ||
     (!centerAInOwnHole &&
-      isPointInPolygon(centerA, partA.polygon) &&
-      isPointInPolygon(centerA, partB.polygon));
+      isPointInPolygon(centerALocal, partA.polygon) &&
+      isPointInPolygon(centerAWorld, partB.polygon));
 
   if (aInB) {
     const fitsInHoleB = (partB.childHoles || []).some((h) =>
-      isPolygonStrictlyInsideHole(partA.polygon, partA.bounds, h, minGapMm),
+      isPolygonStrictlyInsideHoleOffset(partA.polygon, dxA, dyA, boundsA, h, 0, 0, minGapMm),
     );
     if (fitsInHoleB) return null;
     const fitsZeroGap =
       minGapMm > 0 &&
       (partB.childHoles || []).some((h) =>
-        isPolygonStrictlyInsideHole(partA.polygon, partA.bounds, h, 0),
+        isPolygonStrictlyInsideHoleOffset(partA.polygon, dxA, dyA, boundsA, h, 0, 0, 0),
       );
     return fitsZeroGap ? 'gap' : 'overlap';
   }
@@ -803,30 +970,46 @@ function checkPartPairCollision(partA, partB, minGapMm = DEFAULT_MIN_PART_GAP_MM
     isPointInPolygon(centerB, h.polygon),
   );
   const bInA =
-    (sampleB && isPointInPolygon(sampleB, partA.polygon)) ||
+    (sampleB &&
+      isPointInPolygon({ x: sampleB.x - dxA, y: sampleB.y - dyA }, partA.polygon)) ||
     (!centerBInOwnHole &&
       isPointInPolygon(centerB, partB.polygon) &&
-      isPointInPolygon(centerB, partA.polygon));
+      isPointInPolygon({ x: centerB.x - dxA, y: centerB.y - dyA }, partA.polygon));
 
   if (bInA) {
     const fitsInHoleA = (partA.childHoles || []).some((h) =>
-      isPolygonStrictlyInsideHole(partB.polygon, partB.bounds, h, minGapMm),
+      isPolygonStrictlyInsideHoleOffset(partB.polygon, 0, 0, partB.bounds, h, dxA, dyA, minGapMm),
     );
     if (fitsInHoleA) return null;
     const fitsZeroGap =
       minGapMm > 0 &&
       (partA.childHoles || []).some((h) =>
-        isPolygonStrictlyInsideHole(partB.polygon, partB.bounds, h, 0),
+        isPolygonStrictlyInsideHoleOffset(partB.polygon, 0, 0, partB.bounds, h, dxA, dyA, 0),
       );
     return fitsZeroGap ? 'gap' : 'overlap';
   }
 
-  // 4. Hai phôi tách rời -> kiểm tra khe hở tối thiểu (minGapMm = 4.0 mm)
-  if (effGap > EPS && polygonsWithinDistance(partA.polygon, partB.polygon, effGap)) {
+  // 4. Hai phôi tách rời -> kiểm tra khe hở tối thiểu (minGapMm = 2.0 mm)
+  if (
+    effGap > EPS &&
+    polygonsWithinDistanceOffset(
+      partA.polygon,
+      dxA,
+      dyA,
+      boundsA,
+      partB.polygon,
+      partB.bounds,
+      effGap,
+    )
+  ) {
     return 'gap';
   }
 
   return null;
+}
+
+function checkPartPairCollision(partA, partB, minGapMm = DEFAULT_MIN_PART_GAP_MM) {
+  return checkPartPairCollisionTranslated(partA, 0, 0, partA.bounds, partB, minGapMm);
 }
 
 function buildPartCollisionRecord(partItem, holesByParent) {
@@ -916,9 +1099,31 @@ function rotateCollisionRecord(rec, angleDeg, pivot) {
   };
 }
 
+const validationPartRecordsCache = new WeakMap();
+
+function getCachedPartCollisionRecords(validation) {
+  if (!validation || typeof validation !== 'object') return new Map();
+  const cached = validationPartRecordsCache.get(validation);
+  if (cached) return cached;
+
+  const holesByParent = new Map();
+  for (const h of validation.holes || []) {
+    const list = holesByParent.get(h.parentId) ?? [];
+    list.push(h);
+    holesByParent.set(h.parentId, list);
+  }
+
+  const recordMap = new Map();
+  for (const part of validation.parts || []) {
+    recordMap.set(part.id, buildPartCollisionRecord(part, holesByParent));
+  }
+  validationPartRecordsCache.set(validation, recordMap);
+  return recordMap;
+}
+
 /**
  * Xây dựng cache hình học 1 lần trước khi kéo/xoay chuột để kiểm tra va chạm cứng đạt 60 FPS.
- * Hỗ trợ khe hở tối thiểu minGapMm (mặc định 4.0 mm), autoShiftRipCut và tâm xoay pivot làm tròn 0.1 mm.
+ * Hỗ trợ khe hở tối thiểu minGapMm (mặc định 2.0 mm), autoShiftRipCut và tâm xoay pivot làm tròn 0.1 mm.
  */
 export function buildCollisionContext(validation, movingContourIdSet, options = {}) {
   const movingSet =
@@ -935,12 +1140,7 @@ export function buildCollisionContext(validation, movingContourIdSet, options = 
         ? validation.ripCut.contour.startPoint.x
         : null;
 
-  const holesByParent = new Map();
-  for (const h of validation?.holes || []) {
-    const list = holesByParent.get(h.parentId) ?? [];
-    list.push(h);
-    holesByParent.set(h.parentId, list);
-  }
+  const recordMap = getCachedPartCollisionRecords(validation);
 
   const movingParts = [];
   const staticParts = [];
@@ -952,7 +1152,8 @@ export function buildCollisionContext(validation, movingContourIdSet, options = 
   let mMaxY = Number.NEGATIVE_INFINITY;
 
   for (const part of validation?.parts || []) {
-    const rec = buildPartCollisionRecord(part, holesByParent);
+    const rec = recordMap.get(part.id);
+    if (!rec) continue;
     if (movingSet.has(part.id)) {
       movingParts.push(rec);
       if (part.bounds.minX < mMinX) mMinX = part.bounds.minX;
@@ -1113,13 +1314,76 @@ export function checkRotateCollisions(context, angleDeg, pivotOverride = null) {
   return evaluateMovedRecordsAgainstContext(rotatedRecs, context);
 }
 
+function checkBoundsViolationFast(b, limits) {
+  if (b.minX < -BOUND_TOL_MM) return true;
+  if (b.minY < -BOUND_TOL_MM) return true;
+  if (b.maxY > limits.maxY + BOUND_TOL_MM) return true;
+  if (b.maxX > limits.maxX + BOUND_TOL_MM) return true;
+  if (!limits.autoShiftRipCut && limits.ripCutX !== null) {
+    const minGap = limits.minGapMm ?? 0;
+    const ripClearance = minGap > 0 ? Math.max(RIP_TOUCH_TOL_MM, minGap - GAP_TOL_MM) : RIP_TOUCH_TOL_MM;
+    if (b.maxX > limits.ripCutX - ripClearance + EPS) return true;
+  }
+  return false;
+}
+
+function hasDragCollisionFast(context, dx, dy) {
+  if (!context) return false;
+  const minGapMm = context.minGapMm ?? DEFAULT_MIN_PART_GAP_MM;
+  const effGap = Math.max(0, minGapMm - GAP_TOL_MM);
+  const pad = Math.max(0.05, effGap);
+  const staticParts = context.staticParts;
+  const staticLen = staticParts.length;
+
+  for (let i = 0; i < context.movingParts.length; i += 1) {
+    const rec = context.movingParts[i];
+    const mb = {
+      minX: rec.bounds.minX + dx,
+      maxX: rec.bounds.maxX + dx,
+      minY: rec.bounds.minY + dy,
+      maxY: rec.bounds.maxY + dy,
+    };
+    if (checkBoundsViolationFast(mb, context)) return true;
+
+    for (let j = 0; j < staticLen; j += 1) {
+      const sRec = staticParts[j];
+      if (!aabbOverlap(mb, sRec.bounds, pad)) continue;
+      if (checkPartPairCollisionTranslated(rec, dx, dy, mb, sRec, minGapMm)) return true;
+    }
+  }
+  return false;
+}
+
+function hasRotateCollisionFast(context, angleDeg, pivotOverride = null) {
+  if (!context) return false;
+  const minGapMm = context.minGapMm ?? DEFAULT_MIN_PART_GAP_MM;
+  const effGap = Math.max(0, minGapMm - GAP_TOL_MM);
+  const pad = Math.max(0.05, effGap);
+  const pivot = pivotOverride
+    ? { x: round1(pivotOverride.x), y: round1(pivotOverride.y) }
+    : context.pivot ?? { x: 0, y: 0 };
+  const staticParts = context.staticParts;
+  const staticLen = staticParts.length;
+
+  for (let i = 0; i < context.movingParts.length; i += 1) {
+    const mRec = rotateCollisionRecord(context.movingParts[i], angleDeg, pivot);
+    if (checkBoundsViolationFast(mRec.bounds, context)) return true;
+    for (let j = 0; j < staticLen; j += 1) {
+      const sRec = staticParts[j];
+      if (!aabbOverlap(mRec.bounds, sRec.bounds, pad)) continue;
+      if (checkPartPairCollision(mRec, sRec, minGapMm)) return true;
+    }
+  }
+  return false;
+}
+
 function binarySearchValidTranslation(context, fromPt, toPt) {
   const vx = toPt.x - fromPt.x;
   const vy = toPt.y - fromPt.y;
   const totalDist = Math.hypot(vx, vy);
   if (totalDist < 0.05) return { x: round1(fromPt.x), y: round1(fromPt.y) };
 
-  if (!checkDragCollisions(context, round1(toPt.x), round1(toPt.y)).hasViolation) {
+  if (!hasDragCollisionFast(context, round1(toPt.x), round1(toPt.y))) {
     return { x: round1(toPt.x), y: round1(toPt.y) };
   }
 
@@ -1130,7 +1394,7 @@ function binarySearchValidTranslation(context, fromPt, toPt) {
     const mid = (lo + hi) * 0.5;
     const mx = fromPt.x + vx * mid;
     const my = fromPt.y + vy * mid;
-    if (!checkDragCollisions(context, mx, my).hasViolation) {
+    if (!hasDragCollisionFast(context, mx, my)) {
       lo = mid;
     } else {
       hi = mid;
@@ -1141,7 +1405,7 @@ function binarySearchValidTranslation(context, fromPt, toPt) {
   const rawX = fromPt.x + vx * lo;
   const rawY = fromPt.y + vy * lo;
   const cand = { x: round1(rawX), y: round1(rawY) };
-  if (!checkDragCollisions(context, cand.x, cand.y).hasViolation) {
+  if (!hasDragCollisionFast(context, cand.x, cand.y)) {
     return cand;
   }
 
@@ -1150,12 +1414,16 @@ function binarySearchValidTranslation(context, fromPt, toPt) {
   for (let back = 1; back <= 4; back += 1) {
     const bx = round1(rawX - ux * back * 0.1);
     const by = round1(rawY - uy * back * 0.1);
-    if (!checkDragCollisions(context, bx, by).hasViolation) {
+    if (!hasDragCollisionFast(context, bx, by)) {
       return { x: bx, y: by };
     }
   }
 
   return { x: round1(fromPt.x), y: round1(fromPt.y) };
+}
+
+function samePoint2D(a, b) {
+  return Math.abs(a.x - b.x) < 1e-6 && Math.abs(a.y - b.y) < 1e-6;
 }
 
 /**
@@ -1184,8 +1452,7 @@ export function resolveConstrainedTranslation(context, lastValidDelta, targetDel
   }
 
   // 1. Ưu tiên kiểm tra điểm đích trực tiếp -> cho phép nhảy cóc qua phôi sang bãi trống hợp lệ
-  const targetViolation = checkDragCollisions(context, target.x, target.y);
-  if (!targetViolation.hasViolation) {
+  if (!hasDragCollisionFast(context, target.x, target.y)) {
     return {
       appliedDelta: target,
       isBlocked: false,
@@ -1193,9 +1460,10 @@ export function resolveConstrainedTranslation(context, lastValidDelta, targetDel
       violation: null,
     };
   }
+  const targetViolation = checkDragCollisions(context, target.x, target.y);
 
-  // 2. Nếu ngay cả vị trí xuất phát vốn đã vi phạm (vd tệp gốc CAMduct sát < 4 mm), giữ nguyên cho tới khi kéo ra chỗ sạch
-  if (checkDragCollisions(context, lastValid.x, lastValid.y).hasViolation) {
+  // 2. Nếu ngay cả vị trí xuất phát vốn đã vi phạm (vd tệp gốc CAMduct sát < 2 mm), giữ nguyên cho tới khi kéo ra chỗ sạch
+  if (hasDragCollisionFast(context, lastValid.x, lastValid.y)) {
     return {
       appliedDelta: lastValid,
       isBlocked: true,
@@ -1205,33 +1473,48 @@ export function resolveConstrainedTranslation(context, lastValidDelta, targetDel
   }
 
   // 3. Tìm nhị phân điểm khựng sát giới hạn kết hợp trượt dọc từng trục X/Y theo cạnh phôi & mép tôn
+  //    (khử trùng các nhánh có cặp điểm đầu-cuối giống hệt nhau để giảm 50-65% số phép tìm nhị phân)
   const straight = binarySearchValidTranslation(context, lastValid, target);
-  const slideXFromStraight = binarySearchValidTranslation(context, straight, {
-    x: target.x,
-    y: straight.y,
-  });
-  const slideYFromStraight = binarySearchValidTranslation(context, straight, {
-    x: straight.x,
-    y: target.y,
-  });
-
   const slideXDirect = binarySearchValidTranslation(context, lastValid, {
     x: target.x,
     y: lastValid.y,
   });
-  const slideXThenY = binarySearchValidTranslation(context, slideXDirect, {
-    x: slideXDirect.x,
-    y: target.y,
-  });
-
   const slideYDirect = binarySearchValidTranslation(context, lastValid, {
     x: lastValid.x,
     y: target.y,
   });
-  const slideYThenX = binarySearchValidTranslation(context, slideYDirect, {
-    x: target.x,
-    y: slideYDirect.y,
-  });
+
+  const straightSameAsLast = samePoint2D(straight, lastValid);
+  const slideXFromStraight = straightSameAsLast
+    ? slideXDirect
+    : binarySearchValidTranslation(context, straight, {
+        x: target.x,
+        y: straight.y,
+      });
+  const slideYFromStraight = straightSameAsLast
+    ? slideYDirect
+    : binarySearchValidTranslation(context, straight, {
+        x: straight.x,
+        y: target.y,
+      });
+
+  const slideXThenY = samePoint2D(slideXDirect, lastValid)
+    ? slideYDirect
+    : samePoint2D(slideXDirect, straight)
+      ? slideYFromStraight
+      : binarySearchValidTranslation(context, slideXDirect, {
+          x: slideXDirect.x,
+          y: target.y,
+        });
+
+  const slideYThenX = samePoint2D(slideYDirect, lastValid)
+    ? slideXDirect
+    : samePoint2D(slideYDirect, straight)
+      ? slideXFromStraight
+      : binarySearchValidTranslation(context, slideYDirect, {
+          x: target.x,
+          y: slideYDirect.y,
+        });
 
   const candidates = [
     straight,
@@ -1282,8 +1565,7 @@ export function resolveConstrainedRotation(context, lastValidAngleDeg, targetAng
     };
   }
 
-  const targetViolation = checkRotateCollisions(context, target);
-  if (!targetViolation.hasViolation) {
+  if (!hasRotateCollisionFast(context, target)) {
     return {
       appliedAngleDeg: target,
       isBlocked: false,
@@ -1291,8 +1573,9 @@ export function resolveConstrainedRotation(context, lastValidAngleDeg, targetAng
       violation: null,
     };
   }
+  const targetViolation = checkRotateCollisions(context, target);
 
-  if (checkRotateCollisions(context, lastValid).hasViolation) {
+  if (hasRotateCollisionFast(context, lastValid)) {
     return {
       appliedAngleDeg: lastValid,
       isBlocked: true,
@@ -1317,7 +1600,7 @@ export function resolveConstrainedRotation(context, lastValidAngleDeg, targetAng
   for (let i = 0; i < steps; i += 1) {
     const mid = (lo + hi) * 0.5;
     const ang = lastValid + span * mid;
-    if (!checkRotateCollisions(context, ang).hasViolation) {
+    if (!hasRotateCollisionFast(context, ang)) {
       lo = mid;
     } else {
       hi = mid;
@@ -1325,7 +1608,7 @@ export function resolveConstrainedRotation(context, lastValidAngleDeg, targetAng
   }
 
   const rawBest = lastValid + span * lo;
-  // Làm tròn 0.1° theo hướng rút về lastValid để không bao giờ lấn qua ranh giới khe 4.0 mm
+  // Làm tròn 0.1° theo hướng rút về lastValid để không bao giờ lấn qua ranh giới khe an toàn
   const dir = span >= 0 ? 1 : -1;
   let safeAngle = dir > 0 ? Math.floor(rawBest * 10 + 1e-7) / 10 : Math.ceil(rawBest * 10 - 1e-7) / 10;
   safeAngle = Object.is(safeAngle, -0) ? 0 : round1(safeAngle);
@@ -1335,7 +1618,7 @@ export function resolveConstrainedRotation(context, lastValidAngleDeg, targetAng
     if ((dir > 0 && tryAng < lastValid - 1e-6) || (dir < 0 && tryAng > lastValid + 1e-6)) {
       break;
     }
-    if (!checkRotateCollisions(context, tryAng).hasViolation) {
+    if (!hasRotateCollisionFast(context, tryAng)) {
       return {
         appliedAngleDeg: tryAng,
         isBlocked: true,
@@ -1354,7 +1637,7 @@ export function resolveConstrainedRotation(context, lastValidAngleDeg, targetAng
 }
 
 /**
- * Kiểm tra va chạm cứng (kèm khe hở tối thiểu minGapMm = 4.0 mm) & vượt khổ tôn trên toàn tấm.
+ * Kiểm tra va chạm cứng (kèm khe hở tối thiểu minGapMm = 2.0 mm) & vượt khổ tôn trên toàn tấm.
  */
 export function checkEditCollisions(program, options = {}) {
   if (!program || !Array.isArray(program.contours)) {
@@ -1392,17 +1675,15 @@ export function checkEditCollisions(program, options = {}) {
         ? knownRipContour.startPoint.x
         : null;
 
-  const holesByParent = new Map();
-  for (const h of validation.holes || []) {
-    const list = holesByParent.get(h.parentId) ?? [];
-    list.push(h);
-    holesByParent.set(h.parentId, list);
-  }
+  const recordMap = getCachedPartCollisionRecords(validation);
 
   const ripId = knownRipContour?.id ?? null;
-  const partRecords = (validation.parts || [])
-    .filter((p) => p.id !== ripId)
-    .map((p) => buildPartCollisionRecord(p, holesByParent));
+  const partRecords = [];
+  for (const p of validation.parts || []) {
+    if (p.id === ripId) continue;
+    const rec = recordMap.get(p.id);
+    if (rec) partRecords.push(rec);
+  }
 
   const collidingSet = new Set();
   const outOfBoundsSet = new Set();

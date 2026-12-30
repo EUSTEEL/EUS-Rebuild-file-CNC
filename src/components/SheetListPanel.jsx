@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconChevronLeft,
   IconClose,
@@ -17,7 +17,106 @@ function formatLengthMeters(mm) {
   return `${mm.toFixed(0)} mm`;
 }
 
-export function SheetListPanel({
+const SheetRowItem = memo(function SheetRowItem({
+  id,
+  name,
+  partsCount,
+  maxX,
+  camductErrorCount,
+  isSelected,
+  isRebuiltFile,
+  hasCamductErr,
+  isOverY,
+  isUnsafe,
+  isEdited,
+  isPendingAuto,
+  onSelectSheet,
+  onRemoveSheet,
+}) {
+  const cardClasses = [
+    'sheet-row-card',
+    isSelected ? 'sheet-row-card-active' : '',
+    isUnsafe ? 'sheet-row-card-unsafe' : '',
+    hasCamductErr || isOverY ? 'sheet-row-card-danger' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return (
+    <li
+      data-sheet-id={id}
+      className={cardClasses}
+      onClick={() => onSelectSheet(id)}
+    >
+      <div className="sheet-row-top">
+        <span className="sheet-row-name mono" title={name}>
+          {name}
+        </span>
+        <button
+          type="button"
+          className="btn-icon-remove sheet-row-remove"
+          title={`Xóa ${name}`}
+          aria-label={`Xóa ${name}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemoveSheet(id);
+          }}
+        >
+          <IconClose className="ui-icon-xs" />
+        </button>
+      </div>
+
+      <div className="sheet-row-bottom">
+        <div className="sheet-row-badges">
+          {isRebuiltFile ? (
+            <span
+              className="s-badge s-badge-rebuilt"
+              title="Tệp đã tối ưu, chế độ chỉ xem mô phỏng"
+            >
+              Đã tối ưu
+            </span>
+          ) : hasCamductErr ? (
+            <span className="s-badge s-badge-danger">
+              Lỗi {camductErrorCount}
+            </span>
+          ) : isOverY ? (
+            <span className="s-badge s-badge-danger">Vượt khổ Y</span>
+          ) : isPendingAuto ? (
+            <span className="s-badge s-badge-pending">Đang tối ưu</span>
+          ) : isUnsafe ? (
+            <span
+              className="s-badge s-badge-warn"
+              title="Tấm này đang tắt Cắt an toàn, cần kiểm tra va chạm đầu cắt"
+            >
+              <IconWarning className="ui-icon-xxs" />
+              <span>Tắt an toàn</span>
+            </span>
+          ) : (
+            <span className="s-status-ok">
+              <i className="s-dot-ok" aria-hidden="true" />
+              Đạt
+            </span>
+          )}
+
+          {isEdited && (
+            <span
+              className="s-badge s-badge-edited"
+              title="Bố trí hình học 2D đã được chỉnh sửa"
+            >
+              Sửa 2D
+            </span>
+          )}
+        </div>
+
+        <span className="sheet-row-metrics mono">
+          {partsCount} phôi · {formatLengthMeters(maxX)}
+        </span>
+      </div>
+    </li>
+  );
+});
+
+export const SheetListPanel = memo(function SheetListPanel({
   sheets,
   selectedId,
   sheetConfigsById,
@@ -40,7 +139,7 @@ export function SheetListPanel({
   const deferredSearch = useDeferredValue(searchQuery);
   const deferredSampleQuery = useDeferredValue(sampleQuery);
   const fileInputRef = useRef(null);
-  const itemRefs = useRef(new Map());
+  const listContainerRef = useRef(null);
   const samplePopoverRef = useRef(null);
   const sampleSearchInputRef = useRef(null);
 
@@ -53,10 +152,14 @@ export function SheetListPanel({
   }, [resetNonce]);
 
   useEffect(() => {
-    if (!selectedId) return;
-    const el = itemRefs.current.get(selectedId);
+    if (!selectedId || !listContainerRef.current) return;
+    const escapedId =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(String(selectedId))
+        : String(selectedId).replace(/"/g, '\\"');
+    const el = listContainerRef.current.querySelector(`li[data-sheet-id="${escapedId}"]`);
     if (el && typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      el.scrollIntoView({ block: 'nearest', behavior: 'auto' });
     }
   }, [selectedId]);
 
@@ -95,16 +198,15 @@ export function SheetListPanel({
     return sampleFiles.filter((name) => name.toLowerCase().includes(q));
   }, [sampleFiles, deferredSampleQuery]);
 
-  const { counts, filteredSheets, selectedPosition } = useMemo(() => {
+  // Tách selectedId khỏi useMemo lọc danh sách để chuyển tấm không phải duyệt lại 35–50 tấm
+  const { counts, filteredSheets } = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
     let warnCount = 0;
     let editedCount = 0;
     const matched = [];
-    let selectedIdx = -1;
 
     for (let i = 0; i < sheets.length; i += 1) {
       const item = sheets[i];
-      if (item.id === selectedId) selectedIdx = i + 1;
       const isRebuiltFile = Boolean(item.isRebuiltFile || item.alreadyOptimized);
       const hasCamductErr = !isRebuiltFile && item.validation.hasCamductErrors;
       const isOverY = item.validation.exceedsMaxY;
@@ -112,6 +214,7 @@ export function SheetListPanel({
       const isUnsafe = !isRebuiltFile && (cfg ? cfg.safeCutEnabled === false : false);
       const hasWarn = hasCamductErr || isOverY || isUnsafe;
       const isEdited = !isRebuiltFile && Boolean(item.hasGeometryEdits);
+      const isPendingAuto = !isRebuiltFile && cfg?.autoPilotStatus === 'pending';
 
       if (hasWarn) warnCount += 1;
       if (isEdited) editedCount += 1;
@@ -121,13 +224,17 @@ export function SheetListPanel({
       if (q && !(item.name || '').toLowerCase().includes(q)) continue;
 
       matched.push({
-        item,
+        id: item.id,
+        name: item.name,
+        partsCount: item.validation.parts.length,
+        maxX: item.validation.bounds.maxX,
+        camductErrorCount: item.validation.camductErrors.length,
         isRebuiltFile,
         hasCamductErr,
         isOverY,
         isUnsafe,
         isEdited,
-        cfg,
+        isPendingAuto,
       });
     }
 
@@ -138,37 +245,48 @@ export function SheetListPanel({
         edited: editedCount,
       },
       filteredSheets: matched,
-      selectedPosition: selectedIdx,
     };
-  }, [sheets, selectedId, sheetConfigsById, deferredSearch, filterMode]);
+  }, [sheets, sheetConfigsById, deferredSearch, filterMode]);
 
-  const handleDragOver = (e) => {
+  const selectedPosition = useMemo(() => {
+    if (!selectedId) return -1;
+    const idx = sheets.findIndex((s) => s.id === selectedId);
+    return idx >= 0 ? idx + 1 : -1;
+  }, [sheets, selectedId]);
+
+  const handleDragOver = useCallback((e) => {
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(true);
-  };
+  }, []);
 
-  const handleDragLeave = (e) => {
+  const handleDragLeave = useCallback((e) => {
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
-  };
+  }, []);
 
-  const handleDrop = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragging(false);
-    if (e.dataTransfer?.files?.length) {
-      onUploadFiles(e.dataTransfer.files);
-    }
-  };
+  const handleDrop = useCallback(
+    (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setIsDragging(false);
+      if (e.dataTransfer?.files?.length) {
+        onUploadFiles(e.dataTransfer.files);
+      }
+    },
+    [onUploadFiles],
+  );
 
-  const handleFileChange = (e) => {
-    if (e.target.files?.length) {
-      onUploadFiles(e.target.files);
-      e.target.value = '';
-    }
-  };
+  const handleFileChange = useCallback(
+    (e) => {
+      if (e.target.files?.length) {
+        onUploadFiles(e.target.files);
+        e.target.value = '';
+      }
+    },
+    [onUploadFiles],
+  );
 
   return (
     <aside
@@ -341,7 +459,7 @@ export function SheetListPanel({
         </div>
       </div>
 
-      <div className="panel-body sheet-list-scroll">
+      <div ref={listContainerRef} className="panel-body sheet-list-scroll">
         {sheets.length === 0 ? (
           <div className="empty-box-compact">
             <p className="empty-title">Chưa có tấm nào</p>
@@ -366,98 +484,25 @@ export function SheetListPanel({
           </div>
         ) : (
           <ul className="sheet-items-compact">
-            {filteredSheets.map(
-              ({ item, isRebuiltFile, hasCamductErr, isOverY, isUnsafe, isEdited, cfg }) => {
-                const isSelected = item.id === selectedId;
-                const isPendingAuto = !isRebuiltFile && cfg?.autoPilotStatus === 'pending';
-                const cardClasses = [
-                  'sheet-row-card',
-                  isSelected ? 'sheet-row-card-active' : '',
-                  isUnsafe ? 'sheet-row-card-unsafe' : '',
-                  hasCamductErr || isOverY ? 'sheet-row-card-danger' : '',
-                ]
-                  .filter(Boolean)
-                  .join(' ');
-
-                return (
-                  <li
-                    key={item.id}
-                    ref={(node) => {
-                      if (node) itemRefs.current.set(item.id, node);
-                      else itemRefs.current.delete(item.id);
-                    }}
-                    className={cardClasses}
-                    onClick={() => onSelectSheet(item.id)}
-                  >
-                    <div className="sheet-row-top">
-                      <span className="sheet-row-name mono" title={item.name}>
-                        {item.name}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn-icon-remove sheet-row-remove"
-                        title={`Xóa ${item.name}`}
-                        aria-label={`Xóa ${item.name}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onRemoveSheet(item.id);
-                        }}
-                      >
-                        <IconClose className="ui-icon-xs" />
-                      </button>
-                    </div>
-
-                    <div className="sheet-row-bottom">
-                      <div className="sheet-row-badges">
-                        {isRebuiltFile ? (
-                          <span
-                            className="s-badge s-badge-rebuilt"
-                            title="Tệp đã tối ưu, chế độ chỉ xem mô phỏng"
-                          >
-                            Đã tối ưu
-                          </span>
-                        ) : hasCamductErr ? (
-                          <span className="s-badge s-badge-danger">
-                            Lỗi {item.validation.camductErrors.length}
-                          </span>
-                        ) : isOverY ? (
-                          <span className="s-badge s-badge-danger">Vượt khổ Y</span>
-                        ) : isPendingAuto ? (
-                          <span className="s-badge s-badge-pending">Đang tối ưu</span>
-                        ) : isUnsafe ? (
-                          <span
-                            className="s-badge s-badge-warn"
-                            title="Tấm này đang tắt Cắt an toàn, cần kiểm tra va chạm đầu cắt"
-                          >
-                            <IconWarning className="ui-icon-xxs" />
-                            <span>Tắt an toàn</span>
-                          </span>
-                        ) : (
-                          <span className="s-status-ok">
-                            <i className="s-dot-ok" aria-hidden="true" />
-                            Đạt
-                          </span>
-                        )}
-
-                        {isEdited && (
-                          <span
-                            className="s-badge s-badge-edited"
-                            title="Bố trí hình học 2D đã được chỉnh sửa"
-                          >
-                            Sửa 2D
-                          </span>
-                        )}
-                      </div>
-
-                      <span className="sheet-row-metrics mono">
-                        {item.validation.parts.length} phôi ·{' '}
-                        {formatLengthMeters(item.validation.bounds.maxX)}
-                      </span>
-                    </div>
-                  </li>
-                );
-              },
-            )}
+            {filteredSheets.map((row) => (
+              <SheetRowItem
+                key={row.id}
+                id={row.id}
+                name={row.name}
+                partsCount={row.partsCount}
+                maxX={row.maxX}
+                camductErrorCount={row.camductErrorCount}
+                isSelected={row.id === selectedId}
+                isRebuiltFile={row.isRebuiltFile}
+                hasCamductErr={row.hasCamductErr}
+                isOverY={row.isOverY}
+                isUnsafe={row.isUnsafe}
+                isEdited={row.isEdited}
+                isPendingAuto={row.isPendingAuto}
+                onSelectSheet={onSelectSheet}
+                onRemoveSheet={onRemoveSheet}
+              />
+            ))}
           </ul>
         )}
       </div>
@@ -470,4 +515,4 @@ export function SheetListPanel({
       </div>
     </aside>
   );
-}
+});

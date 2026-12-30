@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { CNC_GUARDRAILS, REMNANT_MODES, getDeletableCamductStrayIds } from '../core/index.js';
 import { IconSettings, IconWarning } from './UiIcons.jsx';
 
@@ -28,7 +28,7 @@ function formatMetersOrMm(mm) {
   return `${mm.toFixed(0)} mm`;
 }
 
-export function ParametersPanel({
+export const ParametersPanel = memo(function ParametersPanel({
   sheet,
   validation,
   ripCutInfo,
@@ -67,7 +67,10 @@ export function ParametersPanel({
   const activeRow = comparison?.comparisonRows?.find((r) => r.id === selectedMode) ?? null;
   const dividerCount = validation?.dividers?.length ?? 0;
   const nestedCount = validation?.nestedParts?.length ?? 0;
-  const strayCutIds = validation && !isRebuiltSheet ? getDeletableCamductStrayIds(validation) : [];
+  const strayCutIds = useMemo(
+    () => (validation && !isRebuiltSheet ? getDeletableCamductStrayIds(validation) : []),
+    [validation, isRebuiltSheet],
+  );
   const errorCount = !isRebuiltSheet ? (validation?.camductErrors?.length ?? 0) : 0;
   const hasInspectAlert = errorCount > 0 || Boolean(validation?.exceedsMaxY);
   const activeBridgeCount = activeRow?.bridgeCount ?? 0;
@@ -692,4 +695,4 @@ export function ParametersPanel({
       )}
     </aside>
   );
-}
+});

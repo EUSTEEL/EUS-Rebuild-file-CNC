@@ -344,6 +344,23 @@ function minDistanceRectToParts(rect, partGeos) {
   return minD;
 }
 
+function isRectClearOfParts(rect, partGeos, clearanceMm) {
+  const clearSq = clearanceMm * clearanceMm;
+  for (let i = 0; i < partGeos.length; i += 1) {
+    const partGeo = partGeos[i];
+    const b = partGeo.bounds;
+    const dxBox = Math.max(0, b.minX - rect.x2, rect.x1 - b.maxX);
+    if (dxBox >= clearanceMm) continue;
+    const dyBox = Math.max(0, b.minY - rect.y2, rect.y1 - b.maxY);
+    if (dyBox >= clearanceMm) continue;
+    if (dxBox * dxBox + dyBox * dyBox >= clearSq) continue;
+    if (distanceRectToPart(rect, partGeo, clearanceMm) < clearanceMm) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function minDistancePointToParts(pt, partGeos) {
   let minD = Number.POSITIVE_INFINITY;
   for (const partGeo of partGeos) {
@@ -1261,7 +1278,7 @@ function isRectValidAgainstAll(rect, partGeos, clearanceMm, scanBounds, otherRec
   for (const other of otherRects) {
     if (rectsOverlapArea(rect, other) > 0) return false;
   }
-  return minDistanceRectToParts(rect, partGeos) >= clearanceMm;
+  return isRectClearOfParts(rect, partGeos, clearanceMm);
 }
 
 function refineRectEdges(rawRect, partGeos, clearanceMm, scanBounds, otherRects = []) {
@@ -1397,8 +1414,11 @@ export function clampRemnantRectEdge(
     CNC_GUARDRAILS.MIN_REMNANT_GAP_MM,
     Number(options.clearanceMm) || CNC_GUARDRAILS.REMNANT_DEFAULTS.CLEARANCE_MM,
   );
-  const scanBounds = resolveScanBounds(validation, options);
-  const partGeos = buildPartGeometries(validation.parts);
+  const scanBounds = options.scanBounds ?? resolveScanBounds(validation, options);
+  const partGeos =
+    Array.isArray(options.partGeos) && options.partGeos.length === (validation.parts?.length ?? 0)
+      ? options.partGeos
+      : buildPartGeometries(validation.parts);
   const otherRects = (options.otherRects || []).filter((r) => r.id !== currentRect.id);
   const minSpan = Math.max(20, Number(options.minSpanMm) || 40);
 

@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CNC_GUARDRAILS,
   DEFAULT_MIN_PART_GAP_MM,
@@ -84,6 +84,39 @@ import {
   IconWarning,
 } from './components/UiIcons.jsx';
 import './App.css';
+
+const EMPTY_ARRAY = [];
+const EMPTY_OBJ = {};
+const EMPTY_EDIT_HISTORY = { past: EMPTY_ARRAY, future: EMPTY_ARRAY };
+
+const cncOutputTextCache = new WeakMap();
+
+function getCachedSeYoungCnc(program) {
+  if (!program || typeof program !== 'object') {
+    return generateSeYoungCnc(program);
+  }
+  const cached = cncOutputTextCache.get(program);
+  if (cached !== undefined) return cached;
+  const text = generateSeYoungCnc(program);
+  cncOutputTextCache.set(program, text);
+  return text;
+}
+
+function buildValidationCacheKey(params, isRebuiltFile) {
+  return `${params.maxY}|${params.actualSheetWidthMm}|${params.edgeSeekOffsetY}|${params.overcutMm}|${params.clampYToZero ? 1 : 0}|${isRebuiltFile ? 1 : 0}`;
+}
+
+function buildAdjustedCacheKey(params) {
+  return `${params.actualSheetWidthMm}|${params.edgeSeekOffsetY}|${params.overcutMm}|${params.clampYToZero ? 1 : 0}`;
+}
+
+function buildTier1CacheKey(params, remnantMode, isRebuiltFile) {
+  return `${remnantMode}|${isRebuiltFile ? 1 : 0}|${params.maxY}|${params.actualSheetWidthMm}|${params.edgeSeekOffsetY}|${params.edgeSeekOffsetX}|${params.overcutMm}|${params.clampYToZero ? 1 : 0}|${params.clampXToZero ? 1 : 0}|${params.remnantClearanceMm}|${params.remnantMinShortMm}|${params.remnantMinLongMm}|${params.remnantMaxSegmentLengthMm}|${params.smallPartMaxXMm}|${params.smallPartBothLtMm}`;
+}
+
+function buildComparisonCacheKey(params, cfg) {
+  return `${cfg.safeCutEnabled ? 1 : 0}|${cfg.holeCutMode}|${cfg.microJointEnabled ? 1 : 0}|${cfg.bridgeCutEnabled ? 1 : 0}|${cfg.remnantMode}|${params.splitHalfMinSavingPerPierceMm}|${params.microJointMm}|${params.smallPartMaxXMm}|${params.smallPartBothLtMm}|${params.bridgeMaxDistanceMm}|${params.skeletonBridgeMaxDistanceMm}`;
+}
 
 const FIXTURE_CNC_GLOB = import.meta.glob('../tests/fixtures/cnc/*.{cnc,CNC}', {
   query: '?raw',
@@ -206,13 +239,16 @@ function runAutoPilotForSheet(
   sheetCustomStarts,
   sheetRemnantMode = REMNANT_MODES.SMART,
   sheetCustomRects = null,
+  precomputedAdj = null,
 ) {
-  const adj = adjustRipCut(sheetItem.parsed, {
-    actualSheetWidthMm: params.actualSheetWidthMm,
-    edgeSeekOffsetY: params.edgeSeekOffsetY,
-    overcutMm: params.overcutMm,
-    clampYToZero: params.clampYToZero,
-  });
+  const adj =
+    precomputedAdj ??
+    adjustRipCut(sheetItem.parsed, {
+      actualSheetWidthMm: params.actualSheetWidthMm,
+      edgeSeekOffsetY: params.edgeSeekOffsetY,
+      overcutMm: params.overcutMm,
+      clampYToZero: params.clampYToZero,
+    });
 
   const res = autoPilotOptimizeSheet(adj.program, {
     unsafeMinExtraGainPct: params.autoPilotUnsafeMinGainPct,
@@ -255,10 +291,10 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
     customRemnantRectsBySheet,
   } = ctx;
 
-  const originalCnc = generateSeYoungCnc(sheetItem.originalParsed ?? sheetItem.parsed);
-  const sheetMicroJointOverrides = microJointOverridesBySheet?.[sheetItem.id] ?? {};
-  const sheetBridgeCutOverrides = bridgeCutOverridesBySheet?.[sheetItem.id] ?? {};
-  const sheetCustomStarts = customStartPointsBySheet?.[sheetItem.id] ?? {};
+  const originalCnc = getCachedSeYoungCnc(sheetItem.originalParsed ?? sheetItem.parsed);
+  const sheetMicroJointOverrides = microJointOverridesBySheet?.[sheetItem.id] ?? EMPTY_OBJ;
+  const sheetBridgeCutOverrides = bridgeCutOverridesBySheet?.[sheetItem.id] ?? EMPTY_OBJ;
+  const sheetCustomStarts = customStartPointsBySheet?.[sheetItem.id] ?? EMPTY_OBJ;
   const sheetCustomRects = customRemnantRectsBySheet?.[sheetItem.id] ?? null;
 
   let sheetCfg =
@@ -364,7 +400,7 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
     }
   }
 
-  const outputCnc = generateSeYoungCnc(finalProgram);
+  const outputCnc = getCachedSeYoungCnc(finalProgram);
   return {
     finalProgram,
     outputCnc,
@@ -411,6 +447,7 @@ export function App() {
   const [isEdit2DMode, setIsEdit2DMode] = useState(false);
   const [edit2DDraft, setEdit2DDraft] = useState(null);
   const [showDraftRemnantRef, setShowDraftRemnantRef] = useState(true);
+  const [asyncDraftRemnant, setAsyncDraftRemnant] = useState({ program: null, plan: null });
   const [pendingEditExitAction, setPendingEditExitAction] = useState(null);
   const [autoShiftRipCut, setAutoShiftRipCut] = useState(true);
   const [selectedEditCount, setSelectedEditCount] = useState(0);
@@ -447,6 +484,9 @@ export function App() {
   const deferredDirSubdirQuery = useDeferredValue(dirSubdirQuery);
   const headerInputRef = useRef(null);
   const dirMenuRef = useRef(null);
+  // Bộ đệm kết quả đã tính theo từng tấm (validation, adjusted, tier1, comparison, originalExport)
+  const sheetCacheRef = useRef(new Map());
+  const latestHandlersRef = useRef(null);
   const supportsDirectoryAccess = isDirectoryAccessSupported();
 
   const needsDirectoryReconnect =
@@ -568,13 +608,17 @@ export function App() {
         parsed,
         isRebuiltFile,
         alreadyOptimized,
+        validation: val,
         initialConfig: createInitialSheetConfig(params, val, { alreadyOptimized }),
       };
     });
 
     if (replaceAll) {
-      setRawSheets(
-        prepared.map((item) => ({
+      sheetCacheRef.current.clear();
+      const nextRaw = [];
+      const nextConfigs = {};
+      for (const item of prepared) {
+        const entry = {
           id: item.id,
           name: item.name,
           rawText: item.rawText,
@@ -582,12 +626,21 @@ export function App() {
           parsed: item.parsed,
           isRebuiltFile: item.isRebuiltFile,
           alreadyOptimized: item.alreadyOptimized,
-        })),
-      );
-      const nextConfigs = {};
-      for (const item of prepared) {
+        };
+        nextRaw.push(entry);
         nextConfigs[item.id] = item.initialConfig;
+        sheetCacheRef.current.set(item.id, {
+          valParsed: item.parsed,
+          valOrigParsed: item.originalParsed,
+          valKey: buildValidationCacheKey(params, Boolean(item.isRebuiltFile)),
+          sheetWithValidation: {
+            ...entry,
+            hasGeometryEdits: false,
+            validation: item.validation,
+          },
+        });
       }
+      setRawSheets(nextRaw);
       setSheetConfigsById(nextConfigs);
       setMicroJointOverridesBySheet({});
       setBridgeCutOverridesBySheet({});
@@ -605,6 +658,28 @@ export function App() {
     const overwrittenIds = prepared
       .filter((item) => existingMap.has((item.name || '').trim().toLowerCase()))
       .map((item) => item.id);
+
+    for (const item of prepared) {
+      const entry = {
+        id: item.id,
+        name: item.name,
+        rawText: item.rawText,
+        originalParsed: item.originalParsed,
+        parsed: item.parsed,
+        isRebuiltFile: item.isRebuiltFile,
+        alreadyOptimized: item.alreadyOptimized,
+      };
+      sheetCacheRef.current.set(item.id, {
+        valParsed: item.parsed,
+        valOrigParsed: item.originalParsed,
+        valKey: buildValidationCacheKey(params, Boolean(item.isRebuiltFile)),
+        sheetWithValidation: {
+          ...entry,
+          hasGeometryEdits: false,
+          validation: item.validation,
+        },
+      });
+    }
 
     setRawSheets((prev) => {
       const next = [...prev];
@@ -848,6 +923,7 @@ export function App() {
     setSkippedRebuiltCount(result.skippedRebuiltCount || 0);
 
     if (result.files.length === 0) {
+      sheetCacheRef.current.clear();
       setRawSheets([]);
       setSelectedId(null);
       setSheetConfigsById({});
@@ -1012,6 +1088,7 @@ export function App() {
   };
 
   const handleRemoveSheet = (id) => {
+    sheetCacheRef.current.delete(id);
     const remaining = rawSheets.filter((s) => s.id !== id);
     setRawSheets(remaining);
     if (selectedId === id) {
@@ -1083,29 +1160,53 @@ export function App() {
     }
   };
 
-  const sheetsWithValidation = useMemo(
-    () =>
-      rawSheets.map((s) => ({
+  const sheetsWithValidation = useMemo(() => {
+    const cache = sheetCacheRef.current;
+    return rawSheets.map((s) => {
+      const isRebuiltFile = Boolean(s.isRebuiltFile);
+      const valKey = buildValidationCacheKey(params, isRebuiltFile);
+      let bucket = cache.get(s.id);
+      if (
+        bucket &&
+        bucket.valParsed === s.parsed &&
+        bucket.valOrigParsed === s.originalParsed &&
+        bucket.valKey === valKey &&
+        bucket.sheetWithValidation &&
+        bucket.sheetWithValidation.name === s.name &&
+        bucket.sheetWithValidation.isRebuiltFile === s.isRebuiltFile &&
+        bucket.sheetWithValidation.alreadyOptimized === s.alreadyOptimized
+      ) {
+        return bucket.sheetWithValidation;
+      }
+      const nextSheet = {
         ...s,
         hasGeometryEdits: hasProgramGeometryChanged(s.originalParsed, s.parsed),
         validation: validateSheet(
           s.parsed,
-          buildSheetValidationOptions(params, {
-            isRebuiltFile: Boolean(s.isRebuiltFile),
-          }),
+          buildSheetValidationOptions(params, { isRebuiltFile }),
         ),
-      })),
-    [
-      rawSheets,
-      params.maxY,
-      params.actualSheetWidthMm,
-      params.edgeSeekOffsetY,
-      params.overcutMm,
-      params.clampYToZero,
-    ],
-  );
+      };
+      if (!bucket) {
+        bucket = {};
+        cache.set(s.id, bucket);
+      }
+      bucket.valParsed = s.parsed;
+      bucket.valOrigParsed = s.originalParsed;
+      bucket.valKey = valKey;
+      bucket.sheetWithValidation = nextSheet;
+      return nextSheet;
+    });
+  }, [
+    rawSheets,
+    params.maxY,
+    params.actualSheetWidthMm,
+    params.edgeSeekOffsetY,
+    params.overcutMm,
+    params.clampYToZero,
+  ]);
 
   // Hàng đợi Auto-Pilot cuốn chiếu không chặn giao diện (ưu tiên tấm đang chọn trước)
+  // Đồng thời làm ấm sẵn bộ đệm adjusted/tier1/comparison theo từng tấm để chuyển tấm tức thì (< 30 ms)
   useEffect(() => {
     if (!sheetsWithValidation.length) return undefined;
 
@@ -1119,16 +1220,122 @@ export function App() {
       );
     if (!nextPending) return undefined;
 
+    const delayMs = selectedPending ? 0 : 16;
     const timer = window.setTimeout(() => {
       const pendingCfg = sheetConfigsById[nextPending.id];
+      const sheetMjOverrides = microJointOverridesBySheet[nextPending.id] ?? EMPTY_OBJ;
+      const sheetBrOverrides = bridgeCutOverridesBySheet[nextPending.id] ?? EMPTY_OBJ;
+      const sheetCustomStarts = customStartPointsBySheet[nextPending.id] ?? EMPTY_OBJ;
+      const sheetRemnantMode = pendingCfg?.remnantMode ?? params.remnantMode;
+      const sheetCustomRects = customRemnantRectsBySheet[nextPending.id] ?? null;
+
+      const cache = sheetCacheRef.current;
+      let bucket = cache.get(nextPending.id);
+      if (!bucket) {
+        bucket = {};
+        cache.set(nextPending.id, bucket);
+      }
+
+      const adjKey = buildAdjustedCacheKey(params);
+      let adj;
+      if (bucket.adjParsed === nextPending.parsed && bucket.adjKey === adjKey && bucket.adjusted) {
+        adj = bucket.adjusted;
+      } else {
+        adj = adjustRipCut(nextPending.parsed, {
+          actualSheetWidthMm: params.actualSheetWidthMm,
+          edgeSeekOffsetY: params.edgeSeekOffsetY,
+          overcutMm: params.overcutMm,
+          clampYToZero: params.clampYToZero,
+        });
+        bucket.adjParsed = nextPending.parsed;
+        bucket.adjKey = adjKey;
+        bucket.adjusted = adj;
+      }
+
       const resolved = runAutoPilotForSheet(
         nextPending,
         params,
-        microJointOverridesBySheet[nextPending.id] ?? {},
-        customStartPointsBySheet[nextPending.id] ?? {},
-        pendingCfg?.remnantMode ?? params.remnantMode,
-        customRemnantRectsBySheet[nextPending.id] ?? null,
+        sheetMjOverrides,
+        sheetCustomStarts,
+        sheetRemnantMode,
+        sheetCustomRects,
+        adj,
       );
+
+      // Lưu sẵn Tầng 1 + kết quả compareCuttingModes cho cấu hình vừa chốt để khi chuyển sang tấm này đạt < 30 ms
+      if (!nextPending.isRebuiltFile) {
+        const tier1Key = buildTier1CacheKey(params, sheetRemnantMode, false);
+        let tier1;
+        if (
+          bucket.tier1Program === adj.program &&
+          bucket.tier1CustomRects === sheetCustomRects &&
+          bucket.tier1Key === tier1Key &&
+          bucket.tier1 !== undefined
+        ) {
+          tier1 = bucket.tier1;
+        } else {
+          tier1 = computeTier1RemnantPlan(
+            adj.program,
+            buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects),
+          );
+          bucket.tier1Program = adj.program;
+          bucket.tier1CustomRects = sheetCustomRects;
+          bucket.tier1Key = tier1Key;
+          bucket.tier1 = tier1;
+        }
+
+        const finalCfgForCmp = {
+          safeCutEnabled: resolved.safeCutEnabled,
+          holeCutMode: resolved.holeCutMode,
+          microJointEnabled: resolved.microJointEnabled,
+          bridgeCutEnabled: resolved.bridgeCutEnabled,
+          remnantMode: sheetRemnantMode,
+        };
+        const cmpKey = buildComparisonCacheKey(params, finalCfgForCmp);
+        if (
+          !(
+            bucket.cmpProgram === adj.program &&
+            bucket.cmpTier1 === tier1 &&
+            bucket.cmpKey === cmpKey &&
+            bucket.cmpMj === sheetMjOverrides &&
+            bucket.cmpBr === sheetBrOverrides &&
+            bucket.cmpStarts === sheetCustomStarts &&
+            bucket.cmpCustomRects === sheetCustomRects &&
+            bucket.comparison
+          )
+        ) {
+          const cmp = compareCuttingModes(adj.program, {
+            safeCutEnabled: finalCfgForCmp.safeCutEnabled,
+            holeCutMode: finalCfgForCmp.holeCutMode,
+            splitHalfMinSavingPerPierceMm: params.splitHalfMinSavingPerPierceMm,
+            microJointEnabled: finalCfgForCmp.microJointEnabled,
+            microJointMm: params.microJointMm,
+            smallPartMaxXMm: params.smallPartMaxXMm,
+            smallPartBothMaxMm: params.smallPartBothLtMm,
+            microJointOverrides: sheetMjOverrides,
+            bridgeCutEnabled: finalCfgForCmp.bridgeCutEnabled,
+            bridgeCutOverrides: sheetBrOverrides,
+            bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
+            skeletonBridgeMaxDistanceMm: params.skeletonBridgeMaxDistanceMm,
+            customStartPoints: sheetCustomStarts,
+            tier1Plan: tier1,
+            ...buildPathRemnantParams(params, sheetRemnantMode, sheetCustomRects),
+          });
+          bucket.cmpProgram = adj.program;
+          bucket.cmpTier1 = tier1;
+          bucket.cmpKey = cmpKey;
+          bucket.cmpMj = sheetMjOverrides;
+          bucket.cmpBr = sheetBrOverrides;
+          bucket.cmpStarts = sheetCustomStarts;
+          bucket.cmpCustomRects = sheetCustomRects;
+          bucket.comparison = cmp;
+          getCachedSeYoungCnc(nextPending.originalParsed ?? nextPending.parsed);
+          if (cmp?.optimized?.program) {
+            getCachedSeYoungCnc(cmp.optimized.program);
+          }
+        }
+      }
+
       setSheetConfigsById((prev) => {
         const cur = prev[nextPending.id];
         if (!cur || cur.autoPilotStatus !== 'pending') return prev;
@@ -1140,7 +1347,7 @@ export function App() {
           },
         };
       });
-    }, 0);
+    }, delayMs);
 
     return () => window.clearTimeout(timer);
   }, [
@@ -1149,6 +1356,7 @@ export function App() {
     sheetConfigsById,
     params,
     microJointOverridesBySheet,
+    bridgeCutOverridesBySheet,
     customStartPointsBySheet,
     customRemnantRectsBySheet,
   ]);
@@ -1264,17 +1472,17 @@ export function App() {
   }, [selectedSheet, sheetConfigsById, params]);
 
   const currentSheetOverrides = useMemo(
-    () => (selectedSheet ? microJointOverridesBySheet[selectedSheet.id] ?? {} : {}),
+    () => (selectedSheet ? microJointOverridesBySheet[selectedSheet.id] ?? EMPTY_OBJ : EMPTY_OBJ),
     [selectedSheet, microJointOverridesBySheet],
   );
 
   const currentBridgeOverrides = useMemo(
-    () => (selectedSheet ? bridgeCutOverridesBySheet[selectedSheet.id] ?? {} : {}),
+    () => (selectedSheet ? bridgeCutOverridesBySheet[selectedSheet.id] ?? EMPTY_OBJ : EMPTY_OBJ),
     [selectedSheet, bridgeCutOverridesBySheet],
   );
 
   const currentCustomStarts = useMemo(
-    () => (selectedSheet ? customStartPointsBySheet[selectedSheet.id] ?? {} : {}),
+    () => (selectedSheet ? customStartPointsBySheet[selectedSheet.id] ?? EMPTY_OBJ : EMPTY_OBJ),
     [selectedSheet, customStartPointsBySheet],
   );
 
@@ -1284,18 +1492,32 @@ export function App() {
   );
 
   const currentEditHistory = useMemo(
-    () => (selectedSheet ? editHistoryBySheet[selectedSheet.id] ?? { past: [], future: [] } : { past: [], future: [] }),
+    () => (selectedSheet ? editHistoryBySheet[selectedSheet.id] ?? EMPTY_EDIT_HISTORY : EMPTY_EDIT_HISTORY),
     [selectedSheet, editHistoryBySheet],
   );
 
   const adjustedResult = useMemo(() => {
     if (!selectedSheet) return null;
-    return adjustRipCut(selectedSheet.parsed, {
+    const cache = sheetCacheRef.current;
+    let bucket = cache.get(selectedSheet.id);
+    const adjKey = buildAdjustedCacheKey(params);
+    if (bucket && bucket.adjParsed === selectedSheet.parsed && bucket.adjKey === adjKey && bucket.adjusted) {
+      return bucket.adjusted;
+    }
+    const res = adjustRipCut(selectedSheet.parsed, {
       actualSheetWidthMm: params.actualSheetWidthMm,
       edgeSeekOffsetY: params.edgeSeekOffsetY,
       overcutMm: params.overcutMm,
       clampYToZero: params.clampYToZero,
     });
+    if (!bucket) {
+      bucket = {};
+      cache.set(selectedSheet.id, bucket);
+    }
+    bucket.adjParsed = selectedSheet.parsed;
+    bucket.adjKey = adjKey;
+    bucket.adjusted = res;
+    return res;
   }, [
     selectedSheet,
     params.actualSheetWidthMm,
@@ -1328,24 +1550,55 @@ export function App() {
     });
   }, [selectedSheet, activeConfig.bridgeCutEnabled, currentBridgeOverrides]);
 
-  // Tính Tầng 1 Tôn thừa duy nhất 1 lần khi tấm / tham số tôn thừa đổi (cache theo pocket.id cho mọi tổ hợp)
+  // Tính Tầng 1 Tôn thừa duy nhất 1 lần theo từng tấm & lưu đệm trong sheetCacheRef để chuyển tấm tức thì
   const tier1RemnantPlan = useMemo(() => {
-    if (!adjustedResult || selectedSheet?.isRebuiltFile) return null;
-    return computeTier1RemnantPlan(
+    if (!adjustedResult || !selectedSheet || selectedSheet.isRebuiltFile) return null;
+    const cache = sheetCacheRef.current;
+    let bucket = cache.get(selectedSheet.id);
+    const tier1Key = buildTier1CacheKey(params, activeConfig.remnantMode, false);
+    if (
+      bucket &&
+      bucket.tier1Program === adjustedResult.program &&
+      bucket.tier1CustomRects === currentCustomRemnantRects &&
+      bucket.tier1Key === tier1Key &&
+      bucket.tier1 !== undefined
+    ) {
+      return bucket.tier1;
+    }
+    const plan = computeTier1RemnantPlan(
       adjustedResult.program,
       buildRemnantOptions(params, activeConfig.remnantMode, currentCustomRemnantRects),
     );
+    if (!bucket) {
+      bucket = {};
+      cache.set(selectedSheet.id, bucket);
+    }
+    bucket.tier1Program = adjustedResult.program;
+    bucket.tier1CustomRects = currentCustomRemnantRects;
+    bucket.tier1Key = tier1Key;
+    bucket.tier1 = plan;
+    return plan;
   }, [
     adjustedResult,
-    selectedSheet?.isRebuiltFile,
+    selectedSheet,
     activeConfig.remnantMode,
     params,
     currentCustomRemnantRects,
   ]);
 
   const comparison = useMemo(() => {
-    if (!adjustedResult) return null;
-    if (selectedSheet?.isRebuiltFile) {
+    if (!adjustedResult || !selectedSheet) return null;
+    const cache = sheetCacheRef.current;
+    let bucket = cache.get(selectedSheet.id);
+    if (!bucket) {
+      bucket = {};
+      cache.set(selectedSheet.id, bucket);
+    }
+
+    if (selectedSheet.isRebuiltFile) {
+      if (bucket.rebuiltCmpParsed === selectedSheet.parsed && bucket.rebuiltComparison) {
+        return bucket.rebuiltComparison;
+      }
       const rebuiltMetrics = computeProgramMetrics(selectedSheet.parsed);
       const originalPlan = {
         program: selectedSheet.parsed,
@@ -1354,12 +1607,12 @@ export function App() {
         baseMetrics: rebuiltMetrics,
         fullMetrics: rebuiltMetrics,
         remnantTravelMetrics: null,
-        microJoints: [],
-        bridges: [],
+        microJoints: EMPTY_ARRAY,
+        bridges: EMPTY_ARRAY,
         remnantPlan: null,
-        activeMicroJointPartIds: [],
+        activeMicroJointPartIds: EMPTY_ARRAY,
       };
-      return {
+      const res = {
         original: originalPlan,
         optimized: originalPlan,
         modes: { [OPTIMIZE_MODES.OPTIMAL]: originalPlan },
@@ -1379,8 +1632,26 @@ export function App() {
         ],
         remnantPlan: null,
       };
+      bucket.rebuiltCmpParsed = selectedSheet.parsed;
+      bucket.rebuiltComparison = res;
+      return res;
     }
-    return compareCuttingModes(adjustedResult.program, {
+
+    const cmpKey = buildComparisonCacheKey(params, activeConfig);
+    if (
+      bucket.cmpProgram === adjustedResult.program &&
+      bucket.cmpTier1 === tier1RemnantPlan &&
+      bucket.cmpKey === cmpKey &&
+      bucket.cmpMj === currentSheetOverrides &&
+      bucket.cmpBr === currentBridgeOverrides &&
+      bucket.cmpStarts === currentCustomStarts &&
+      bucket.cmpCustomRects === currentCustomRemnantRects &&
+      bucket.comparison
+    ) {
+      return bucket.comparison;
+    }
+
+    const res = compareCuttingModes(adjustedResult.program, {
       safeCutEnabled: activeConfig.safeCutEnabled,
       holeCutMode: activeConfig.holeCutMode,
       splitHalfMinSavingPerPierceMm: params.splitHalfMinSavingPerPierceMm,
@@ -1397,6 +1668,15 @@ export function App() {
       tier1Plan: tier1RemnantPlan,
       ...buildPathRemnantParams(params, activeConfig.remnantMode, currentCustomRemnantRects),
     });
+    bucket.cmpProgram = adjustedResult.program;
+    bucket.cmpTier1 = tier1RemnantPlan;
+    bucket.cmpKey = cmpKey;
+    bucket.cmpMj = currentSheetOverrides;
+    bucket.cmpBr = currentBridgeOverrides;
+    bucket.cmpStarts = currentCustomStarts;
+    bucket.cmpCustomRects = currentCustomRemnantRects;
+    bucket.comparison = res;
+    return res;
   }, [
     adjustedResult,
     selectedSheet,
@@ -1432,7 +1712,7 @@ export function App() {
     [selectedSheet?.isRebuiltFile, activePlan, comparison],
   );
 
-  // Dữ liệu bản nháp 60 FPS cho chế độ Chỉnh sửa 2D (tự tính lại lớp tham chiếu Tôn thừa & Xẻ khung chữ L sau mỗi lần thả chuột/xoay/xóa)
+  // Dữ liệu bản nháp 60 FPS cho chế độ Chỉnh sửa 2D
   const draftValidation = useMemo(() => {
     if (!isDraftActive || !edit2DDraft?.parsed) return null;
     return validateSheet(edit2DDraft.parsed, buildSheetValidationOptions(params));
@@ -1463,16 +1743,66 @@ export function App() {
     params.clampYToZero,
   ]);
 
-  const draftRemnantPlan = useMemo(() => {
-    if (!isDraftActive || !showDraftRemnantRef || !draftAdjustedResult) return null;
-    if (activeConfig.remnantMode === REMNANT_MODES.OFF) return null;
-    if (!hasUnsavedEdit2DChanges && effectiveRemnantPlan) {
-      return effectiveRemnantPlan;
+  // Tính bất đồng bộ (rAF + debounce 120 ms) lớp tham chiếu Tôn thừa & Xẻ khung sau khi thả chuột
+  // để không đóng băng luồng chính lúc đang chỉnh sửa 2D liên tục
+  useEffect(() => {
+    if (
+      !isDraftActive ||
+      !showDraftRemnantRef ||
+      !draftAdjustedResult ||
+      activeConfig.remnantMode === REMNANT_MODES.OFF
+    ) {
+      setAsyncDraftRemnant((prev) => (prev.plan === null && prev.program === null ? prev : { program: null, plan: null }));
+      return undefined;
     }
-    return computeRemnantPlan(
-      draftAdjustedResult.program,
-      buildRemnantOptions(params, activeConfig.remnantMode, null),
-    );
+
+    if (!hasUnsavedEdit2DChanges && effectiveRemnantPlan) {
+      setAsyncDraftRemnant((prev) =>
+        prev.program === draftAdjustedResult.program && prev.plan === effectiveRemnantPlan
+          ? prev
+          : { program: draftAdjustedResult.program, plan: effectiveRemnantPlan },
+      );
+      return undefined;
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+    let timerId = 0;
+    let idleId = 0;
+    const targetProgram = draftAdjustedResult.program;
+    const targetRemnantMode = activeConfig.remnantMode;
+
+    const runCompute = () => {
+      if (cancelled) return;
+      const computed = computeRemnantPlan(
+        targetProgram,
+        buildRemnantOptions(params, targetRemnantMode, null),
+      );
+      if (!cancelled) {
+        setAsyncDraftRemnant({ program: targetProgram, plan: computed });
+      }
+    };
+
+    rafId = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        if (typeof window.requestIdleCallback === 'function') {
+          idleId = window.requestIdleCallback(runCompute, { timeout: 180 });
+        } else {
+          runCompute();
+        }
+      }, 120);
+    });
+
+    return () => {
+      cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (timerId) window.clearTimeout(timerId);
+      if (idleId && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId);
+      }
+    };
   }, [
     isDraftActive,
     showDraftRemnantRef,
@@ -1481,6 +1811,23 @@ export function App() {
     hasUnsavedEdit2DChanges,
     effectiveRemnantPlan,
     params,
+  ]);
+
+  const draftRemnantPlan = useMemo(() => {
+    if (!isDraftActive || !showDraftRemnantRef || !draftAdjustedResult) return null;
+    if (activeConfig.remnantMode === REMNANT_MODES.OFF) return null;
+    if (!hasUnsavedEdit2DChanges && effectiveRemnantPlan) {
+      return effectiveRemnantPlan;
+    }
+    return asyncDraftRemnant.plan;
+  }, [
+    isDraftActive,
+    showDraftRemnantRef,
+    draftAdjustedResult,
+    activeConfig.remnantMode,
+    hasUnsavedEdit2DChanges,
+    effectiveRemnantPlan,
+    asyncDraftRemnant.plan,
   ]);
 
   const canvasSheet = useMemo(() => {
@@ -1564,23 +1911,136 @@ export function App() {
     ],
   );
 
+  // Tái sử dụng kết quả đã tính trong comparison & adjustedResult (tuyệt đối không chạy trùng optimizeCuttingPath khi đổi tấm)
   const selectedExportState = useMemo(() => {
-    if (!selectedSheet) return null;
-    return resolveSheetExportState(selectedSheet, exportCtx);
-  }, [selectedSheet, exportCtx]);
+    if (!selectedSheet || !adjustedResult || !comparison) return null;
+    const originalCnc = getCachedSeYoungCnc(selectedSheet.originalParsed ?? selectedSheet.parsed);
+    if (selectedSheet.isRebuiltFile) {
+      return {
+        finalProgram: selectedSheet.parsed,
+        outputCnc: originalCnc,
+        hasChanges: false,
+        resolvedConfig: activeConfig,
+      };
+    }
+
+    const sheetMode = activeConfig.selectedMode ?? OPTIMIZE_MODES.OPTIMAL;
+    const sheetRemnantMode = activeConfig.remnantMode ?? params.remnantMode;
+
+    if (sheetMode === OPTIMIZE_MODES.OPTIMAL) {
+      const finalProgram = comparison.optimized.program;
+      const outputCnc = getCachedSeYoungCnc(finalProgram);
+      return {
+        finalProgram,
+        outputCnc,
+        hasChanges: outputCnc !== originalCnc,
+        resolvedConfig: activeConfig,
+      };
+    }
+
+    const ripDiffersFromOriginal = Boolean(
+      adjustedResult.ripCutInfo &&
+        (Math.abs(adjustedResult.ripCutInfo.adjustedStartY - adjustedResult.ripCutInfo.originalStartY) > 0.05 ||
+          Math.abs(adjustedResult.ripCutInfo.adjustedEndY - adjustedResult.ripCutInfo.originalEndY) > 0.05),
+    );
+
+    if (sheetRemnantMode === REMNANT_MODES.OFF) {
+      const finalProgram =
+        hasManualRipCutEdit && ripDiffersFromOriginal
+          ? adjustedResult.program
+          : selectedSheet.parsed;
+      const outputCnc = getCachedSeYoungCnc(finalProgram);
+      return {
+        finalProgram,
+        outputCnc,
+        hasChanges: outputCnc !== originalCnc,
+        resolvedConfig: activeConfig,
+      };
+    }
+
+    // Nhánh Tệp gốc + có Tôn thừa: lưu đệm riêng theo sheet để chuyển tấm không tính lại
+    const cache = sheetCacheRef.current;
+    let bucket = cache.get(selectedSheet.id);
+    if (!bucket) {
+      bucket = {};
+      cache.set(selectedSheet.id, bucket);
+    }
+    const origRemKey = `${sheetRemnantMode}|${hasManualRipCutEdit ? 1 : 0}|${params.maxY}`;
+    if (
+      bucket.origExpProgram === adjustedResult.program &&
+      bucket.origExpRemnant === comparison.original?.remnantPlan &&
+      bucket.origExpKey === origRemKey &&
+      bucket.origExpState
+    ) {
+      return bucket.origExpState;
+    }
+
+    const sheetRemnantPlan =
+      comparison.original?.remnantPlan ??
+      computeRemnantPlan(
+        adjustedResult.program,
+        buildRemnantOptions(params, sheetRemnantMode, currentCustomRemnantRects),
+      );
+    let finalProgram = adjustedResult.program;
+    if (sheetRemnantPlan?.cutContours?.length > 0) {
+      const val = validateSheet(adjustedResult.program, buildSheetValidationOptions(params));
+      const body = val.classifiedContours
+        .filter((c) => c.role !== 'rip_cut')
+        .map((c) => ({
+          ...c.contour,
+          partId: c.id,
+          partMinX: c.bounds.minX,
+          role: c.role,
+        }));
+      const scheduled = scheduleSynchronizedCycle(
+        body,
+        val.ripCut,
+        sheetRemnantPlan,
+        params.maxY,
+      ).map((c, idx) => ({ ...c, id: idx + 1 }));
+      finalProgram = { ...adjustedResult.program, contours: scheduled };
+    }
+    const outputCnc = getCachedSeYoungCnc(finalProgram);
+    const state = {
+      finalProgram,
+      outputCnc,
+      hasChanges: outputCnc !== originalCnc,
+      resolvedConfig: activeConfig,
+    };
+    bucket.origExpProgram = adjustedResult.program;
+    bucket.origExpRemnant = comparison.original?.remnantPlan;
+    bucket.origExpKey = origRemKey;
+    bucket.origExpState = state;
+    return state;
+  }, [
+    selectedSheet,
+    adjustedResult,
+    comparison,
+    activeConfig,
+    hasManualRipCutEdit,
+    params,
+    currentCustomRemnantRects,
+  ]);
 
   const canDownloadSingle = Boolean(selectedExportState?.hasChanges);
 
-  const canDownloadBatch = useMemo(
-    () =>
-      computeCanDownloadBatch(
-        sheetsWithValidation,
-        selectedSheet,
-        selectedExportState,
-        exportCtx,
-      ),
-    [sheetsWithValidation, selectedSheet, selectedExportState, exportCtx],
-  );
+  const canDownloadBatch = useMemo(() => {
+    if (!sheetsWithValidation?.length) return false;
+    if (selectedExportState?.hasChanges) return true;
+    for (const s of sheetsWithValidation) {
+      if (s.id === selectedSheet?.id) continue;
+      if (s.isRebuiltFile) continue;
+      const cfg = sheetConfigsById?.[s.id];
+      const mode = cfg?.selectedMode ?? OPTIMIZE_MODES.OPTIMAL;
+      if (mode === OPTIMIZE_MODES.OPTIMAL) return true;
+    }
+    return computeCanDownloadBatch(
+      sheetsWithValidation,
+      selectedSheet,
+      selectedExportState,
+      exportCtx,
+    );
+  }, [sheetsWithValidation, selectedSheet, selectedExportState, sheetConfigsById, exportCtx]);
 
   const handleUpdateActiveSheetConfig = (patch) => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
@@ -1764,6 +2224,7 @@ export function App() {
   };
 
   const executeClearAllSheets = () => {
+    sheetCacheRef.current.clear();
     setRawSheets([]);
     setSelectedId(null);
     setSheetConfigsById({});
@@ -1816,12 +2277,14 @@ export function App() {
     const subtreeIds = collectSubtreeContourIds(workingValidation, selectedIds);
     if (subtreeIds.size === 0) return;
 
-    const collisionCtx = buildCollisionContext(workingValidation, subtreeIds, {
-      maxY: params.maxY,
-      maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
-      minGapMm: DEFAULT_MIN_PART_GAP_MM,
-      autoShiftRipCut,
-    });
+    const collisionCtx =
+      options.collisionContext ??
+      buildCollisionContext(workingValidation, subtreeIds, {
+        maxY: params.maxY,
+        maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+        minGapMm: DEFAULT_MIN_PART_GAP_MM,
+        autoShiftRipCut,
+      });
 
     let effDx = dx;
     let effDy = dy;
@@ -1900,13 +2363,15 @@ export function App() {
     if (subtreeIds.size === 0) return;
 
     const pivot = options.pivot ?? computeSelectionPivot(workingParsed, subtreeIds);
-    const collisionCtx = buildCollisionContext(workingValidation, subtreeIds, {
-      maxY: params.maxY,
-      maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
-      minGapMm: DEFAULT_MIN_PART_GAP_MM,
-      autoShiftRipCut,
-      pivot,
-    });
+    const collisionCtx =
+      options.collisionContext ??
+      buildCollisionContext(workingValidation, subtreeIds, {
+        maxY: params.maxY,
+        maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+        minGapMm: DEFAULT_MIN_PART_GAP_MM,
+        autoShiftRipCut,
+        pivot,
+      });
 
     const rotCheck = checkRotateCollisions(collisionCtx, angleDeg, pivot);
     if (rotCheck.hasViolation) {
@@ -2148,18 +2613,24 @@ export function App() {
       const key = e.key.toLowerCase();
       if (key === 'z' && !e.shiftKey) {
         e.preventDefault();
-        handleUndoGeometry();
+        latestHandlersRef.current?.handleUndoGeometry();
       } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
         e.preventDefault();
-        handleRedoGeometry();
+        latestHandlersRef.current?.handleRedoGeometry();
       } else if (key === 's') {
         e.preventDefault();
-        handleSaveEdit2DDraft();
+        latestHandlersRef.current?.handleSaveEdit2DDraft();
       }
     };
     window.addEventListener('keydown', onUndoRedoKey);
     return () => window.removeEventListener('keydown', onUndoRedoKey);
-  });
+  }, [
+    isEdit2DMode,
+    selectedSheet,
+    isSettingsOpen,
+    confirmOverwriteOpen,
+    pendingEditExitAction,
+  ]);
 
   const handleTogglePartMicroJoint = (partId) => {
     if (!selectedSheet || selectedSheet.isRebuiltFile) return;
@@ -2535,6 +3006,73 @@ export function App() {
     if (selectedSheetIndex === -1 || selectedSheetIndex >= sheetsWithValidation.length - 1) return;
     handleSelectSheetSafe(sheetsWithValidation[selectedSheetIndex + 1].id);
   };
+
+  // Đồng bộ bảng handler mới nhất vào ref để giữ tham chiếu callback ổn định 100% cho các panel đã React.memo
+  latestHandlersRef.current = {
+    handleSelectSheetSafe,
+    handleRemoveSheet,
+    handleRequestClearAllSheets,
+    handleUploadFiles,
+    handleLoadSample,
+    handleSelectPrevSheet,
+    handleSelectNextSheet,
+    handleToggleEdit2DMode,
+    handleSaveEdit2DDraft,
+    handleTranslateSelection,
+    handleRotateSelection,
+    handleDeleteSelection,
+    handleDeleteAllStrayCuts,
+    handleUpdateRipCutX,
+    handleUndoGeometry,
+    handleRedoGeometry,
+    handleResetGeometryToOriginal,
+    handleTogglePartMicroJoint,
+    handleBatchSetMicroJoint,
+    handleTogglePartBridgeCut,
+    handleBatchSetBridgeCut,
+    handleSetPartStartPoint,
+    handleClearPartStartPoint,
+    handleUpdateCustomRemnantRects,
+    handleUpdateActiveSheetConfig,
+    handleSelectRemnantMode,
+    handleResetCustomRemnantRects,
+    handleResetMicroJointOverrides,
+    handleResetBridgeCutOverrides,
+  };
+
+  const onSelectSheetStable = useCallback((id) => latestHandlersRef.current.handleSelectSheetSafe(id), []);
+  const onRemoveSheetStable = useCallback((id) => latestHandlersRef.current.handleRemoveSheet(id), []);
+  const onClearAllSheetsStable = useCallback(() => latestHandlersRef.current.handleRequestClearAllSheets(), []);
+  const onUploadFilesStable = useCallback((files) => latestHandlersRef.current.handleUploadFiles(files), []);
+  const onLoadSampleStable = useCallback((name) => latestHandlersRef.current.handleLoadSample(name), []);
+  const onCollapseLeftStable = useCallback(() => setIsLeftCollapsed(true), []);
+  const onExpandLeftStable = useCallback(() => setIsLeftCollapsed(false), []);
+  const onSelectPrevSheetStable = useCallback(() => latestHandlersRef.current.handleSelectPrevSheet(), []);
+  const onSelectNextSheetStable = useCallback(() => latestHandlersRef.current.handleSelectNextSheet(), []);
+  const onToggleEdit2DModeStable = useCallback((v) => latestHandlersRef.current.handleToggleEdit2DMode(v), []);
+  const onSaveEdit2DDraftStable = useCallback(() => latestHandlersRef.current.handleSaveEdit2DDraft(), []);
+  const onDismissEditBlockedStable = useCallback(() => setEditBlockedNotice(null), []);
+  const onTranslateSelectionStable = useCallback((ids, dx, dy, opts) => latestHandlersRef.current.handleTranslateSelection(ids, dx, dy, opts), []);
+  const onRotateSelectionStable = useCallback((ids, deg, opts) => latestHandlersRef.current.handleRotateSelection(ids, deg, opts), []);
+  const onDeleteSelectionStable = useCallback((ids) => latestHandlersRef.current.handleDeleteSelection(ids), []);
+  const onDeleteAllStrayCutsStable = useCallback(() => latestHandlersRef.current.handleDeleteAllStrayCuts(), []);
+  const onUpdateRipCutXStable = useCallback((x) => latestHandlersRef.current.handleUpdateRipCutX(x), []);
+  const onUndoGeometryStable = useCallback(() => latestHandlersRef.current.handleUndoGeometry(), []);
+  const onRedoGeometryStable = useCallback(() => latestHandlersRef.current.handleRedoGeometry(), []);
+  const onResetGeometryToOriginalStable = useCallback(() => latestHandlersRef.current.handleResetGeometryToOriginal(), []);
+  const onTogglePartMicroJointStable = useCallback((id) => latestHandlersRef.current.handleTogglePartMicroJoint(id), []);
+  const onBatchSetMicroJointStable = useCallback((ids, on) => latestHandlersRef.current.handleBatchSetMicroJoint(ids, on), []);
+  const onTogglePartBridgeCutStable = useCallback((id) => latestHandlersRef.current.handleTogglePartBridgeCut(id), []);
+  const onBatchSetBridgeCutStable = useCallback((ids, on) => latestHandlersRef.current.handleBatchSetBridgeCut(ids, on), []);
+  const onSetPartStartPointStable = useCallback((id, pt) => latestHandlersRef.current.handleSetPartStartPoint(id, pt), []);
+  const onClearPartStartPointStable = useCallback((id) => latestHandlersRef.current.handleClearPartStartPoint(id), []);
+  const onUpdateCustomRemnantRectsStable = useCallback((rects) => latestHandlersRef.current.handleUpdateCustomRemnantRects(rects), []);
+  const onUpdateSheetConfigStable = useCallback((patch) => latestHandlersRef.current.handleUpdateActiveSheetConfig(patch), []);
+  const onSelectRemnantModeStable = useCallback((mode) => latestHandlersRef.current.handleSelectRemnantMode(mode), []);
+  const onResetCustomRemnantRectsStable = useCallback(() => latestHandlersRef.current.handleResetCustomRemnantRects(), []);
+  const onResetMicroJointOverridesStable = useCallback(() => latestHandlersRef.current.handleResetMicroJointOverrides(), []);
+  const onResetBridgeCutOverridesStable = useCallback(() => latestHandlersRef.current.handleResetBridgeCutOverrides(), []);
+  const onOpenWorkshopSettingsStable = useCallback(() => setIsSettingsOpen(true), []);
 
   const busyDirAction = isOpeningDir || isSavingDir || isReconnectingDirs;
 
@@ -2929,12 +3467,12 @@ export function App() {
             sampleFiles={FIXTURE_SAMPLE_NAMES}
             loadingSample={loadingSample}
             resetNonce={listResetNonce}
-            onSelectSheet={handleSelectSheetSafe}
-            onRemoveSheet={handleRemoveSheet}
-            onClearAllSheets={handleRequestClearAllSheets}
-            onUploadFiles={handleUploadFiles}
-            onLoadSample={handleLoadSample}
-            onCollapse={() => setIsLeftCollapsed(true)}
+            onSelectSheet={onSelectSheetStable}
+            onRemoveSheet={onRemoveSheetStable}
+            onClearAllSheets={onClearAllSheetsStable}
+            onUploadFiles={onUploadFilesStable}
+            onLoadSample={onLoadSampleStable}
+            onCollapse={onCollapseLeftStable}
           />
         )}
 
@@ -2944,22 +3482,22 @@ export function App() {
           ripCutInfo={canvasRipCutInfo}
           activeProgram={activePlan?.program ?? null}
           activeModeLabel={activeModeLabel}
-          microJoints={activePlan?.microJoints ?? []}
-          bridges={activePlan?.bridges ?? []}
+          microJoints={activePlan?.microJoints ?? EMPTY_ARRAY}
+          bridges={activePlan?.bridges ?? EMPTY_ARRAY}
           remnantPlan={canvasRemnantPlan}
           activeMicroJointIds={canvasActiveMicroJointIds}
           activeBridgePartIds={canvasActiveBridgePartIds}
           customStartPoints={currentCustomStarts}
           sheetIndex={selectedSheetIndex}
           sheetCount={sheetsWithValidation.length}
-          onSelectPrevSheet={handleSelectPrevSheet}
-          onSelectNextSheet={handleSelectNextSheet}
+          onSelectPrevSheet={onSelectPrevSheetStable}
+          onSelectNextSheet={onSelectNextSheetStable}
           isLeftCollapsed={isLeftCollapsed}
-          onExpandLeftPanel={() => setIsLeftCollapsed(false)}
+          onExpandLeftPanel={onExpandLeftStable}
           isEdit2DMode={isEdit2DMode}
-          onToggleEdit2DMode={handleToggleEdit2DMode}
+          onToggleEdit2DMode={onToggleEdit2DModeStable}
           hasUnsavedEdit2DChanges={hasUnsavedEdit2DChanges}
-          onSaveEdit2DDraft={() => handleSaveEdit2DDraft()}
+          onSaveEdit2DDraft={onSaveEdit2DDraftStable}
           showDraftRemnantRef={showDraftRemnantRef}
           onToggleDraftRemnantRef={setShowDraftRemnantRef}
           sheetRemnantMode={activeConfig.remnantMode}
@@ -2970,23 +3508,23 @@ export function App() {
           undoCount={activeEditHistory.past.length}
           hasGeometryEdits={Boolean(canvasSheet?.hasGeometryEdits)}
           editBlockedNotice={editBlockedNotice}
-          onDismissEditBlockedNotice={() => setEditBlockedNotice(null)}
+          onDismissEditBlockedNotice={onDismissEditBlockedStable}
           onSelectionCountChange={setSelectedEditCount}
-          onTranslateSelection={handleTranslateSelection}
-          onRotateSelection={handleRotateSelection}
-          onDeleteSelection={handleDeleteSelection}
-          onDeleteAllStrayCuts={handleDeleteAllStrayCuts}
-          onUpdateRipCutX={handleUpdateRipCutX}
-          onUndoGeometry={handleUndoGeometry}
-          onRedoGeometry={handleRedoGeometry}
-          onResetGeometryToOriginal={handleResetGeometryToOriginal}
-          onTogglePartMicroJoint={handleTogglePartMicroJoint}
-          onBatchSetMicroJoint={handleBatchSetMicroJoint}
-          onTogglePartBridgeCut={handleTogglePartBridgeCut}
-          onBatchSetBridgeCut={handleBatchSetBridgeCut}
-          onSetPartStartPoint={handleSetPartStartPoint}
-          onClearPartStartPoint={handleClearPartStartPoint}
-          onUpdateCustomRemnantRects={handleUpdateCustomRemnantRects}
+          onTranslateSelection={onTranslateSelectionStable}
+          onRotateSelection={onRotateSelectionStable}
+          onDeleteSelection={onDeleteSelectionStable}
+          onDeleteAllStrayCuts={onDeleteAllStrayCutsStable}
+          onUpdateRipCutX={onUpdateRipCutXStable}
+          onUndoGeometry={onUndoGeometryStable}
+          onRedoGeometry={onRedoGeometryStable}
+          onResetGeometryToOriginal={onResetGeometryToOriginalStable}
+          onTogglePartMicroJoint={onTogglePartMicroJointStable}
+          onBatchSetMicroJoint={onBatchSetMicroJointStable}
+          onTogglePartBridgeCut={onTogglePartBridgeCutStable}
+          onBatchSetBridgeCut={onBatchSetBridgeCutStable}
+          onSetPartStartPoint={onSetPartStartPointStable}
+          onClearPartStartPoint={onClearPartStartPointStable}
+          onUpdateCustomRemnantRects={onUpdateCustomRemnantRectsStable}
           params={params}
         />
 
@@ -3002,21 +3540,21 @@ export function App() {
             null
           }
           activeConfig={activeConfig}
-          onUpdateSheetConfig={handleUpdateActiveSheetConfig}
+          onUpdateSheetConfig={onUpdateSheetConfigStable}
           hasCustomRemnantRects={Boolean(currentCustomRemnantRects?.length)}
-          onSelectRemnantMode={handleSelectRemnantMode}
-          onResetCustomRemnantRects={handleResetCustomRemnantRects}
+          onSelectRemnantMode={onSelectRemnantModeStable}
+          onResetCustomRemnantRects={onResetCustomRemnantRectsStable}
           activeMicroJointCount={activeMicroJointIds.size}
           hasMicroJointOverrides={Object.keys(currentSheetOverrides).length > 0}
-          onResetMicroJointOverrides={handleResetMicroJointOverrides}
+          onResetMicroJointOverrides={onResetMicroJointOverridesStable}
           activeBridgePartCount={activeBridgePartIds.size}
           hasBridgeCutOverrides={Object.keys(currentBridgeOverrides).length > 0}
-          onResetBridgeCutOverrides={handleResetBridgeCutOverrides}
+          onResetBridgeCutOverrides={onResetBridgeCutOverridesStable}
           hasGeometryEdits={Boolean(selectedSheet?.hasGeometryEdits)}
-          onResetGeometryToOriginal={handleResetGeometryToOriginal}
-          onDeleteAllStrayCuts={handleDeleteAllStrayCuts}
+          onResetGeometryToOriginal={onResetGeometryToOriginalStable}
+          onDeleteAllStrayCuts={onDeleteAllStrayCutsStable}
           params={params}
-          onOpenWorkshopSettings={() => setIsSettingsOpen(true)}
+          onOpenWorkshopSettings={onOpenWorkshopSettingsStable}
         />
       </main>
 

@@ -514,4 +514,40 @@ describe('remnantOptimizer + Bảo toàn Khung chữ L — Golden Test Lát 3C-3
     assertNoOutOfSheetPierceAtTop(opt16617.program.contours, 1200);
     assertValidSeYoungOutput(generateSeYoungCnc(opt16617.program));
   });
+
+  it('Kéo 4 cạnh khung tôn thừa tái sử dụng cache scanBounds/partGeos cho kết quả khớp tuyệt đối bản tính lại', () => {
+    for (const fixtureName of ['304.CNC', '197.CNC']) {
+      const f = loadAdjusted(fixtureName);
+      const plan = computeRemnantPlan(f.validation, {
+        remnantMode: REMNANT_MODES.SMART,
+        maxY: 1200,
+      });
+      expect(plan.rects.length).toBeGreaterThanOrEqual(1);
+      expect(Array.isArray(plan.partGeos)).toBe(true);
+      const rect0 = plan.rects[0];
+      const testCases = [
+        ['y1', rect0.y1 - 300],
+        ['y1', rect0.y1 + 60],
+        ['y2', rect0.y2 - 80],
+        ['y2', 1400],
+        ['x1', rect0.x1 - 250],
+        ['x2', rect0.x2 + 250],
+      ];
+      for (const [edgeKey, targetCoord] of testCases) {
+        const uncached = clampRemnantRectEdge(rect0, edgeKey, targetCoord, f.validation, {
+          maxY: 1200,
+          clearanceMm: 4,
+          otherRects: plan.rects,
+        });
+        const cached = clampRemnantRectEdge(rect0, edgeKey, targetCoord, f.validation, {
+          maxY: 1200,
+          clearanceMm: 4,
+          otherRects: plan.rects,
+          scanBounds: plan.scanBounds,
+          partGeos: plan.partGeos,
+        });
+        expect(cached).toEqual(uncached);
+      }
+    }
+  });
 });

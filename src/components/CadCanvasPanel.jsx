@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CNC_GUARDRAILS,
   DEFAULT_MIN_PART_GAP_MM,
@@ -19,10 +19,10 @@ import {
   getDeletableCamductStrayIds,
   resolveConstrainedRotation,
   resolveConstrainedTranslation,
+  resolveScanBounds,
   round1,
   sampleStepPoint,
   sampleTimelineAtDistance,
-  transformContourRigid,
 } from '../core/index.js';
 import {
   IconChevronLeft,
@@ -40,6 +40,50 @@ const BASE_SIM_SPEED_MM_PER_SEC = 500;
 const SPEED_PRESETS = [1, 2, 3, 5, 10, 25, 50];
 const EDGE_HIT_PX = 9;
 const RIGHT_ROTATE_DRAG_THRESHOLD_PX = 5;
+
+const simulationTimelineCache = new WeakMap();
+const contourPolylineCache = new WeakMap();
+
+function getCachedSimulationTimeline(program) {
+  if (!program) return null;
+  const cached = simulationTimelineCache.get(program);
+  if (cached) return cached;
+  const built = buildSimulationTimeline(program);
+  simulationTimelineCache.set(program, built);
+  return built;
+}
+
+function getContourPolyline(contour) {
+  if (!contour?.segments?.length) return null;
+  const cached = contourPolylineCache.get(contour);
+  if (cached) return cached;
+
+  const coords = [contour.startPoint.x, contour.startPoint.y];
+  for (let sIdx = 0; sIdx < contour.segments.length; sIdx += 1) {
+    const seg = contour.segments[sIdx];
+    if (seg.type === 'G02' || seg.type === 'G03') {
+      const arc = computeArcGeometry(seg.from, seg.to, seg.radius, seg.type);
+      if (!arc) {
+        coords.push(seg.to.x, seg.to.y);
+        continue;
+      }
+      const arcLen = Math.abs(arc.sweep) * arc.radius;
+      const steps = Math.max(12, Math.ceil(arcLen / 4));
+      for (let i = 1; i <= steps; i += 1) {
+        const angle = arc.startAngle + (arc.sweep * i) / steps;
+        coords.push(
+          arc.cx + arc.radius * Math.cos(angle),
+          arc.cy + arc.radius * Math.sin(angle),
+        );
+      }
+    } else {
+      coords.push(seg.to.x, seg.to.y);
+    }
+  }
+  const flat = new Float64Array(coords);
+  contourPolylineCache.set(contour, flat);
+  return flat;
+}
 
 function normalizeDeltaDeg(delta) {
   let d = delta % 360;
@@ -71,31 +115,38 @@ function chooseGridStep(scale) {
 }
 
 function traceContourPath(ctx, contour, worldToScreen) {
-  if (!contour?.segments?.length) return;
-  const start = worldToScreen(contour.startPoint.x, contour.startPoint.y);
-  ctx.moveTo(start.sx, start.sy);
+  const flat = getContourPolyline(contour);
+  if (!flat || flat.length < 2) return;
+  const p0 = worldToScreen(flat[0], flat[1]);
+  ctx.moveTo(p0.sx, p0.sy);
+  for (let i = 2; i < flat.length; i += 2) {
+    const pt = worldToScreen(flat[i], flat[i + 1]);
+    ctx.lineTo(pt.sx, pt.sy);
+  }
+}
 
-  for (const seg of contour.segments) {
-    if (seg.type === 'G02' || seg.type === 'G03') {
-      const arc = computeArcGeometry(seg.from, seg.to, seg.radius, seg.type);
-      if (!arc) {
-        const pt = worldToScreen(seg.to.x, seg.to.y);
-        ctx.lineTo(pt.sx, pt.sy);
-        continue;
-      }
-      const arcLen = Math.abs(arc.sweep) * arc.radius;
-      const steps = Math.max(12, Math.ceil(arcLen / 4));
-      for (let i = 1; i <= steps; i += 1) {
-        const angle = arc.startAngle + (arc.sweep * i) / steps;
-        const wx = arc.cx + arc.radius * Math.cos(angle);
-        const wy = arc.cy + arc.radius * Math.sin(angle);
-        const pt = worldToScreen(wx, wy);
-        ctx.lineTo(pt.sx, pt.sy);
-      }
-    } else {
-      const pt = worldToScreen(seg.to.x, seg.to.y);
-      ctx.lineTo(pt.sx, pt.sy);
-    }
+function traceContourPathRotated(ctx, contour, angleDeg, pivot, offsetX, offsetY, scale) {
+  const flat = getContourPolyline(contour);
+  if (!flat || flat.length < 2) return;
+  const rad = (angleDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const px = pivot.x;
+  const py = pivot.y;
+
+  const rx0 = flat[0] - px;
+  const ry0 = flat[1] - py;
+  ctx.moveTo(
+    offsetX + (px + rx0 * cos - ry0 * sin) * scale,
+    offsetY - (py + rx0 * sin + ry0 * cos) * scale,
+  );
+  for (let i = 2; i < flat.length; i += 2) {
+    const rx = flat[i] - px;
+    const ry = flat[i + 1] - py;
+    ctx.lineTo(
+      offsetX + (px + rx * cos - ry * sin) * scale,
+      offsetY - (py + rx * sin + ry * cos) * scale,
+    );
   }
 }
 
@@ -209,6 +260,133 @@ function drawOriginMarker(ctx, p00) {
   ctx.restore();
 }
 
+function drawSingleRemnantRect(
+  ctx,
+  rect,
+  idx,
+  worldToScreen,
+  isRemnantView,
+  hoveredEdge,
+  activeDragEdge,
+  hideHandles = false,
+) {
+  const pBL = worldToScreen(rect.x1, rect.y1);
+  const pTR = worldToScreen(rect.x2, rect.y2);
+  const x = Math.min(pBL.sx, pTR.sx);
+  const y = Math.min(pBL.sy, pTR.sy);
+  const w = Math.abs(pTR.sx - pBL.sx);
+  const h = Math.abs(pBL.sy - pTR.sy);
+
+  ctx.fillStyle = hideHandles
+    ? 'rgba(16, 185, 129, 0.08)'
+    : isRemnantView
+      ? 'rgba(16, 185, 129, 0.34)'
+      : 'rgba(16, 185, 129, 0.16)';
+  ctx.fillRect(x, y, w, h);
+
+  if (isRemnantView && w > 12 && h > 12) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+    ctx.strokeStyle = 'rgba(110, 231, 183, 0.22)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let d = -h; d < w + h; d += 14) {
+      ctx.moveTo(x + d, y);
+      ctx.lineTo(x + d + h, y + h);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.strokeStyle = hideHandles ? 'rgba(16, 185, 129, 0.45)' : '#10b981';
+  ctx.lineWidth = isRemnantView ? 2.4 : hideHandles ? 1.2 : 1.9;
+  ctx.strokeRect(x, y, w, h);
+
+  const highlightKey = hideHandles
+    ? null
+    : activeDragEdge?.rectId === rect.id
+      ? activeDragEdge.edgeKey
+      : hoveredEdge?.rectId === rect.id
+        ? hoveredEdge.edgeKey
+        : null;
+  if (highlightKey) {
+    ctx.save();
+    ctx.strokeStyle = '#fef08a';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    if (highlightKey === 'x1') {
+      ctx.moveTo(x, y);
+      ctx.lineTo(x, y + h);
+    } else if (highlightKey === 'x2') {
+      ctx.moveTo(x + w, y);
+      ctx.lineTo(x + w, y + h);
+    } else if (highlightKey === 'y1') {
+      ctx.moveTo(x, y + h);
+      ctx.lineTo(x + w, y + h);
+    } else if (highlightKey === 'y2') {
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + w, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  if (!hideHandles && w > 22 && h > 22) {
+    const handles = [
+      { key: 'x1', hx: x, hy: y + h / 2, hw: 6, hh: 18 },
+      { key: 'x2', hx: x + w, hy: y + h / 2, hw: 6, hh: 18 },
+      { key: 'y1', hx: x + w / 2, hy: y + h, hw: 18, hh: 6 },
+      { key: 'y2', hx: x + w / 2, hy: y, hw: 18, hh: 6 },
+    ];
+    for (const hd of handles) {
+      const isHot = highlightKey === hd.key;
+      ctx.fillStyle = isHot ? '#fde047' : '#34d399';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(hd.hx - hd.hw / 2, hd.hy - hd.hh / 2, hd.hw, hd.hh, 3);
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+
+  if (w > 56 && h > 26) {
+    const label = `Tôn thừa #${idx + 1}: ${rect.width.toFixed(0)} × ${rect.height.toFixed(0)} mm`;
+    const sub = `${rect.areaM2.toFixed(2)} m² · khe ${rect.minClearanceMm.toFixed(1)} mm`;
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    const tw1 = ctx.measureText(label).width;
+    ctx.font = '10px system-ui, sans-serif';
+    const tw2 = ctx.measureText(sub).width;
+    const boxW = Math.min(w - 10, Math.max(tw1, tw2) + 14);
+    const boxH = h > 44 ? 34 : 20;
+    const bx = x + (w - boxW) / 2;
+    const by = y + (h - boxH) / 2;
+
+    ctx.fillStyle = 'rgba(6, 28, 24, 0.86)';
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.75)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#a7f3d0';
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    if (boxH >= 32) {
+      ctx.fillText(label, x + w / 2, by + 11, boxW - 8);
+      ctx.fillStyle = '#6ee7b7';
+      ctx.font = '10px system-ui, sans-serif';
+      ctx.fillText(sub, x + w / 2, by + 24, boxW - 8);
+    } else {
+      ctx.fillText(`${rect.width.toFixed(0)}×${rect.height.toFixed(0)}`, x + w / 2, by + 10, boxW - 6);
+    }
+  }
+}
+
 /**
  * Vẽ lớp phủ Tôn thừa (3 dạng: Chữ nhật / Đường chéo sạch / Trong lỗ 0 mm) & Bảo toàn Khung chữ L.
  */
@@ -220,6 +398,7 @@ function drawRemnantOverlayLayer(
   hoveredEdge,
   activeDragEdge,
   hideHandles = false,
+  excludeRectId = null,
 ) {
   if (!remnantPlan || remnantPlan.effectiveMode === REMNANT_MODES.OFF) return;
 
@@ -228,121 +407,17 @@ function drawRemnantOverlayLayer(
   // 1a. Dạng (1): Khoanh chữ nhật (hỗ trợ kéo thả 4 cạnh ở cả 2 chế độ Tự động thông minh & Chỉ khoanh tôn thừa)
   if (remnantPlan.rects?.length > 0) {
     remnantPlan.rects.forEach((rect, idx) => {
-      const pBL = worldToScreen(rect.x1, rect.y1);
-      const pTR = worldToScreen(rect.x2, rect.y2);
-      const x = Math.min(pBL.sx, pTR.sx);
-      const y = Math.min(pBL.sy, pTR.sy);
-      const w = Math.abs(pTR.sx - pBL.sx);
-      const h = Math.abs(pBL.sy - pTR.sy);
-
-      ctx.fillStyle = hideHandles
-        ? 'rgba(16, 185, 129, 0.08)'
-        : isRemnantView
-          ? 'rgba(16, 185, 129, 0.34)'
-          : 'rgba(16, 185, 129, 0.16)';
-      ctx.fillRect(x, y, w, h);
-
-      if (isRemnantView && w > 12 && h > 12) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(x, y, w, h);
-        ctx.clip();
-        ctx.strokeStyle = 'rgba(110, 231, 183, 0.22)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        for (let d = -h; d < w + h; d += 14) {
-          ctx.moveTo(x + d, y);
-          ctx.lineTo(x + d + h, y + h);
-        }
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      ctx.strokeStyle = hideHandles ? 'rgba(16, 185, 129, 0.45)' : '#10b981';
-      ctx.lineWidth = isRemnantView ? 2.4 : hideHandles ? 1.2 : 1.9;
-      ctx.strokeRect(x, y, w, h);
-
-      const highlightKey = hideHandles
-        ? null
-        : activeDragEdge?.rectId === rect.id
-          ? activeDragEdge.edgeKey
-          : hoveredEdge?.rectId === rect.id
-            ? hoveredEdge.edgeKey
-            : null;
-      if (highlightKey) {
-        ctx.save();
-        ctx.strokeStyle = '#fef08a';
-        ctx.lineWidth = 3.5;
-        ctx.beginPath();
-        if (highlightKey === 'x1') {
-          ctx.moveTo(x, y);
-          ctx.lineTo(x, y + h);
-        } else if (highlightKey === 'x2') {
-          ctx.moveTo(x + w, y);
-          ctx.lineTo(x + w, y + h);
-        } else if (highlightKey === 'y1') {
-          ctx.moveTo(x, y + h);
-          ctx.lineTo(x + w, y + h);
-        } else if (highlightKey === 'y2') {
-          ctx.moveTo(x, y);
-          ctx.lineTo(x + w, y);
-        }
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      if (!hideHandles && w > 22 && h > 22) {
-        const handles = [
-          { key: 'x1', hx: x, hy: y + h / 2, hw: 6, hh: 18 },
-          { key: 'x2', hx: x + w, hy: y + h / 2, hw: 6, hh: 18 },
-          { key: 'y1', hx: x + w / 2, hy: y + h, hw: 18, hh: 6 },
-          { key: 'y2', hx: x + w / 2, hy: y, hw: 18, hh: 6 },
-        ];
-        for (const hd of handles) {
-          const isHot = highlightKey === hd.key;
-          ctx.fillStyle = isHot ? '#fde047' : '#34d399';
-          ctx.strokeStyle = '#0f172a';
-          ctx.lineWidth = 1.2;
-          ctx.beginPath();
-          ctx.roundRect(hd.hx - hd.hw / 2, hd.hy - hd.hh / 2, hd.hw, hd.hh, 3);
-          ctx.fill();
-          ctx.stroke();
-        }
-      }
-
-      if (w > 56 && h > 26) {
-        const label = `Tôn thừa #${idx + 1}: ${rect.width.toFixed(0)} × ${rect.height.toFixed(0)} mm`;
-        const sub = `${rect.areaM2.toFixed(2)} m² · khe ${rect.minClearanceMm.toFixed(1)} mm`;
-        ctx.font = 'bold 11px system-ui, sans-serif';
-        const tw1 = ctx.measureText(label).width;
-        ctx.font = '10px system-ui, sans-serif';
-        const tw2 = ctx.measureText(sub).width;
-        const boxW = Math.min(w - 10, Math.max(tw1, tw2) + 14);
-        const boxH = h > 44 ? 34 : 20;
-        const bx = x + (w - boxW) / 2;
-        const by = y + (h - boxH) / 2;
-
-        ctx.fillStyle = 'rgba(6, 28, 24, 0.86)';
-        ctx.strokeStyle = 'rgba(52, 211, 153, 0.75)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.roundRect(bx, by, boxW, boxH, 5);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = '#a7f3d0';
-        ctx.font = 'bold 11px system-ui, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        if (boxH >= 32) {
-          ctx.fillText(label, x + w / 2, by + 11, boxW - 8);
-          ctx.fillStyle = '#6ee7b7';
-          ctx.font = '10px system-ui, sans-serif';
-          ctx.fillText(sub, x + w / 2, by + 24, boxW - 8);
-        } else {
-          ctx.fillText(`${rect.width.toFixed(0)}×${rect.height.toFixed(0)}`, x + w / 2, by + 10, boxW - 6);
-        }
-      }
+      if (excludeRectId && rect.id === excludeRectId) return;
+      drawSingleRemnantRect(
+        ctx,
+        rect,
+        idx,
+        worldToScreen,
+        isRemnantView,
+        hoveredEdge,
+        activeDragEdge,
+        hideHandles,
+      );
     });
   }
 
@@ -619,6 +694,7 @@ function drawRemnantSkeletonLayer(
   worldToScreen,
   hoveredEdge,
   activeDragEdge,
+  excludeRectId = null,
 ) {
   const offscreen = document.createElement('canvas');
   offscreen.width = Math.floor(width * dpr);
@@ -744,6 +820,8 @@ function drawRemnantSkeletonLayer(
     true,
     hoveredEdge,
     activeDragEdge,
+    false,
+    excludeRectId,
   );
 
   // 5. Tô nổi bật các mạch Cắt nối cầu
@@ -834,7 +912,7 @@ function extractCornerStartCandidates(part) {
   return picked;
 }
 
-export function CadCanvasPanel({
+export const CadCanvasPanel = memo(function CadCanvasPanel({
   sheet,
   validation,
   ripCutInfo,
@@ -887,6 +965,20 @@ export function CadCanvasPanel({
 }) {
   const containerRef = useRef(null);
   const canvasRef = useRef(null);
+  const cursorTextRef = useRef(null);
+  const canvasPixelSizeRef = useRef({ w: 0, h: 0 });
+  const staticBgRef = useRef({ canvas: null, key: null });
+  const gestureIdRef = useRef(1);
+  const drawRafRef = useRef(0);
+  const renderStateRef = useRef(null);
+  const drawCanvasNowRef = useRef(null);
+  const hoveredPartIdRef = useRef(null);
+  const hoveredEdgeRef = useRef(null);
+  const liveDragPreviewRef = useRef(null);
+  const liveRotatePreviewRef = useRef(null);
+  const marqueeBoxRef = useRef(null);
+  const dragBlockedKeyRef = useRef('');
+
   const viewRef = useRef({ scale: 0.15, offsetX: 80, offsetY: 400 });
   const dragRef = useRef({
     active: false,
@@ -901,6 +993,11 @@ export function CadCanvasPanel({
     rectId: null,
     edgeKey: null,
     workingRects: null,
+    initialRects: null,
+    scanBounds: null,
+    partGeos: null,
+    pendingCoord: null,
+    dirty: false,
   });
   const editDragRef = useRef({
     active: false,
@@ -910,6 +1007,7 @@ export function CadCanvasPanel({
     collisionContext: null,
     lastValidDelta: { x: 0, y: 0 },
     appliedDelta: { x: 0, y: 0 },
+    pendingWorld: null,
     moved: false,
   });
   const rightRotateRef = useRef({
@@ -924,6 +1022,7 @@ export function CadCanvasPanel({
     lastValidAngleDeg: 0,
     appliedAngleDeg: 0,
     collisionContext: null,
+    pendingMove: null,
     moved: false,
   });
   const suppressContextMenuRef = useRef(false);
@@ -937,7 +1036,6 @@ export function CadCanvasPanel({
   const spacePanRef = useRef(false);
 
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const [cursorWorld, setCursorWorld] = useState(null);
   const [hoveredPartId, setHoveredPartId] = useState(null);
   const [hoveredEdge, setHoveredEdge] = useState(null);
   const [activeDragEdge, setActiveDragEdge] = useState(null);
@@ -945,14 +1043,11 @@ export function CadCanvasPanel({
   const [contextMenu, setContextMenu] = useState(null);
   const [showRemnantView, setShowRemnantView] = useState(false);
   const [zoomPercent, setZoomPercent] = useState(100);
-  const [renderTick, setRenderTick] = useState(0);
 
-  // Trạng thái Chỉnh sửa 2D
+  // Trạng thái Chỉnh sửa 2D (chỉ giữ trạng thái ít thay đổi trong React; dữ liệu khung hình 60 FPS nằm hoàn toàn ở ref)
   const [selectedIds, setSelectedIds] = useState([]);
   const [freeAngleInput, setFreeAngleInput] = useState('45');
-  const [liveDragPreview, setLiveDragPreview] = useState(null);
-  const [liveRotatePreview, setLiveRotatePreview] = useState(null);
-  const [marqueeBox, setMarqueeBox] = useState(null);
+  const [dragBlockedBanner, setDragBlockedBanner] = useState(null);
   const [isSpacePanning, setIsSpacePanning] = useState(false);
 
   // Trạng thái trình mô phỏng đường cắt 2D
@@ -965,8 +1060,53 @@ export function CadCanvasPanel({
   const edit2DActive = Boolean(isEdit2DMode && sheet && !isRebuiltSheet);
 
   const timeline = useMemo(
-    () => (activeProgram ? buildSimulationTimeline(activeProgram) : null),
+    () => (activeProgram ? getCachedSimulationTimeline(activeProgram) : null),
     [activeProgram],
+  );
+
+  const syncDragBlockedBanner = useCallback((isBlocked, violation) => {
+    if (!isBlocked || !violation?.hasViolation) {
+      if (dragBlockedKeyRef.current !== '') {
+        dragBlockedKeyRef.current = '';
+        setDragBlockedBanner(null);
+      }
+      return;
+    }
+    const key = `${violation.issues.length}|${violation.issues[0]?.message || ''}`;
+    if (dragBlockedKeyRef.current !== key) {
+      dragBlockedKeyRef.current = key;
+      setDragBlockedBanner({ isBlocked: true, violation });
+    }
+  }, []);
+
+  const setCanvasTransformCursor = useCallback((active) => {
+    const el = canvasRef.current;
+    if (el) el.classList.toggle('cad-canvas-move', Boolean(active));
+  }, []);
+
+  const clearTransientEditRefs = useCallback(() => {
+    editDragRef.current.active = false;
+    editDragRef.current.pendingWorld = null;
+    rightRotateRef.current.active = false;
+    rightRotateRef.current.pendingMove = null;
+    marqueeRef.current.active = false;
+    liveDragPreviewRef.current = null;
+    liveRotatePreviewRef.current = null;
+    marqueeBoxRef.current = null;
+    staticBgRef.current.key = null;
+    setCanvasTransformCursor(false);
+    syncDragBlockedBanner(false, null);
+  }, [setCanvasTransformCursor, syncDragBlockedBanner]);
+
+  // Hủy rAF khi unmount
+  useEffect(
+    () => () => {
+      if (drawRafRef.current) {
+        window.cancelAnimationFrame(drawRafRef.current);
+        drawRafRef.current = 0;
+      }
+    },
+    [],
   );
 
   // Khi đổi tấm hoặc đổi chế độ cắt, mặc định hiển thị 100% đường cắt và đóng menu
@@ -980,12 +1120,10 @@ export function CadCanvasPanel({
   useEffect(() => {
     setQuickEditPartInfo(null);
     setSelectedIds([]);
-    editDragRef.current.active = false;
-    rightRotateRef.current.active = false;
-    setLiveDragPreview(null);
-    setLiveRotatePreview(null);
-    setMarqueeBox(null);
-  }, [sheet?.id]);
+    rectDragRef.current.active = false;
+    rectDragRef.current.pendingCoord = null;
+    clearTransientEditRefs();
+  }, [sheet?.id, clearTransientEditRefs]);
 
   // Khi bật Chỉnh sửa 2D: tắt mô phỏng, tắt chế độ Tôn thừa sau lấy phôi và đóng menu nổi
   useEffect(() => {
@@ -994,17 +1132,17 @@ export function CadCanvasPanel({
       setShowRemnantView(false);
       setContextMenu(null);
       setQuickEditPartInfo(null);
+      hoveredEdgeRef.current = null;
       setHoveredEdge(null);
       setActiveDragEdge(null);
+      rectDragRef.current.active = false;
+      rectDragRef.current.pendingCoord = null;
+      staticBgRef.current.key = null;
     } else {
       setSelectedIds([]);
-      editDragRef.current.active = false;
-      rightRotateRef.current.active = false;
-      setLiveDragPreview(null);
-      setLiveRotatePreview(null);
-      setMarqueeBox(null);
+      clearTransientEditRefs();
     }
-  }, [edit2DActive]);
+  }, [edit2DActive, clearTransientEditRefs]);
 
   // Tự loại bỏ ID đã bị xóa khỏi danh sách chọn sau mỗi lần validation cập nhật
   useEffect(() => {
@@ -1059,8 +1197,7 @@ export function CadCanvasPanel({
     });
   }, [edit2DActive, sheet?.parsed, validation, params.maxY, autoShiftRipCut]);
 
-  const activeEditCollision =
-    liveRotatePreview?.violation ?? liveDragPreview?.violation ?? staticEditCollision;
+  const activeEditCollision = dragBlockedBanner?.violation ?? staticEditCollision;
 
   const recommendedRipCutX = useMemo(
     () => (validation && !isRebuiltSheet ? computeRecommendedRipCutX(validation) : null),
@@ -1115,15 +1252,9 @@ export function CadCanvasPanel({
       }
 
       if (e.key === 'Escape') {
-        if (editDragRef.current.active) {
-          editDragRef.current.active = false;
-          setLiveDragPreview(null);
-        } else if (rightRotateRef.current.active) {
-          rightRotateRef.current.active = false;
-          setLiveRotatePreview(null);
-        } else if (marqueeRef.current.active) {
-          marqueeRef.current.active = false;
-          setMarqueeBox(null);
+        if (editDragRef.current.active || rightRotateRef.current.active || marqueeRef.current.active) {
+          clearTransientEditRefs();
+          drawCanvasNowRef.current?.();
         } else {
           setSelectedIds([]);
         }
@@ -1266,8 +1397,9 @@ export function CadCanvasPanel({
     const offsetY = RULER_TOP + plotH / 2 + midY * scale + 6;
 
     viewRef.current = { scale, offsetX, offsetY };
+    staticBgRef.current.key = null;
     setZoomPercent(Math.round(scale * 100));
-    setRenderTick((t) => t + 1);
+    drawCanvasNowRef.current?.();
   }, [size, validation, params.maxY, ripCutInfo]);
 
   useEffect(() => {
@@ -1380,24 +1512,72 @@ export function CadCanvasPanel({
     [validation],
   );
 
-  // Vẽ Bản vẽ 2D (Chế độ mô phỏng đường cắt HOẶC Chế độ Tôn thừa sau lấy phôi)
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !size.width || !size.height) return;
+  // Lưu ảnh chụp mới nhất của props/state vẽ để hàm rAF vẽ trực tiếp mà không qua React re-render
+  renderStateRef.current = {
+    sheet,
+    validation,
+    ripCutInfo,
+    timeline,
+    simDistance,
+    simState,
+    isPlaying,
+    showRapidArrows,
+    showRemnantView,
+    showDraftRemnantRef,
+    edit2DActive,
+    selectedSubtreeIds,
+    selectionPivot,
+    activeEditCollision,
+    microJoints,
+    bridges,
+    remnantPlan,
+    activeMicroJointIds,
+    customStartPoints,
+    hoveredPartId,
+    hoveredEdge,
+    activeDragEdge,
+    quickEditPartInfo,
+    params,
+    size,
+  };
 
+  const renderBaseScene = useCallback((ctx, st, view, opts = {}) => {
+    const {
+      sheet: sh,
+      validation: val,
+      ripCutInfo: ripInfo,
+      timeline: tl,
+      simDistance: simDist,
+      simState: simSt,
+      isPlaying: playing,
+      showRapidArrows: rapidArrows,
+      showRemnantView: remView,
+      showDraftRemnantRef: draftRemRef,
+      edit2DActive: edit2D,
+      selectedSubtreeIds: selSubIds,
+      activeEditCollision: editCol,
+      microJoints: mjs,
+      bridges: brs,
+      remnantPlan: remPlan,
+      activeMicroJointIds: activeMjIds,
+      customStartPoints: customStarts,
+      hoveredPartId: hovPartId,
+      hoveredEdge: hovEdge,
+      activeDragEdge: actDragEdge,
+      quickEditPartInfo: quickInfo,
+      params: p,
+      size: sz,
+    } = st;
+
+    const W = sz.width;
+    const H = sz.height;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.floor(size.width * dpr);
-    canvas.height = Math.floor(size.height * dpr);
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-
-    const W = size.width;
-    const H = size.height;
-    const { scale, offsetX, offsetY } = viewRef.current;
+    const { scale, offsetX, offsetY } = view;
+    const {
+      dimSubtreeIds = null,
+      forceDimRemnant = false,
+      excludeRectId = null,
+    } = opts;
 
     const worldToScreen = (wx, wy) => ({
       sx: offsetX + wx * scale,
@@ -1409,13 +1589,10 @@ export function CadCanvasPanel({
     });
 
     // 1. Nền vùng bản vẽ (phân biệt rõ nền xanh kỹ thuật CAD khi Chỉnh sửa 2D)
-    ctx.fillStyle = edit2DActive ? '#071425' : '#0a0f16';
+    ctx.fillStyle = edit2D ? '#071425' : '#0a0f16';
     ctx.fillRect(0, 0, W, H);
 
-    if (!sheet || !validation) {
-      ctx.restore();
-      return;
-    }
+    if (!sh || !val) return;
 
     ctx.save();
     ctx.beginPath();
@@ -1432,8 +1609,7 @@ export function CadCanvasPanel({
     const startY = Math.floor(Math.min(c1.wy, c2.wy) / stepMm) * stepMm;
     const endY = Math.ceil(Math.max(c1.wy, c2.wy) / stepMm) * stepMm;
 
-    if (edit2DActive) {
-      // Lưới tọa độ CAD cố định bước 100 mm sắc nét (kèm lưới phụ 50 mm khi phóng to & nhấn mạnh mỗi 500 mm)
+    if (edit2D) {
       const cadMinX = Math.floor(Math.min(c1.wx, c2.wx) / 100) * 100;
       const cadMaxX = Math.ceil(Math.max(c1.wx, c2.wx) / 100) * 100;
       const cadMinY = Math.floor(Math.min(c1.wy, c2.wy) / 100) * 100;
@@ -1518,8 +1694,8 @@ export function CadCanvasPanel({
     const p00 = worldToScreen(0, 0);
 
     // Đường trục gốc X=0, Y=0
-    ctx.strokeStyle = edit2DActive ? 'rgba(96, 165, 250, 0.55)' : 'rgba(148, 163, 184, 0.32)';
-    ctx.lineWidth = edit2DActive ? 1.2 : 1;
+    ctx.strokeStyle = edit2D ? 'rgba(96, 165, 250, 0.55)' : 'rgba(148, 163, 184, 0.32)';
+    ctx.lineWidth = edit2D ? 1.2 : 1;
     ctx.beginPath();
     ctx.moveTo(RULER_LEFT, p00.sy);
     ctx.lineTo(W, p00.sy);
@@ -1527,105 +1703,96 @@ export function CadCanvasPanel({
     ctx.lineTo(p00.sx, H);
     ctx.stroke();
 
-    if (showRemnantView) {
-      // CHẾ ĐỘ XEM "TÔN THỪA SAU LẤY PHÔI" (đồng bộ 3 dạng tôn thừa & Bảo toàn Khung chữ L)
+    if (remView) {
       drawRemnantSkeletonLayer(
         ctx,
         W,
         H,
         dpr,
-        validation,
-        ripCutInfo,
-        bridges,
-        microJoints,
-        remnantPlan,
-        params,
+        val,
+        ripInfo,
+        brs,
+        mjs,
+        remPlan,
+        p,
         worldToScreen,
-        hoveredEdge,
-        activeDragEdge,
+        hovEdge,
+        actDragEdge,
+        excludeRectId,
       );
       drawOriginMarker(ctx, p00);
     } else {
-      // CHẾ ĐỘ BẢN VẼ 2D + MÔ PHỎNG ĐƯỜNG CẮT (hoặc Chế độ Chỉnh sửa 2D)
-      const sheetLengthX = Math.max(validation.bounds.maxX, 100);
-      const pMax = worldToScreen(sheetLengthX, params.maxY);
+      const sheetLengthX = Math.max(val.bounds.maxX, 100);
+      const pMax = worldToScreen(sheetLengthX, p.maxY);
 
-      ctx.fillStyle = edit2DActive ? 'rgba(14, 116, 144, 0.13)' : 'rgba(30, 41, 59, 0.35)';
+      ctx.fillStyle = edit2D ? 'rgba(14, 116, 144, 0.13)' : 'rgba(30, 41, 59, 0.35)';
       ctx.fillRect(p00.sx, pMax.sy, pMax.sx - p00.sx, p00.sy - pMax.sy);
 
-      const overYHeight = validation.maxViolatingY ?? validation.partsBounds.maxY;
-      if (validation.exceedsMaxY && overYHeight > params.maxY + 1e-4) {
+      const overYHeight = val.maxViolatingY ?? val.partsBounds.maxY;
+      if (val.exceedsMaxY && overYHeight > p.maxY + 1e-4) {
         const overTop = worldToScreen(sheetLengthX, overYHeight);
         ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
         ctx.fillRect(p00.sx, overTop.sy, pMax.sx - p00.sx, pMax.sy - overTop.sy);
       }
 
       ctx.save();
-      ctx.strokeStyle = validation.exceedsMaxY ? '#ef4444' : edit2DActive ? '#38bdf8' : '#38bdf8';
-      ctx.lineWidth = edit2DActive ? 1.6 : 1.3;
-      if (!edit2DActive) ctx.setLineDash([7, 5]);
+      ctx.strokeStyle = val.exceedsMaxY ? '#ef4444' : '#38bdf8';
+      ctx.lineWidth = edit2D ? 1.6 : 1.3;
+      if (!edit2D) ctx.setLineDash([7, 5]);
       ctx.strokeRect(p00.sx, pMax.sy, pMax.sx - p00.sx, p00.sy - pMax.sy);
       ctx.restore();
 
-      ctx.fillStyle = validation.exceedsMaxY ? '#fca5a5' : '#93c5fd';
+      ctx.fillStyle = val.exceedsMaxY ? '#fca5a5' : '#93c5fd';
       ctx.font = '11px system-ui, sans-serif';
       ctx.fillText(
-        `Khổ chuẩn Y = ${params.maxY} mm`,
+        `Khổ chuẩn Y = ${p.maxY} mm`,
         Math.max(RULER_LEFT + 8, p00.sx + 6),
         Math.max(RULER_TOP + 14, pMax.sy - 6),
       );
 
-      const isTransformingSelection = Boolean(edit2DActive && (liveDragPreview || liveRotatePreview));
-
-      // Lớp nền Tôn thừa & Bảo toàn Khung chữ L:
-      // - Trong Chỉnh sửa 2D: luôn tắt tay nắm kéo 4 cạnh, bật/tắt theo công tắc showDraftRemnantRef,
-      //   và tạm làm mờ trong lúc đang giữ chuột kéo/xoay 60 FPS rồi tự cập nhật sắc nét khi thả chuột.
-      if (!edit2DActive || showDraftRemnantRef) {
+      if (!edit2D || draftRemRef) {
         ctx.save();
-        if (edit2DActive && isTransformingSelection) {
+        if (edit2D && forceDimRemnant) {
           ctx.globalAlpha = 0.22;
         }
         drawRemnantOverlayLayer(
           ctx,
-          remnantPlan,
+          remPlan,
           worldToScreen,
           false,
-          edit2DActive ? null : hoveredEdge,
-          edit2DActive ? null : activeDragEdge,
-          edit2DActive,
+          edit2D ? null : hovEdge,
+          edit2D ? null : actDragEdge,
+          edit2D,
+          excludeRectId,
         );
         ctx.restore();
       }
 
-      // Lớp nền phôi & chi tiết (tô đỏ nổi bật các đối tượng lỗi CAMduct, vượt khổ Y thực sự, hoặc va chạm 2D)
-      const isMidSim = !edit2DActive && timeline && simDistance < timeline.totalLength - 1e-3;
-      const errorIdSet = new Set(validation.errorContourIds || []);
-      const overYIdSet = new Set(validation.overYContourIds || []);
+      const isMidSim = !edit2D && tl && simDist < tl.totalLength - 1e-3;
+      const errorIdSet = new Set(val.errorContourIds || []);
+      const overYIdSet = new Set(val.overYContourIds || []);
       const editViolationIds = new Set(
-        edit2DActive && activeEditCollision
+        edit2D && editCol
           ? [
-              ...(activeEditCollision.collidingPartIds || []),
-              ...(activeEditCollision.outOfBoundsPartIds || []),
-              ...(activeEditCollision.ripCutConflictPartIds || []),
+              ...(editCol.collidingPartIds || []),
+              ...(editCol.outOfBoundsPartIds || []),
+              ...(editCol.ripCutConflictPartIds || []),
             ]
           : [],
       );
-      const transformingSubtreeIds =
-        liveRotatePreview?.subtreeIds ?? liveDragPreview?.subtreeIds ?? null;
 
-      for (const item of validation.classifiedContours) {
+      for (const item of val.classifiedContours) {
         if (item.role === 'rip_cut') continue;
 
         const isCamductErr = errorIdSet.has(item.id);
         const isOverY = overYIdSet.has(item.id);
         const isEditViolation = editViolationIds.has(item.id);
-        const isSelected = edit2DActive && selectedSubtreeIds.has(item.id);
-        const isBeingTransformed =
-          isTransformingSelection && Boolean(transformingSubtreeIds?.has(item.id));
-        const hasGap = activeMicroJointIds?.has(item.id);
-        const isHovered = hoveredPartId === item.id;
-        const isFocused = quickEditPartInfo?.part?.id === item.id;
-        const isOpenRebuiltCut = Boolean(validation.isRebuiltFile && item.isClosedStrict === false);
+        const isSelected = edit2D && selSubIds.has(item.id);
+        const isBeingTransformed = Boolean(dimSubtreeIds?.has(item.id));
+        const hasGap = activeMjIds?.has(item.id);
+        const isHovered = hovPartId === item.id;
+        const isFocused = quickInfo?.part?.id === item.id;
+        const isOpenRebuiltCut = Boolean(val.isRebuiltFile && item.isClosedStrict === false);
 
         ctx.save();
         if (isBeingTransformed) {
@@ -1663,29 +1830,29 @@ export function CadCanvasPanel({
         } else if (item.role === 'internal_divider') {
           ctx.strokeStyle = isMidSim
             ? 'rgba(129, 140, 248, 0.35)'
-            : edit2DActive
+            : edit2D
               ? '#a5b4fc'
               : '#818cf8';
-          ctx.lineWidth = edit2DActive ? 1.6 : 1.5;
+          ctx.lineWidth = edit2D ? 1.6 : 1.5;
         } else if (item.role === 'hole') {
-          ctx.fillStyle = edit2DActive ? 'rgba(7, 20, 37, 0.76)' : 'rgba(251, 191, 36, 0.12)';
+          ctx.fillStyle = edit2D ? 'rgba(7, 20, 37, 0.76)' : 'rgba(251, 191, 36, 0.12)';
           ctx.fill();
           ctx.strokeStyle = isMidSim
             ? 'rgba(251, 191, 36, 0.35)'
-            : edit2DActive
+            : edit2D
               ? '#f59e0b'
               : '#fbbf24';
-          ctx.lineWidth = edit2DActive ? 1.5 : 1.4;
+          ctx.lineWidth = edit2D ? 1.5 : 1.4;
         } else {
           if (!isOpenRebuiltCut) {
             if (isFocused) {
               ctx.fillStyle = 'rgba(59, 130, 246, 0.24)';
             } else if (isHovered) {
-              ctx.fillStyle = edit2DActive ? 'rgba(56, 189, 248, 0.28)' : 'rgba(56, 189, 248, 0.16)';
+              ctx.fillStyle = edit2D ? 'rgba(56, 189, 248, 0.28)' : 'rgba(56, 189, 248, 0.16)';
             } else if (hasGap) {
-              ctx.fillStyle = edit2DActive ? 'rgba(248, 113, 113, 0.18)' : 'rgba(239, 68, 68, 0.10)';
+              ctx.fillStyle = edit2D ? 'rgba(248, 113, 113, 0.18)' : 'rgba(239, 68, 68, 0.10)';
             } else {
-              ctx.fillStyle = edit2DActive ? 'rgba(14, 165, 233, 0.18)' : 'rgba(56, 189, 248, 0.08)';
+              ctx.fillStyle = edit2D ? 'rgba(14, 165, 233, 0.18)' : 'rgba(56, 189, 248, 0.08)';
             }
             ctx.fill();
           }
@@ -1694,24 +1861,23 @@ export function CadCanvasPanel({
             : isHovered
               ? '#bae6fd'
               : hasGap
-                ? edit2DActive
+                ? edit2D
                   ? '#f87171'
                   : 'rgba(248, 113, 113, 0.55)'
                 : isMidSim
                   ? 'rgba(148, 163, 184, 0.35)'
-                  : edit2DActive
+                  : edit2D
                     ? '#38bdf8'
                     : 'rgba(56, 189, 248, 0.45)';
-          ctx.lineWidth = isFocused || isHovered ? 2.0 : edit2DActive ? 1.7 : 1.1;
+          ctx.lineWidth = isFocused || isHovered ? 2.0 : edit2D ? 1.7 : 1.1;
         }
         ctx.stroke();
         ctx.restore();
       }
 
-      // Đánh dấu vòng tròn đỏ "!" tại mọi điểm hở / điểm giao cắt / đường cắt lạ do Bộ soi lỗi CAMduct phát hiện
-      if (validation.camductErrors?.length > 0) {
+      if (val.camductErrors?.length > 0) {
         ctx.save();
-        for (const err of validation.camductErrors) {
+        for (const err of val.camductErrors) {
           for (const ptW of err.points || []) {
             const ptS = worldToScreen(ptW.x, ptW.y);
             ctx.fillStyle = 'rgba(239, 68, 68, 0.28)';
@@ -1737,43 +1903,41 @@ export function CadCanvasPanel({
         ctx.restore();
       }
 
-      // Đường cắt đứt cuối tấm gốc (nét đứt tím mờ để đối chiếu)
-      if (validation.ripCut) {
-        const orig = validation.ripCut.contour;
+      if (val.ripCut) {
+        const orig = val.ripCut.contour;
         const origA = worldToScreen(orig.startPoint.x, orig.startPoint.y);
         const origB = worldToScreen(orig.endPoint.x, orig.endPoint.y);
         ctx.save();
-        ctx.strokeStyle = edit2DActive ? '#f97316' : 'rgba(167, 139, 250, 0.55)';
-        ctx.lineWidth = edit2DActive ? 2.2 : 1.5;
-        if (!edit2DActive) ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = edit2D ? '#f97316' : 'rgba(167, 139, 250, 0.55)';
+        ctx.lineWidth = edit2D ? 2.2 : 1.5;
+        if (!edit2D) ctx.setLineDash([5, 4]);
         ctx.beginPath();
         ctx.moveTo(origA.sx, origA.sy);
         ctx.lineTo(origB.sx, origB.sy);
         ctx.stroke();
         ctx.restore();
 
-        if (ripCutInfo) {
-          const labelPt = worldToScreen(ripCutInfo.x, ripCutInfo.yHigh);
+        if (ripInfo) {
+          const labelPt = worldToScreen(ripInfo.x, ripInfo.yHigh);
           ctx.fillStyle = '#fdba74';
           ctx.font = '11px system-ui, sans-serif';
           ctx.fillText(
-            `Cắt đứt trọn vẹn X${ripCutInfo.x.toFixed(1)} (${ripCutInfo.yLow.toFixed(1)} → ${ripCutInfo.yHigh.toFixed(1)})`,
+            `Cắt đứt trọn vẹn X${ripInfo.x.toFixed(1)} (${ripInfo.yLow.toFixed(1)} → ${ripInfo.yHigh.toFixed(1)})`,
             labelPt.sx - 235,
             Math.max(RULER_TOP + 16, labelPt.sy - 8),
           );
         }
       }
 
-      // Lớp Mô phỏng đường cắt & Đường chạy không tải mũi tên vàng (tạm ẩn khi đang Chỉnh sửa 2D để bản vẽ gọn sạch)
-      if (!edit2DActive && timeline && timeline.steps.length > 0) {
-        if (showRapidArrows && isMidSim) {
+      if (!edit2D && tl && tl.steps.length > 0) {
+        if (rapidArrows && isMidSim) {
           ctx.save();
           ctx.strokeStyle = 'rgba(250, 204, 21, 0.22)';
           ctx.lineWidth = 1.1;
           ctx.setLineDash([4, 4]);
           ctx.beginPath();
-          for (const step of timeline.steps) {
-            if (step.kind !== 'rapid' || step.endDist <= simDistance) continue;
+          for (const step of tl.steps) {
+            if (step.kind !== 'rapid' || step.endDist <= simDist) continue;
             const a = worldToScreen(step.from.x, step.from.y);
             const b = worldToScreen(step.to.x, step.to.y);
             ctx.moveTo(a.sx, a.sy);
@@ -1783,13 +1947,13 @@ export function CadCanvasPanel({
           ctx.restore();
         }
 
-        for (const step of timeline.steps) {
-          if (step.startDist > simDistance) break;
-          const isPartial = step.endDist > simDistance;
-          const localMax = isPartial ? Math.max(0, simDistance - step.startDist) : null;
+        for (const step of tl.steps) {
+          if (step.startDist > simDist) break;
+          const isPartial = step.endDist > simDist;
+          const localMax = isPartial ? Math.max(0, simDist - step.startDist) : null;
 
           if (step.kind === 'rapid') {
-            if (!showRapidArrows) continue;
+            if (!rapidArrows) continue;
             const fromS = worldToScreen(step.from.x, step.from.y);
             const endW = isPartial ? sampleStepPoint(step, localMax) : step.to;
             const toS = worldToScreen(endW.x, endW.y);
@@ -1845,9 +2009,8 @@ export function CadCanvasPanel({
           }
         }
 
-        // Chấm đỏ Gap giữ phôi
-        if (Array.isArray(microJoints) && microJoints.length > 0) {
-          for (const mj of microJoints) {
+        if (Array.isArray(mjs) && mjs.length > 0) {
+          for (const mj of mjs) {
             const pt = worldToScreen(mj.x, mj.y);
             ctx.save();
             ctx.fillStyle = '#ef4444';
@@ -1861,9 +2024,8 @@ export function CadCanvasPanel({
           }
         }
 
-        // Đánh dấu điểm bắt đầu tùy chỉnh do người dùng ghim
-        if (customStartPoints) {
-          for (const ptW of Object.values(customStartPoints)) {
+        if (customStarts) {
+          for (const ptW of Object.values(customStarts)) {
             if (!ptW) continue;
             const pt = worldToScreen(ptW.x, ptW.y);
             ctx.save();
@@ -1878,10 +2040,9 @@ export function CadCanvasPanel({
           }
         }
 
-        // Đầu mỏ cắt đang chạy mô phỏng
-        if (simState && (isMidSim || isPlaying)) {
-          const headS = worldToScreen(simState.point.x, simState.point.y);
-          const isCutting = simState.currentKind === 'cut' || simState.currentKind === 'bridge';
+        if (simSt && (isMidSim || playing)) {
+          const headS = worldToScreen(simSt.point.x, simSt.point.y);
+          const isCutting = simSt.currentKind === 'cut' || simSt.currentKind === 'bridge';
 
           ctx.save();
           ctx.fillStyle = isCutting
@@ -1902,315 +2063,17 @@ export function CadCanvasPanel({
         }
       }
 
-      // Lớp phủ Chỉnh sửa 2D: khung bao vàng + dấu tâm xoay + kích thước W × H + kéo khựng-trượt + xoay chuột phải + khung quét chọn
-      if (edit2DActive) {
-        // 1. Khung bao chung, nhãn kích thước bao W × H & dấu tâm xoay vàng sáng khi có vùng chọn (và chưa kéo/xoay)
-        if (!liveDragPreview && !liveRotatePreview && selectedSubtreeIds.size > 0 && sheet?.parsed?.contours) {
-          const selContours = sheet.parsed.contours.filter((c) => selectedSubtreeIds.has(c.id));
-          if (selContours.length > 0) {
-            const sb = computeSheetBounds(selContours);
-            const pBL = worldToScreen(sb.minX, sb.minY);
-            const pTR = worldToScreen(sb.maxX, sb.maxY);
-            const boxLeft = Math.min(pBL.sx, pTR.sx) - 3;
-            const boxTop = Math.min(pBL.sy, pTR.sy) - 3;
-            const boxW = Math.abs(pTR.sx - pBL.sx) + 6;
-            const boxH = Math.abs(pBL.sy - pTR.sy) + 6;
-
-            ctx.save();
-            ctx.strokeStyle = '#facc15';
-            ctx.lineWidth = 1.4;
-            ctx.setLineDash([6, 4]);
-            ctx.strokeRect(boxLeft, boxTop, boxW, boxH);
-            ctx.restore();
-
-            // Nhãn kích thước bao W × H cho phôi / cụm phôi đang chọn
-            const dimText = `${sb.width.toFixed(1)} × ${sb.height.toFixed(1)} mm`;
-            ctx.save();
-            ctx.font = 'bold 11px system-ui, sans-serif';
-            const tw = ctx.measureText(dimText).width;
-            const cx = boxLeft + boxW / 2;
-            const badgeW = tw + 14;
-            const badgeH = 20;
-            const badgeX = Math.max(RULER_LEFT + 6, Math.min(W - badgeW - 6, cx - badgeW / 2));
-            const badgeY = Math.max(RULER_TOP + 6, boxTop - badgeH - 5);
-            ctx.fillStyle = 'rgba(28, 25, 23, 0.92)';
-            ctx.strokeStyle = '#facc15';
-            ctx.lineWidth = 1.2;
-            ctx.beginPath();
-            ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 5);
-            ctx.fill();
-            ctx.stroke();
-            ctx.fillStyle = '#fef08a';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(dimText, badgeX + badgeW / 2, badgeY + badgeH / 2);
-            ctx.restore();
-
-            // Dấu tâm xoay vàng sáng sắc nét
-            if (selectionPivot) {
-              const pvS = worldToScreen(selectionPivot.x, selectionPivot.y);
-              ctx.save();
-              ctx.strokeStyle = '#fde047';
-              ctx.lineWidth = 1.6;
-              ctx.beginPath();
-              ctx.arc(pvS.sx, pvS.sy, 6.5, 0, Math.PI * 2);
-              ctx.stroke();
-              ctx.beginPath();
-              ctx.moveTo(pvS.sx - 10, pvS.sy);
-              ctx.lineTo(pvS.sx + 10, pvS.sy);
-              ctx.moveTo(pvS.sx, pvS.sy - 10);
-              ctx.lineTo(pvS.sx, pvS.sy + 10);
-              ctx.stroke();
-              ctx.fillStyle = '#facc15';
-              ctx.beginPath();
-              ctx.arc(pvS.sx, pvS.sy, 2.8, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.restore();
-            }
-          }
-        }
-
-        // 2. Kéo thả cứng kiểu CAMduct: phôi thật viền vàng sáng tại appliedDelta + bóng mờ nét đứt đỏ/cam tại ghostDelta khi bị chặn
-        if (liveDragPreview && sheet?.parsed?.contours) {
-          const { appliedDelta, isBlocked, ghostDelta, subtreeIds } = liveDragPreview;
-          const worldToApplied = (wx, wy) =>
-            worldToScreen(wx + appliedDelta.x, wy + appliedDelta.y);
-
-          ctx.save();
-          // 2a. Bóng mờ nét đứt đỏ/cam tại vị trí con trỏ đang cố kéo đè (ghostDelta)
-          if (isBlocked && ghostDelta) {
-            const worldToGhost = (wx, wy) => worldToScreen(wx + ghostDelta.x, wy + ghostDelta.y);
-            ctx.save();
-            ctx.setLineDash([6, 4]);
-            for (const item of validation.classifiedContours) {
-              if (!subtreeIds.has(item.id)) continue;
-              ctx.beginPath();
-              traceContourPath(ctx, item.contour, worldToGhost);
-              if (item.role !== 'internal_divider') {
-                ctx.fillStyle = 'rgba(239, 68, 68, 0.16)';
-                ctx.fill();
-              }
-              ctx.strokeStyle = '#f97316';
-              ctx.lineWidth = item.role === 'part' ? 1.8 : 1.2;
-              ctx.stroke();
-            }
-            ctx.restore();
-          }
-
-          // 2b. Phôi thật luôn vẽ viền vàng sáng ở vị trí hợp lệ appliedDelta (khựng sát khe 2.0 mm)
-          for (const item of validation.classifiedContours) {
-            if (!subtreeIds.has(item.id)) continue;
-            ctx.beginPath();
-            traceContourPath(ctx, item.contour, worldToApplied);
-            if (item.role === 'hole') {
-              ctx.fillStyle = 'rgba(7, 20, 37, 0.72)';
-              ctx.fill();
-            } else if (item.role !== 'internal_divider') {
-              ctx.fillStyle = 'rgba(250, 204, 21, 0.26)';
-              ctx.fill();
-            }
-            ctx.strokeStyle =
-              item.role === 'part'
-                ? '#facc15'
-                : item.role === 'hole'
-                  ? '#fde047'
-                  : '#fde68a';
-            ctx.lineWidth = item.role === 'part' ? 2.6 : 1.7;
-            ctx.stroke();
-          }
-
-          // Dấu tâm xoay trượt theo vị trí hợp lệ
-          if (selectionPivot) {
-            const pvS = worldToApplied(selectionPivot.x, selectionPivot.y);
-            ctx.strokeStyle = '#fde047';
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            ctx.arc(pvS.sx, pvS.sy, 5.5, 0, Math.PI * 2);
-            ctx.moveTo(pvS.sx - 9, pvS.sy);
-            ctx.lineTo(pvS.sx + 9, pvS.sy);
-            ctx.moveTo(pvS.sx, pvS.sy - 9);
-            ctx.lineTo(pvS.sx, pvS.sy + 9);
-            ctx.stroke();
-          }
-
-          // Nhãn kích thước bao + độ dịch chuyển & trạng thái khựng giới hạn
-          const selContours = sheet.parsed.contours.filter((c) => subtreeIds.has(c.id));
-          if (selContours.length > 0) {
-            const sb = computeSheetBounds(selContours);
-            const topCenter = worldToScreen(
-              (sb.minX + sb.maxX) / 2 + appliedDelta.x,
-              sb.maxY + appliedDelta.y,
-            );
-            const suffix = isBlocked
-              ? ` · Khựng giới hạn (khe ≥ ${DEFAULT_MIN_PART_GAP_MM.toFixed(1)} mm)`
-              : '';
-            const deltaText = `${sb.width.toFixed(0)}×${sb.height.toFixed(0)} · ΔX ${appliedDelta.x >= 0 ? '+' : ''}${appliedDelta.x.toFixed(1)} · ΔY ${appliedDelta.y >= 0 ? '+' : ''}${appliedDelta.y.toFixed(1)} mm${suffix}`;
-            ctx.font = 'bold 11px system-ui, sans-serif';
-            const tw = ctx.measureText(deltaText).width;
-            const bx = topCenter.sx - tw / 2 - 8;
-            const by = Math.max(RULER_TOP + 8, topCenter.sy - 28);
-            ctx.fillStyle = isBlocked ? 'rgba(124, 45, 18, 0.94)' : 'rgba(28, 25, 23, 0.92)';
-            ctx.strokeStyle = isBlocked ? '#f97316' : '#facc15';
-            ctx.lineWidth = 1.2;
-            ctx.beginPath();
-            ctx.roundRect(bx, by, tw + 16, 22, 5);
-            ctx.fill();
-            ctx.stroke();
-            ctx.fillStyle = isBlocked ? '#fed7aa' : '#fef08a';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(deltaText, topCenter.sx, by + 11);
-          }
-          ctx.restore();
-        }
-
-        // 3. Giữ chuột phải xoay tự do quanh tâm cụm: phôi thật viền vàng ở appliedAngleDeg + bóng đỏ/cam ở ghostAngleDeg + tia tâm + nhãn góc
-        if (liveRotatePreview && sheet?.parsed?.contours) {
-          const {
-            pivot,
-            subtreeIds,
-            appliedAngleDeg,
-            isBlocked,
-            ghostAngleDeg,
-            pointerWorld,
-            snapLabel,
-          } = liveRotatePreview;
-
-          ctx.save();
-          // 3a. Bóng mờ nét đứt đỏ/cam tại góc con trỏ đang cố xoay đè (ghostAngleDeg)
-          if (isBlocked && ghostAngleDeg !== null && ghostAngleDeg !== undefined) {
-            ctx.save();
-            ctx.setLineDash([6, 4]);
-            for (const item of validation.classifiedContours) {
-              if (!subtreeIds.has(item.id)) continue;
-              const ghostContour = transformContourRigid(item.contour, {
-                angleDeg: ghostAngleDeg,
-                pivot,
-                roundCoords: false,
-              });
-              ctx.beginPath();
-              traceContourPath(ctx, ghostContour, worldToScreen);
-              if (item.role !== 'internal_divider') {
-                ctx.fillStyle = 'rgba(239, 68, 68, 0.16)';
-                ctx.fill();
-              }
-              ctx.strokeStyle = '#f97316';
-              ctx.lineWidth = item.role === 'part' ? 1.8 : 1.2;
-              ctx.stroke();
-            }
-            ctx.restore();
-          }
-
-          // 3b. Phôi thật viền vàng sáng ở góc hợp lệ appliedAngleDeg
-          for (const item of validation.classifiedContours) {
-            if (!subtreeIds.has(item.id)) continue;
-            const rotatedContour = transformContourRigid(item.contour, {
-              angleDeg: appliedAngleDeg,
-              pivot,
-              roundCoords: false,
-            });
-            ctx.beginPath();
-            traceContourPath(ctx, rotatedContour, worldToScreen);
-            if (item.role === 'hole') {
-              ctx.fillStyle = 'rgba(7, 20, 37, 0.72)';
-              ctx.fill();
-            } else if (item.role !== 'internal_divider') {
-              ctx.fillStyle = 'rgba(250, 204, 21, 0.26)';
-              ctx.fill();
-            }
-            ctx.strokeStyle =
-              item.role === 'part'
-                ? '#facc15'
-                : item.role === 'hole'
-                  ? '#fde047'
-                  : '#fde68a';
-            ctx.lineWidth = item.role === 'part' ? 2.6 : 1.7;
-            ctx.stroke();
-          }
-
-          // 3c. Tia tâm xoay nối từ pivot -> con trỏ chuột & nhãn góc ±XX.X°
-          const pvS = worldToScreen(pivot.x, pivot.y);
-          const ptrS = worldToScreen(pointerWorld.x, pointerWorld.y);
-
-          ctx.save();
-          ctx.strokeStyle = isBlocked ? '#f97316' : '#facc15';
-          ctx.lineWidth = 1.6;
-          ctx.setLineDash([5, 4]);
-          ctx.beginPath();
-          ctx.moveTo(pvS.sx, pvS.sy);
-          ctx.lineTo(ptrS.sx, ptrS.sy);
-          ctx.stroke();
-          ctx.restore();
-
-          // Chấm & chữ thập tâm xoay vàng sáng
-          ctx.strokeStyle = '#fde047';
-          ctx.lineWidth = 1.6;
-          ctx.beginPath();
-          ctx.arc(pvS.sx, pvS.sy, 6.5, 0, Math.PI * 2);
-          ctx.moveTo(pvS.sx - 10, pvS.sy);
-          ctx.lineTo(pvS.sx + 10, pvS.sy);
-          ctx.moveTo(pvS.sx, pvS.sy - 10);
-          ctx.lineTo(pvS.sx, pvS.sy + 10);
-          ctx.stroke();
-          ctx.fillStyle = '#facc15';
-          ctx.beginPath();
-          ctx.arc(pvS.sx, pvS.sy, 3, 0, Math.PI * 2);
-          ctx.fill();
-
-          const signedStr = `${appliedAngleDeg >= 0 ? '+' : ''}${appliedAngleDeg.toFixed(1)}°`;
-          const extras = [];
-          if (snapLabel) extras.push(snapLabel);
-          if (isBlocked) extras.push('Khựng giới hạn');
-          const angleLabel = extras.length > 0 ? `Xoay ${signedStr} · ${extras.join(' · ')}` : `Xoay ${signedStr}`;
-
-          ctx.font = 'bold 11px system-ui, sans-serif';
-          const tw = ctx.measureText(angleLabel).width;
-          const bx = pvS.sx - tw / 2 - 8;
-          const by = Math.max(RULER_TOP + 8, pvS.sy - 34);
-          ctx.fillStyle = isBlocked ? 'rgba(124, 45, 18, 0.94)' : 'rgba(28, 25, 23, 0.92)';
-          ctx.strokeStyle = isBlocked ? '#f97316' : '#facc15';
-          ctx.lineWidth = 1.2;
-          ctx.beginPath();
-          ctx.roundRect(bx, by, tw + 16, 22, 5);
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = isBlocked ? '#fed7aa' : '#fef08a';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(angleLabel, pvS.sx, by + 11);
-          ctx.restore();
-        }
-
-        // 4. Khung quét chọn nhiều phôi
-        if (marqueeBox) {
-          const pA = worldToScreen(marqueeBox.x1, marqueeBox.y1);
-          const pB = worldToScreen(marqueeBox.x2, marqueeBox.y2);
-          const mx = Math.min(pA.sx, pB.sx);
-          const my = Math.min(pA.sy, pB.sy);
-          const mw = Math.abs(pB.sx - pA.sx);
-          const mh = Math.abs(pB.sy - pA.sy);
-          ctx.save();
-          ctx.fillStyle = 'rgba(250, 204, 21, 0.14)';
-          ctx.fillRect(mx, my, mw, mh);
-          ctx.strokeStyle = '#facc15';
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([5, 3]);
-          ctx.strokeRect(mx, my, mw, mh);
-          ctx.restore();
-        }
-      }
-
       drawOriginMarker(ctx, p00);
     }
 
     ctx.restore(); // kết thúc clip vùng bản vẽ
 
     // Thanh thước tọa độ X (trên) và Y (trái)
-    ctx.fillStyle = edit2DActive ? '#0d1f38' : '#121923';
+    ctx.fillStyle = edit2D ? '#0d1f38' : '#121923';
     ctx.fillRect(0, 0, W, RULER_TOP);
     ctx.fillRect(0, 0, RULER_LEFT, H);
 
-    ctx.strokeStyle = edit2DActive ? '#1e3a5f' : '#2a3647';
+    ctx.strokeStyle = edit2D ? '#1e3a5f' : '#2a3647';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, RULER_TOP + 0.5);
@@ -2219,7 +2082,7 @@ export function CadCanvasPanel({
     ctx.lineTo(RULER_LEFT + 0.5, H);
     ctx.stroke();
 
-    ctx.fillStyle = edit2DActive ? '#93c5fd' : '#93a4b8';
+    ctx.fillStyle = edit2D ? '#93c5fd' : '#93a4b8';
     ctx.font = '10px monospace';
 
     ctx.textAlign = 'center';
@@ -2227,7 +2090,7 @@ export function CadCanvasPanel({
     for (let x = startX; x <= endX; x += stepMm) {
       const sx = worldToScreen(x, 0).sx;
       if (sx < RULER_LEFT || sx > W) continue;
-      ctx.strokeStyle = edit2DActive ? '#3b82f6' : '#475569';
+      ctx.strokeStyle = edit2D ? '#3b82f6' : '#475569';
       ctx.beginPath();
       ctx.moveTo(sx, RULER_TOP - 5);
       ctx.lineTo(sx, RULER_TOP);
@@ -2240,7 +2103,7 @@ export function CadCanvasPanel({
     for (let y = startY; y <= endY; y += stepMm) {
       const sy = worldToScreen(0, y).sy;
       if (sy < RULER_TOP || sy > H) continue;
-      ctx.strokeStyle = edit2DActive ? '#3b82f6' : '#475569';
+      ctx.strokeStyle = edit2D ? '#3b82f6' : '#475569';
       ctx.beginPath();
       ctx.moveTo(RULER_LEFT - 5, sy);
       ctx.lineTo(RULER_LEFT, sy);
@@ -2248,14 +2111,527 @@ export function CadCanvasPanel({
       ctx.fillText(String(y), RULER_LEFT - 7, sy);
     }
 
-    ctx.fillStyle = edit2DActive ? '#0a192e' : '#161d27';
+    ctx.fillStyle = edit2D ? '#0a192e' : '#161d27';
     ctx.fillRect(0, 0, RULER_LEFT, RULER_TOP);
-    ctx.fillStyle = edit2DActive ? '#fde047' : '#93a4b8';
+    ctx.fillStyle = edit2D ? '#fde047' : '#93a4b8';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText('mm', RULER_LEFT / 2, RULER_TOP / 2);
+  }, []);
+
+  const renderDynamicOverlays = useCallback((ctx, st, view) => {
+    const {
+      sheet: sh,
+      validation: val,
+      showRemnantView: remView,
+      edit2DActive: edit2D,
+      selectedSubtreeIds: selSubIds,
+      selectionPivot: selPivot,
+      size: sz,
+    } = st;
+
+    if (!sh || !val) return;
+    const W = sz.width;
+    const H = sz.height;
+    const { scale, offsetX, offsetY } = view;
+    const worldToScreen = (wx, wy) => ({
+      sx: offsetX + wx * scale,
+      sy: offsetY - wy * scale,
+    });
+
+    const liveDrag = liveDragPreviewRef.current;
+    const liveRotate = liveRotatePreviewRef.current;
+    const mBox = marqueeBoxRef.current;
+    const rDrag = rectDragRef.current;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(RULER_LEFT, RULER_TOP, W - RULER_LEFT, H - RULER_TOP);
+    ctx.clip();
+
+    // A. Khung chữ nhật tôn thừa đang kéo trực tiếp 60 FPS (không đụng state React / không chạy lại lõi)
+    if (!edit2D && rDrag.active && rDrag.workingRects) {
+      const idx = rDrag.workingRects.findIndex((r) => r.id === rDrag.rectId);
+      if (idx !== -1) {
+        drawSingleRemnantRect(
+          ctx,
+          rDrag.workingRects[idx],
+          idx,
+          worldToScreen,
+          remView,
+          null,
+          { rectId: rDrag.rectId, edgeKey: rDrag.edgeKey },
+          false,
+        );
+      }
+    }
+
+    // B. Lớp phủ Chỉnh sửa 2D: khung bao chọn, kéo thả cứng 2.0 mm, xoay chuột phải, quét khung
+    if (edit2D) {
+      if (!liveDrag && !liveRotate && selSubIds.size > 0 && sh?.parsed?.contours) {
+        const selContours = sh.parsed.contours.filter((c) => selSubIds.has(c.id));
+        if (selContours.length > 0) {
+          const sb = computeSheetBounds(selContours);
+          const pBL = worldToScreen(sb.minX, sb.minY);
+          const pTR = worldToScreen(sb.maxX, sb.maxY);
+          const boxLeft = Math.min(pBL.sx, pTR.sx) - 3;
+          const boxTop = Math.min(pBL.sy, pTR.sy) - 3;
+          const boxW = Math.abs(pTR.sx - pBL.sx) + 6;
+          const boxH = Math.abs(pBL.sy - pTR.sy) + 6;
+
+          ctx.save();
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([6, 4]);
+          ctx.strokeRect(boxLeft, boxTop, boxW, boxH);
+          ctx.restore();
+
+          const dimText = `${sb.width.toFixed(1)} × ${sb.height.toFixed(1)} mm`;
+          ctx.save();
+          ctx.font = 'bold 11px system-ui, sans-serif';
+          const tw = ctx.measureText(dimText).width;
+          const cx = boxLeft + boxW / 2;
+          const badgeW = tw + 14;
+          const badgeH = 20;
+          const badgeX = Math.max(RULER_LEFT + 6, Math.min(W - badgeW - 6, cx - badgeW / 2));
+          const badgeY = Math.max(RULER_TOP + 6, boxTop - badgeH - 5);
+          ctx.fillStyle = 'rgba(28, 25, 23, 0.92)';
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#fef08a';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(dimText, badgeX + badgeW / 2, badgeY + badgeH / 2);
+          ctx.restore();
+
+          if (selPivot) {
+            const pvS = worldToScreen(selPivot.x, selPivot.y);
+            ctx.save();
+            ctx.strokeStyle = '#fde047';
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.arc(pvS.sx, pvS.sy, 6.5, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(pvS.sx - 10, pvS.sy);
+            ctx.lineTo(pvS.sx + 10, pvS.sy);
+            ctx.moveTo(pvS.sx, pvS.sy - 10);
+            ctx.lineTo(pvS.sx, pvS.sy + 10);
+            ctx.stroke();
+            ctx.fillStyle = '#facc15';
+            ctx.beginPath();
+            ctx.arc(pvS.sx, pvS.sy, 2.8, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+        }
+      }
+
+      if (liveDrag && sh?.parsed?.contours) {
+        const { appliedDelta, isBlocked, ghostDelta, subtreeIds, selBounds } = liveDrag;
+        const worldToApplied = (wx, wy) => worldToScreen(wx + appliedDelta.x, wy + appliedDelta.y);
+
+        ctx.save();
+        if (isBlocked && ghostDelta) {
+          const worldToGhost = (wx, wy) => worldToScreen(wx + ghostDelta.x, wy + ghostDelta.y);
+          ctx.save();
+          ctx.setLineDash([6, 4]);
+          for (const item of val.classifiedContours) {
+            if (!subtreeIds.has(item.id)) continue;
+            ctx.beginPath();
+            traceContourPath(ctx, item.contour, worldToGhost);
+            if (item.role !== 'internal_divider') {
+              ctx.fillStyle = 'rgba(239, 68, 68, 0.16)';
+              ctx.fill();
+            }
+            ctx.strokeStyle = '#f97316';
+            ctx.lineWidth = item.role === 'part' ? 1.8 : 1.2;
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        for (const item of val.classifiedContours) {
+          if (!subtreeIds.has(item.id)) continue;
+          ctx.beginPath();
+          traceContourPath(ctx, item.contour, worldToApplied);
+          if (item.role === 'hole') {
+            ctx.fillStyle = 'rgba(7, 20, 37, 0.72)';
+            ctx.fill();
+          } else if (item.role !== 'internal_divider') {
+            ctx.fillStyle = 'rgba(250, 204, 21, 0.26)';
+            ctx.fill();
+          }
+          ctx.strokeStyle =
+            item.role === 'part'
+              ? '#facc15'
+              : item.role === 'hole'
+                ? '#fde047'
+                : '#fde68a';
+          ctx.lineWidth = item.role === 'part' ? 2.6 : 1.7;
+          ctx.stroke();
+        }
+
+        if (selPivot) {
+          const pvS = worldToApplied(selPivot.x, selPivot.y);
+          ctx.strokeStyle = '#fde047';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(pvS.sx, pvS.sy, 5.5, 0, Math.PI * 2);
+          ctx.moveTo(pvS.sx - 9, pvS.sy);
+          ctx.lineTo(pvS.sx + 9, pvS.sy);
+          ctx.moveTo(pvS.sx, pvS.sy - 9);
+          ctx.lineTo(pvS.sx, pvS.sy + 9);
+          ctx.stroke();
+        }
+
+        if (selBounds) {
+          const topCenter = worldToScreen(
+            (selBounds.minX + selBounds.maxX) / 2 + appliedDelta.x,
+            selBounds.maxY + appliedDelta.y,
+          );
+          const suffix = isBlocked
+            ? ` · Khựng giới hạn (khe ≥ ${DEFAULT_MIN_PART_GAP_MM.toFixed(1)} mm)`
+            : '';
+          const deltaText = `${selBounds.width.toFixed(0)}×${selBounds.height.toFixed(0)} · ΔX ${appliedDelta.x >= 0 ? '+' : ''}${appliedDelta.x.toFixed(1)} · ΔY ${appliedDelta.y >= 0 ? '+' : ''}${appliedDelta.y.toFixed(1)} mm${suffix}`;
+          ctx.font = 'bold 11px system-ui, sans-serif';
+          const tw = ctx.measureText(deltaText).width;
+          const bx = topCenter.sx - tw / 2 - 8;
+          const by = Math.max(RULER_TOP + 8, topCenter.sy - 28);
+          ctx.fillStyle = isBlocked ? 'rgba(124, 45, 18, 0.94)' : 'rgba(28, 25, 23, 0.92)';
+          ctx.strokeStyle = isBlocked ? '#f97316' : '#facc15';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, tw + 16, 22, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = isBlocked ? '#fed7aa' : '#fef08a';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(deltaText, topCenter.sx, by + 11);
+        }
+        ctx.restore();
+      }
+
+      if (liveRotate && sh?.parsed?.contours) {
+        const {
+          pivot,
+          subtreeIds,
+          appliedAngleDeg,
+          isBlocked,
+          ghostAngleDeg,
+          pointerWorld,
+          snapLabel,
+        } = liveRotate;
+
+        ctx.save();
+        if (isBlocked && ghostAngleDeg !== null && ghostAngleDeg !== undefined) {
+          ctx.save();
+          ctx.setLineDash([6, 4]);
+          for (const item of val.classifiedContours) {
+            if (!subtreeIds.has(item.id)) continue;
+            ctx.beginPath();
+            traceContourPathRotated(ctx, item.contour, ghostAngleDeg, pivot, offsetX, offsetY, scale);
+            if (item.role !== 'internal_divider') {
+              ctx.fillStyle = 'rgba(239, 68, 68, 0.16)';
+              ctx.fill();
+            }
+            ctx.strokeStyle = '#f97316';
+            ctx.lineWidth = item.role === 'part' ? 1.8 : 1.2;
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        for (const item of val.classifiedContours) {
+          if (!subtreeIds.has(item.id)) continue;
+          ctx.beginPath();
+          traceContourPathRotated(ctx, item.contour, appliedAngleDeg, pivot, offsetX, offsetY, scale);
+          if (item.role === 'hole') {
+            ctx.fillStyle = 'rgba(7, 20, 37, 0.72)';
+            ctx.fill();
+          } else if (item.role !== 'internal_divider') {
+            ctx.fillStyle = 'rgba(250, 204, 21, 0.26)';
+            ctx.fill();
+          }
+          ctx.strokeStyle =
+            item.role === 'part'
+              ? '#facc15'
+              : item.role === 'hole'
+                ? '#fde047'
+                : '#fde68a';
+          ctx.lineWidth = item.role === 'part' ? 2.6 : 1.7;
+          ctx.stroke();
+        }
+
+        const pvS = worldToScreen(pivot.x, pivot.y);
+        const ptrS = worldToScreen(pointerWorld.x, pointerWorld.y);
+
+        ctx.save();
+        ctx.strokeStyle = isBlocked ? '#f97316' : '#facc15';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pvS.sx, pvS.sy);
+        ctx.lineTo(ptrS.sx, ptrS.sy);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.strokeStyle = '#fde047';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(pvS.sx, pvS.sy, 6.5, 0, Math.PI * 2);
+        ctx.moveTo(pvS.sx - 10, pvS.sy);
+        ctx.lineTo(pvS.sx + 10, pvS.sy);
+        ctx.moveTo(pvS.sx, pvS.sy - 10);
+        ctx.lineTo(pvS.sx, pvS.sy + 10);
+        ctx.stroke();
+        ctx.fillStyle = '#facc15';
+        ctx.beginPath();
+        ctx.arc(pvS.sx, pvS.sy, 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        const signedStr = `${appliedAngleDeg >= 0 ? '+' : ''}${appliedAngleDeg.toFixed(1)}°`;
+        const extras = [];
+        if (snapLabel) extras.push(snapLabel);
+        if (isBlocked) extras.push('Khựng giới hạn');
+        const angleLabel = extras.length > 0 ? `Xoay ${signedStr} · ${extras.join(' · ')}` : `Xoay ${signedStr}`;
+
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        const tw = ctx.measureText(angleLabel).width;
+        const bx = pvS.sx - tw / 2 - 8;
+        const by = Math.max(RULER_TOP + 8, pvS.sy - 34);
+        ctx.fillStyle = isBlocked ? 'rgba(124, 45, 18, 0.94)' : 'rgba(28, 25, 23, 0.92)';
+        ctx.strokeStyle = isBlocked ? '#f97316' : '#facc15';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, tw + 16, 22, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isBlocked ? '#fed7aa' : '#fef08a';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(angleLabel, pvS.sx, by + 11);
+        ctx.restore();
+      }
+
+      if (mBox) {
+        const pA = worldToScreen(mBox.x1, mBox.y1);
+        const pB = worldToScreen(mBox.x2, mBox.y2);
+        const mx = Math.min(pA.sx, pB.sx);
+        const my = Math.min(pA.sy, pB.sy);
+        const mw = Math.abs(pB.sx - pA.sx);
+        const mh = Math.abs(pB.sy - pA.sy);
+        ctx.save();
+        ctx.fillStyle = 'rgba(250, 204, 21, 0.14)';
+        ctx.fillRect(mx, my, mw, mh);
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 3]);
+        ctx.strokeRect(mx, my, mw, mh);
+        ctx.restore();
+      }
+    }
 
     ctx.restore();
+  }, []);
+
+  const drawCanvasNow = useCallback(() => {
+    const canvas = canvasRef.current;
+    const st = renderStateRef.current;
+    if (!canvas || !st || !st.size.width || !st.size.height) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.floor(st.size.width * dpr);
+    const targetH = Math.floor(st.size.height * dpr);
+
+    // Chỉ cấp phát lại bộ đệm pixel GPU khi kích thước thực sự thay đổi
+    if (canvasPixelSizeRef.current.w !== targetW || canvasPixelSizeRef.current.h !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+      canvasPixelSizeRef.current = { w: targetW, h: targetH };
+      staticBgRef.current.key = null;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const view = viewRef.current;
+    const liveDrag = liveDragPreviewRef.current;
+    const liveRotate = liveRotatePreviewRef.current;
+    const mBox = marqueeBoxRef.current;
+    const rDrag = rectDragRef.current;
+    const useStaticCache = Boolean(
+      st.sheet &&
+        st.validation &&
+        ((st.edit2DActive && (liveDrag || liveRotate || mBox)) ||
+          (!st.edit2DActive && rDrag.active && rDrag.workingRects)),
+    );
+
+    if (useStaticCache) {
+      const modeTag = rDrag.active
+        ? `rem:${rDrag.rectId}`
+        : liveDrag
+          ? 'drag'
+          : liveRotate
+            ? 'rot'
+            : 'marq';
+      const bgKey = `${gestureIdRef.current}|${modeTag}|${targetW}x${targetH}|${view.scale}|${view.offsetX}|${view.offsetY}`;
+
+      if (staticBgRef.current.key !== bgKey) {
+        let off = staticBgRef.current.canvas;
+        if (!off) {
+          off = document.createElement('canvas');
+          staticBgRef.current.canvas = off;
+        }
+        if (off.width !== targetW || off.height !== targetH) {
+          off.width = targetW;
+          off.height = targetH;
+        }
+        const bgCtx = off.getContext('2d');
+        if (bgCtx) {
+          bgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          const dimSubtreeIds = liveRotate?.subtreeIds ?? liveDrag?.subtreeIds ?? null;
+          renderBaseScene(bgCtx, st, view, {
+            dimSubtreeIds,
+            forceDimRemnant: Boolean(liveDrag || liveRotate),
+            excludeRectId: rDrag.active ? rDrag.rectId : null,
+          });
+          staticBgRef.current.key = bgKey;
+        }
+      }
+
+      if (staticBgRef.current.canvas && staticBgRef.current.key === bgKey) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(staticBgRef.current.canvas, 0, 0);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        renderDynamicOverlays(ctx, st, view);
+        return;
+      }
+    }
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    renderBaseScene(ctx, st, view, {});
+    renderDynamicOverlays(ctx, st, view);
+  }, [renderBaseScene, renderDynamicOverlays]);
+
+  drawCanvasNowRef.current = drawCanvasNow;
+
+  // Xử lý toàn bộ thay đổi con trỏ đang chờ (gom tối đa 1 lần / frame 60 FPS)
+  const flushInteractivePointerWork = useCallback(() => {
+    const st = renderStateRef.current;
+    if (!st) return;
+
+    // 1. Kéo chỉnh 1 cạnh khung chữ nhật tôn thừa (dùng AABB + partGeos cache, tuyệt đối không chạy lại tối ưu)
+    if (rectDragRef.current.active && rectDragRef.current.pendingCoord !== null && st.validation) {
+      const rDrag = rectDragRef.current;
+      const targetCoord = rDrag.pendingCoord;
+      rDrag.pendingCoord = null;
+      const targetRect = rDrag.workingRects?.find((r) => r.id === rDrag.rectId);
+      if (targetRect) {
+        const clamped = clampRemnantRectEdge(targetRect, rDrag.edgeKey, targetCoord, st.validation, {
+          maxY: st.params.maxY,
+          clearanceMm: st.params.remnantClearanceMm,
+          otherRects: rDrag.workingRects,
+          scanBounds: rDrag.scanBounds,
+          partGeos: rDrag.partGeos,
+        });
+        if (
+          clamped &&
+          (clamped.x1 !== targetRect.x1 ||
+            clamped.x2 !== targetRect.x2 ||
+            clamped.y1 !== targetRect.y1 ||
+            clamped.y2 !== targetRect.y2)
+        ) {
+          rDrag.workingRects = rDrag.workingRects.map((r) => (r.id === rDrag.rectId ? clamped : r));
+          rDrag.dirty = true;
+        }
+      }
+    }
+
+    // 2. Kéo thả cứng cụm phôi trong Chỉnh sửa 2D (tái sử dụng collisionContext suốt 1 lần kéo)
+    if (editDragRef.current.active && editDragRef.current.pendingWorld) {
+      const ed = editDragRef.current;
+      const { wx, wy } = ed.pendingWorld;
+      ed.pendingWorld = null;
+      const targetDelta = {
+        x: round1(wx - ed.startWorld.x),
+        y: round1(wy - ed.startWorld.y),
+      };
+      if (!ed.moved && Math.hypot(targetDelta.x, targetDelta.y) * viewRef.current.scale > 3) {
+        ed.moved = true;
+        gestureIdRef.current += 1;
+        setCanvasTransformCursor(true);
+      }
+      if (ed.moved) {
+        const solved = resolveConstrainedTranslation(
+          ed.collisionContext,
+          ed.lastValidDelta,
+          targetDelta,
+        );
+        ed.lastValidDelta = solved.appliedDelta;
+        ed.appliedDelta = solved.appliedDelta;
+        liveDragPreviewRef.current = {
+          appliedDelta: solved.appliedDelta,
+          isBlocked: solved.isBlocked,
+          ghostDelta: solved.ghostDelta,
+          violation: solved.violation,
+          subtreeIds: ed.subtreeIds,
+          selBounds: ed.selBounds,
+        };
+        syncDragBlockedBanner(solved.isBlocked, solved.violation);
+      }
+    }
+
+    // 3. Xoay tự do chuột phải trong Chỉnh sửa 2D
+    if (rightRotateRef.current.active && rightRotateRef.current.pendingMove) {
+      const rr = rightRotateRef.current;
+      const { wx, wy, shiftKey } = rr.pendingMove;
+      rr.pendingMove = null;
+      if (rr.moved) {
+        const { angle: targetAngleDeg, snapLabel } = snapRotationAngleDeg(
+          rr.accumulatedRawDeg,
+          shiftKey,
+        );
+        const solved = resolveConstrainedRotation(
+          rr.collisionContext,
+          rr.lastValidAngleDeg,
+          targetAngleDeg,
+        );
+        rr.lastValidAngleDeg = solved.appliedAngleDeg;
+        rr.appliedAngleDeg = solved.appliedAngleDeg;
+        liveRotatePreviewRef.current = {
+          pivot: rr.pivot,
+          subtreeIds: rr.subtreeIds,
+          appliedAngleDeg: solved.appliedAngleDeg,
+          isBlocked: solved.isBlocked,
+          ghostAngleDeg: solved.ghostAngleDeg,
+          violation: solved.violation,
+          pointerWorld: { x: wx, y: wy },
+          snapLabel,
+        };
+        syncDragBlockedBanner(solved.isBlocked, solved.violation);
+      }
+    }
+  }, [setCanvasTransformCursor, syncDragBlockedBanner]);
+
+  const scheduleInteractiveFrame = useCallback(() => {
+    if (drawRafRef.current) return;
+    drawRafRef.current = window.requestAnimationFrame(() => {
+      drawRafRef.current = 0;
+      flushInteractivePointerWork();
+      drawCanvasNow();
+    });
+  }, [flushInteractivePointerWork, drawCanvasNow]);
+
+  // Vẽ lại khi props/state React của cảnh nền thay đổi (vô hiệu hóa cache nền tĩnh nếu cảnh thay đổi)
+  useEffect(() => {
+    staticBgRef.current.key = null;
+    drawCanvasNow();
   }, [
     sheet,
     validation,
@@ -2270,10 +2646,7 @@ export function CadCanvasPanel({
     edit2DActive,
     selectedSubtreeIds,
     selectionPivot,
-    activeEditCollision,
-    liveDragPreview,
-    liveRotatePreview,
-    marqueeBox,
+    staticEditCollision,
     microJoints,
     bridges,
     remnantPlan,
@@ -2285,7 +2658,7 @@ export function CadCanvasPanel({
     quickEditPartInfo,
     params,
     size,
-    renderTick,
+    drawCanvasNow,
   ]);
 
   const handleWheel = (e) => {
@@ -2307,8 +2680,10 @@ export function CadCanvasPanel({
       offsetX: sx - wx * nextScale,
       offsetY: sy + wy * nextScale,
     };
-    setZoomPercent(Math.round(nextScale * 100));
-    setRenderTick((t) => t + 1);
+    staticBgRef.current.key = null;
+    const nextPct = Math.round(nextScale * 100);
+    setZoomPercent((prev) => (prev === nextPct ? prev : nextPct));
+    scheduleInteractiveFrame();
   };
 
   // Kéo thả cứng (Chuột trái) / Giữ xoay tự do (Chuột phải) / Quét khung (Chỉnh sửa 2D) HOẶC kéo tôn thừa / Pan (Chế độ Xem)
@@ -2367,6 +2742,7 @@ export function CadCanvasPanel({
           lastValidAngleDeg: 0,
           appliedAngleDeg: 0,
           collisionContext,
+          pendingMove: null,
           moved: false,
         };
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -2395,7 +2771,6 @@ export function CadCanvasPanel({
         const wy = (offsetY - sy) / scale;
         const isToggleKey = e.ctrlKey || e.metaKey || e.shiftKey;
 
-        // Ưu tiên 1: Bấm trực tiếp vào nét cắt lạ / lỗi CAMduct để chọn & xóa nhanh
         const strayTolMm = Math.max(4, 10 / scale);
         const strayHit = findStrayOrErrorContourAtPoint(validation, wx, wy, strayTolMm);
         if (strayHit) {
@@ -2410,7 +2785,6 @@ export function CadCanvasPanel({
           return;
         }
 
-        // Ưu tiên 2: Bấm vào chi tiết -> chọn đơn / Ctrl+Click chọn nhiều / kéo thả cứng cụm phôi
         const partHit = findPartAtPoint(validation, wx, wy);
         if (partHit) {
           let nextSelected;
@@ -2430,6 +2804,8 @@ export function CadCanvasPanel({
           }
 
           const subtreeIds = collectSubtreeContourIds(validation, nextSelected);
+          const selContours = (sheet.parsed?.contours || []).filter((c) => subtreeIds.has(c.id));
+          const selBounds = selContours.length > 0 ? computeSheetBounds(selContours) : null;
           const collisionContext = buildCollisionContext(validation, subtreeIds, {
             maxY: params.maxY,
             maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
@@ -2442,9 +2818,11 @@ export function CadCanvasPanel({
             startWorld: { x: wx, y: wy },
             selectedIds: nextSelected,
             subtreeIds,
+            selBounds,
             collisionContext,
             lastValidDelta: { x: 0, y: 0 },
             appliedDelta: { x: 0, y: 0 },
+            pendingWorld: null,
             moved: false,
           };
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -2452,6 +2830,7 @@ export function CadCanvasPanel({
         }
 
         // Ưu tiên 3: Kéo trên nền trống -> quét khung chọn nhiều phôi
+        gestureIdRef.current += 1;
         marqueeRef.current = {
           active: true,
           startWorld: { x: wx, y: wy },
@@ -2459,7 +2838,8 @@ export function CadCanvasPanel({
           additive: isToggleKey,
           moved: false,
         };
-        setMarqueeBox({ x1: wx, y1: wy, x2: wx, y2: wy });
+        marqueeBoxRef.current = { x1: wx, y1: wy, x2: wx, y2: wy };
+        scheduleInteractiveFrame();
         e.currentTarget.setPointerCapture(e.pointerId);
         return;
       }
@@ -2468,20 +2848,44 @@ export function CadCanvasPanel({
     if (e.button === 2) return;
     if (e.button !== 0 && e.button !== 1) return;
 
-    // 2. Chế độ Xem / Mô phỏng: ưu tiên kéo 4 cạnh khung tôn thừa, sau đó kéo di chuyển bản vẽ
+    // 2. Chế độ Xem / Mô phỏng: ưu tiên kéo 4 cạnh khung tôn thừa (60 FPS qua ref + rAF), sau đó kéo Pan
     if (
       !edit2DActive &&
       e.button === 0 &&
       remnantPlan?.effectiveMode !== REMNANT_MODES.OFF &&
-      remnantPlan?.rects?.length > 0
+      remnantPlan?.rects?.length > 0 &&
+      validation
     ) {
       const edgeHit = hitTestRemnantRectEdge(sx, sy);
       if (edgeHit) {
+        gestureIdRef.current += 1;
+        const initialRects = remnantPlan.rects.map((r) => ({ ...r }));
+        const cachedScanBounds =
+          remnantPlan.scanBounds ??
+          resolveScanBounds(validation, {
+            maxY: params.maxY,
+            actualSheetWidthMm: params.actualSheetWidthMm,
+            edgeSeekOffsetY: params.edgeSeekOffsetY,
+            edgeSeekOffsetX: params.edgeSeekOffsetX,
+            overcutMm: params.overcutMm,
+            clampYToZero: params.clampYToZero,
+            clampXToZero: params.clampXToZero,
+          });
+        const cachedPartGeos =
+          Array.isArray(remnantPlan.partGeos) &&
+          remnantPlan.partGeos.length === (validation.parts?.length ?? 0)
+            ? remnantPlan.partGeos
+            : null;
         rectDragRef.current = {
           active: true,
           rectId: edgeHit.rectId,
           edgeKey: edgeHit.edgeKey,
-          workingRects: remnantPlan.rects.map((r) => ({ ...r })),
+          workingRects: initialRects,
+          initialRects,
+          scanBounds: cachedScanBounds,
+          partGeos: cachedPartGeos,
+          pendingCoord: null,
+          dirty: false,
         };
         setActiveDragEdge({ rectId: edgeHit.rectId, edgeKey: edgeHit.edgeKey });
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -2509,14 +2913,20 @@ export function CadCanvasPanel({
     const { scale, offsetX, offsetY } = viewRef.current;
     const wx = (sx - offsetX) / scale;
     const wy = (offsetY - sy) / scale;
-    setCursorWorld({ x: wx, y: wy });
 
-    // 0. Đang giữ chuột phải xoay tự do quanh tâm cụm (hít ±2° quanh 0/90/180/270°, giữ Shift hít 15°, chặn đè khe 4.0 mm)
+    // Cập nhật tọa độ thanh chân trực tiếp qua DOM ref (0 React re-render)
+    if (cursorTextRef.current) {
+      cursorTextRef.current.textContent = `X ${wx.toFixed(1)} · Y ${wy.toFixed(1)} mm`;
+    }
+
+    // 0. Đang giữ chuột phải xoay tự do quanh tâm cụm (gom bằng rAF)
     if (rightRotateRef.current.active) {
       const st = rightRotateRef.current;
       const movePx = Math.hypot(e.clientX - st.startClientX, e.clientY - st.startClientY);
       if (!st.moved && movePx >= RIGHT_ROTATE_DRAG_THRESHOLD_PX) {
         st.moved = true;
+        gestureIdRef.current += 1;
+        setCanvasTransformCursor(true);
         if (contextMenu) setContextMenu(null);
       }
       if (st.moved) {
@@ -2526,95 +2936,45 @@ export function CadCanvasPanel({
           st.accumulatedRawDeg += normalizeDeltaDeg(currAngleDeg - st.prevPointerAngleDeg);
           st.prevPointerAngleDeg = currAngleDeg;
         }
-        const { angle: targetAngleDeg, snapLabel } = snapRotationAngleDeg(
-          st.accumulatedRawDeg,
-          e.shiftKey,
-        );
-        const solved = resolveConstrainedRotation(
-          st.collisionContext,
-          st.lastValidAngleDeg,
-          targetAngleDeg,
-        );
-        st.lastValidAngleDeg = solved.appliedAngleDeg;
-        st.appliedAngleDeg = solved.appliedAngleDeg;
-        setLiveRotatePreview({
-          pivot: st.pivot,
-          subtreeIds: st.subtreeIds,
-          appliedAngleDeg: solved.appliedAngleDeg,
-          isBlocked: solved.isBlocked,
-          ghostAngleDeg: solved.ghostAngleDeg,
-          violation: solved.violation,
-          pointerWorld: { x: wx, y: wy },
-          snapLabel,
-        });
+        st.pendingMove = { wx, wy, shiftKey: e.shiftKey };
+        scheduleInteractiveFrame();
       }
       return;
     }
 
-    // 1. Đang kéo thả cứng cụm phôi trong chế độ Chỉnh sửa 2D (khựng sát khe 4.0 mm, trượt dọc cạnh/mép tôn, nhảy cóc qua bãi trống)
+    // 1. Đang kéo thả cứng cụm phôi trong Chỉnh sửa 2D (gom bằng rAF, 0 React re-render)
     if (editDragRef.current.active) {
-      const st = editDragRef.current;
-      const targetDelta = {
-        x: round1(wx - st.startWorld.x),
-        y: round1(wy - st.startWorld.y),
-      };
-      if (!st.moved && Math.hypot(targetDelta.x, targetDelta.y) * scale > 3) {
-        st.moved = true;
-      }
-      if (st.moved) {
-        const solved = resolveConstrainedTranslation(
-          st.collisionContext,
-          st.lastValidDelta,
-          targetDelta,
-        );
-        st.lastValidDelta = solved.appliedDelta;
-        st.appliedDelta = solved.appliedDelta;
-        setLiveDragPreview({
-          appliedDelta: solved.appliedDelta,
-          isBlocked: solved.isBlocked,
-          ghostDelta: solved.ghostDelta,
-          violation: solved.violation,
-          subtreeIds: st.subtreeIds,
-        });
-      }
+      editDragRef.current.pendingWorld = { wx, wy };
+      scheduleInteractiveFrame();
       return;
     }
 
-    // 2. Đang quét khung chọn nhiều phôi
+    // 2. Đang quét khung chọn nhiều phôi (gom bằng rAF, 0 React re-render)
     if (marqueeRef.current.active) {
       const m = marqueeRef.current;
       m.currentWorld = { x: wx, y: wy };
       if (!m.moved && Math.hypot(wx - m.startWorld.x, wy - m.startWorld.y) * scale > 4) {
         m.moved = true;
       }
-      setMarqueeBox({
+      marqueeBoxRef.current = {
         x1: m.startWorld.x,
         y1: m.startWorld.y,
         x2: wx,
         y2: wy,
-      });
+      };
+      scheduleInteractiveFrame();
       return;
     }
 
-    // 3. Đang kéo chỉnh 1 cạnh khung chữ nhật tôn thừa (khóa cứng >= 4 mm và không vượt khổ)
+    // 3. Đang kéo chỉnh 1 cạnh khung chữ nhật tôn thừa (chỉ cập nhật nháp trong ref + rAF, tuyệt đối không gọi onUpdateCustomRemnantRects giữa chừng)
     if (rectDragRef.current.active && validation) {
-      const { rectId, edgeKey, workingRects } = rectDragRef.current;
-      const targetRect = workingRects.find((r) => r.id === rectId);
-      if (targetRect) {
-        const targetCoord = edgeKey === 'x1' || edgeKey === 'x2' ? wx : wy;
-        const clamped = clampRemnantRectEdge(targetRect, edgeKey, targetCoord, validation, {
-          maxY: params.maxY,
-          clearanceMm: params.remnantClearanceMm,
-          otherRects: workingRects,
-        });
-        const nextRects = workingRects.map((r) => (r.id === rectId ? clamped : r));
-        rectDragRef.current.workingRects = nextRects;
-        onUpdateCustomRemnantRects?.(nextRects);
-      }
+      const edgeKey = rectDragRef.current.edgeKey;
+      rectDragRef.current.pendingCoord = edgeKey === 'x1' || edgeKey === 'x2' ? wx : wy;
+      scheduleInteractiveFrame();
       return;
     }
 
-    // 4. Đang kéo di chuyển góc nhìn bản vẽ (Pan)
+    // 4. Đang kéo di chuyển góc nhìn bản vẽ (Pan qua ref + rAF, 0 React re-render)
     if (dragRef.current.active) {
       const dx = e.clientX - dragRef.current.lastX;
       const dy = e.clientY - dragRef.current.lastY;
@@ -2631,27 +2991,52 @@ export function CadCanvasPanel({
         offsetX: viewRef.current.offsetX + dx,
         offsetY: viewRef.current.offsetY + dy,
       };
-      setRenderTick((t) => t + 1);
+      staticBgRef.current.key = null;
+      scheduleInteractiveFrame();
       return;
     }
 
-    // Không kéo -> kiểm tra hover cạnh khung chữ nhật tôn thừa (chỉ ngoài Chỉnh sửa 2D), rồi hover chi tiết
+    // Không kéo -> chỉ gọi setState hover khi ID hoặc cạnh THỰC SỰ thay đổi (chống re-render thừa)
     const edgeHit = hitTestRemnantRectEdge(sx, sy);
-    setHoveredEdge(edgeHit ? { rectId: edgeHit.rectId, edgeKey: edgeHit.edgeKey } : null);
+    const prevEdge = hoveredEdgeRef.current;
+    if (edgeHit) {
+      if (!prevEdge || prevEdge.rectId !== edgeHit.rectId || prevEdge.edgeKey !== edgeHit.edgeKey) {
+        const nextEdge = { rectId: edgeHit.rectId, edgeKey: edgeHit.edgeKey };
+        hoveredEdgeRef.current = nextEdge;
+        setHoveredEdge(nextEdge);
+      }
+    } else if (prevEdge !== null) {
+      hoveredEdgeRef.current = null;
+      setHoveredEdge(null);
+    }
 
+    let nextPartId = null;
     if (!edgeHit && validation && sx > RULER_LEFT && sy > RULER_TOP) {
       const hit = findPartAtPoint(validation, wx, wy);
-      setHoveredPartId(hit ? hit.id : null);
-    } else {
-      setHoveredPartId(null);
+      nextPartId = hit ? hit.id : null;
+    }
+    if (hoveredPartIdRef.current !== nextPartId) {
+      hoveredPartIdRef.current = nextPartId;
+      setHoveredPartId(nextPartId);
     }
   };
 
   const handlePointerUp = (e) => {
+    // Luôn flush nốt tọa độ cuối cùng trước khi chốt để không rớt 1 pixel nào
+    if (drawRafRef.current) {
+      window.cancelAnimationFrame(drawRafRef.current);
+      drawRafRef.current = 0;
+    }
+    flushInteractivePointerWork();
+
     if (rightRotateRef.current.active) {
       const st = rightRotateRef.current;
       rightRotateRef.current.active = false;
-      setLiveRotatePreview(null);
+      rightRotateRef.current.pendingMove = null;
+      liveRotatePreviewRef.current = null;
+      staticBgRef.current.key = null;
+      setCanvasTransformCursor(false);
+      syncDragBlockedBanner(false, null);
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
@@ -2660,7 +3045,12 @@ export function CadCanvasPanel({
       if (st.moved) {
         suppressContextMenuRef.current = true;
         if (Math.abs(st.appliedAngleDeg) >= 0.1) {
-          onRotateSelection?.(st.selectedIds, st.appliedAngleDeg, { pivot: st.pivot });
+          onRotateSelection?.(st.selectedIds, st.appliedAngleDeg, {
+            pivot: st.pivot,
+            collisionContext: st.collisionContext,
+          });
+        } else {
+          drawCanvasNow();
         }
       }
       return;
@@ -2669,7 +3059,11 @@ export function CadCanvasPanel({
     if (editDragRef.current.active) {
       const st = editDragRef.current;
       editDragRef.current.active = false;
-      setLiveDragPreview(null);
+      editDragRef.current.pendingWorld = null;
+      liveDragPreviewRef.current = null;
+      staticBgRef.current.key = null;
+      setCanvasTransformCursor(false);
+      syncDragBlockedBanner(false, null);
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
@@ -2677,7 +3071,11 @@ export function CadCanvasPanel({
       }
       const { x: effDx, y: effDy } = st.appliedDelta;
       if (st.moved && (Math.abs(effDx) >= 0.1 || Math.abs(effDy) >= 0.1)) {
-        onTranslateSelection?.(st.selectedIds, effDx, effDy);
+        onTranslateSelection?.(st.selectedIds, effDx, effDy, {
+          collisionContext: st.collisionContext,
+        });
+      } else {
+        drawCanvasNow();
       }
       return;
     }
@@ -2685,7 +3083,8 @@ export function CadCanvasPanel({
     if (marqueeRef.current.active) {
       const m = marqueeRef.current;
       marqueeRef.current.active = false;
-      setMarqueeBox(null);
+      marqueeBoxRef.current = null;
+      staticBgRef.current.key = null;
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
@@ -2704,16 +3103,28 @@ export function CadCanvasPanel({
       } else if (!m.additive) {
         setSelectedIds([]);
       }
+      drawCanvasNow();
       return;
     }
 
     if (rectDragRef.current.active) {
+      const rDrag = rectDragRef.current;
+      const finalRects = rDrag.workingRects;
+      const wasDirty = rDrag.dirty;
       rectDragRef.current.active = false;
+      rectDragRef.current.pendingCoord = null;
+      staticBgRef.current.key = null;
       setActiveDragEdge(null);
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
         // Bỏ qua nếu chưa capture
+      }
+      // Chỉ commit state & tính lại đường cắt đúng 1 lần duy nhất khi thả chuột!
+      if (wasDirty && finalRects) {
+        onUpdateCustomRemnantRects?.(finalRects);
+      } else {
+        drawCanvasNow();
       }
       return;
     }
@@ -2797,8 +3208,9 @@ export function CadCanvasPanel({
       offsetX: cx - wx * nextScale,
       offsetY: cy + wy * nextScale,
     };
+    staticBgRef.current.key = null;
     setZoomPercent(Math.round(nextScale * 100));
-    setRenderTick((t) => t + 1);
+    drawCanvasNow();
   };
 
   const progressPct =
@@ -2828,11 +3240,9 @@ export function CadCanvasPanel({
     : edit2DActive
       ? isSpacePanning
         ? 'cad-canvas-interactive'
-        : liveDragPreview || liveRotatePreview
-          ? 'cad-canvas-move'
-          : hoveredPartId
-            ? 'cad-canvas-pointer'
-            : 'cad-canvas-crosshair'
+        : hoveredPartId
+          ? 'cad-canvas-pointer'
+          : 'cad-canvas-crosshair'
       : activeEdgeForCursor
         ? activeEdgeForCursor.edgeKey === 'x1' || activeEdgeForCursor.edgeKey === 'x2'
           ? 'cad-canvas-ew-resize'
@@ -3327,9 +3737,15 @@ export function CadCanvasPanel({
           onContextMenu={handleContextMenu}
           onDoubleClick={handleDoubleClick}
           onPointerLeave={() => {
-            setCursorWorld(null);
-            setHoveredPartId(null);
-            if (!rectDragRef.current.active) setHoveredEdge(null);
+            if (cursorTextRef.current) cursorTextRef.current.textContent = '—';
+            if (hoveredPartIdRef.current !== null) {
+              hoveredPartIdRef.current = null;
+              setHoveredPartId(null);
+            }
+            if (!rectDragRef.current.active && hoveredEdgeRef.current !== null) {
+              hoveredEdgeRef.current = null;
+              setHoveredEdge(null);
+            }
           }}
         />
 
@@ -3395,7 +3811,7 @@ export function CadCanvasPanel({
         {edit2DActive && activeEditCollision?.hasViolation && (
           <div className="edit2d-collision-banner" role="alert">
             <strong>
-              {liveDragPreview?.isBlocked || liveRotatePreview?.isBlocked
+              {dragBlockedBanner?.isBlocked
                 ? `Chặn va chạm và vượt khổ (khe tối thiểu ${DEFAULT_MIN_PART_GAP_MM.toFixed(0)} mm):`
                 : `Cảnh báo va chạm và vượt khổ (${activeEditCollision.issues.length}):`}
             </strong>
@@ -3728,10 +4144,7 @@ export function CadCanvasPanel({
 
       <div className="panel-footer canvas-footer-single mono">
         <span>
-          Tọa độ:{' '}
-          {cursorWorld
-            ? `X ${cursorWorld.x.toFixed(1)} · Y ${cursorWorld.y.toFixed(1)} mm`
-            : '—'}
+          Tọa độ: <span ref={cursorTextRef}>—</span>
         </span>
         <span>
           {validation
@@ -3752,4 +4165,4 @@ export function CadCanvasPanel({
       </div>
     </section>
   );
-}
+});
