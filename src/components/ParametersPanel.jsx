@@ -7,26 +7,16 @@ const COMPACT_MODE_LABELS = {
   optimal: 'Tối ưu',
 };
 
-const REMNANT_MODE_OPTIONS = [
+export const REMNANT_MODE_OPTIONS = [
+  {
+    id: REMNANT_MODES.SMART,
+    shortLabel: 'Thông minh',
+    hint: 'Tự động khoanh tôn thừa đạt ngưỡng và xẻ các mảng phế liệu lớn gây khó dọn phôi',
+  },
   {
     id: REMNANT_MODES.OFF,
     shortLabel: 'Tắt',
     hint: 'Chỉ cắt phôi, không khoanh tôn thừa hay xẻ khung',
-  },
-  {
-    id: REMNANT_MODES.RECT_ONLY,
-    shortLabel: 'Khoanh chữ nhật',
-    hint: 'Chỉ giữ mảng tôn thừa chữ nhật đạt ngưỡng và tôn thừa trong lỗ (0 mm cắt), không bám biên chéo hay xẻ khung',
-  },
-  {
-    id: REMNANT_MODES.CONTOUR_EXTEND,
-    shortLabel: 'Khoanh bám biên',
-    hint: 'Mở rộng mảng chữ nhật thành hình thang vát chéo hoặc bậc thang vuông góc sạch cách phôi từ 4 mm trở lên + tôn thừa trong lỗ',
-  },
-  {
-    id: REMNANT_MODES.SMART,
-    shortLabel: 'Thông minh',
-    hint: 'Tự phối hợp khoanh chữ nhật, khoanh bám biên, tôn thừa trong lỗ, cầu nối kiêm chẻ xương và xẻ mảng nặng từ 0.15 m²',
   },
 ];
 
@@ -274,7 +264,10 @@ export function ParametersPanel({
               aria-label="Chọn chế độ xử lý tôn thừa"
             >
               {REMNANT_MODE_OPTIONS.map((opt) => {
-                const isActive = currentRemnantMode === opt.id;
+                const isActive =
+                  opt.id === REMNANT_MODES.SMART
+                    ? currentRemnantMode !== REMNANT_MODES.OFF
+                    : currentRemnantMode === REMNANT_MODES.OFF;
                 return (
                   <button
                     key={opt.id}
@@ -357,7 +350,7 @@ export function ParametersPanel({
                     if (remnantPlan.reliefCount > 0 && skelCount > 0) {
                       reliefSummary = `${remnantPlan.reliefCount} nhát xẻ · ${skelCount} cầu chẻ xương`;
                     } else if (remnantPlan.reliefCount > 0) {
-                      reliefSummary = `${remnantPlan.reliefCount} nhát xẻ (giữ cạnh trái và dưới)`;
+                      reliefSummary = `${remnantPlan.reliefCount} nhát xẻ khung`;
                     } else if (skelCount > 0) {
                       reliefSummary = `${skelCount} cầu chẻ xương`;
                     } else if (remnantPlan.isDenseSmallPartGrid) {

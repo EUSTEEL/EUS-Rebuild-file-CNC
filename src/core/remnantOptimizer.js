@@ -59,6 +59,16 @@ const RELIEF_AREA_BALANCE_MIN_RATIO =
 const RELIEF_AREA_BALANCE_MAX_RATIO =
   CNC_GUARDRAILS.REMNANT_DEFAULTS.RELIEF_AREA_BALANCE_MAX_RATIO;
 const HEAVY_POCKET_MIN_AREA_MM2 = CNC_GUARDRAILS.REMNANT_DEFAULTS.HEAVY_POCKET_MIN_AREA_MM2;
+const RELIEF_REMNANT_STANDOFF_MM =
+  CNC_GUARDRAILS.REMNANT_DEFAULTS.RELIEF_REMNANT_STANDOFF_MM ?? 1.1;
+const TRAPPED_EDGE_POCKET_MIN_AREA_MM2 =
+  CNC_GUARDRAILS.REMNANT_DEFAULTS.TRAPPED_EDGE_POCKET_MIN_AREA_MM2 ?? 110000;
+const POCKET_CORNER_RECOVERY_TIP_RADIUS_MM =
+  CNC_GUARDRAILS.REMNANT_DEFAULTS.POCKET_CORNER_RECOVERY_TIP_RADIUS_MM ?? 15;
+const POCKET_CORNER_RECOVERY_MAX_DIST_MM =
+  CNC_GUARDRAILS.REMNANT_DEFAULTS.POCKET_CORNER_RECOVERY_MAX_DIST_MM ?? 220;
+const RELIEF_MIN_REMNANT_CLEARANCE_MM =
+  CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.REMNANT_CLEARANCE_MM ?? 1.0;
 const SMALL_GRID_PART_RATIO = CNC_GUARDRAILS.REMNANT_DEFAULTS.SMALL_GRID_PART_RATIO;
 const BEVEL_EXTEND_MIN_GAIN_MM2 = CNC_GUARDRAILS.REMNANT_DEFAULTS.BEVEL_EXTEND_MIN_GAIN_MM2;
 const CONTOUR_EXTEND_MIN_CORNER_AREA_MM2 =
@@ -186,7 +196,17 @@ function buildItemGeometry(item, sampleStepMm = 3) {
 
   const edges = [];
   for (let i = 0; i < polygon.length; i += 1) {
-    edges.push({ a: polygon[i], b: polygon[(i + 1) % polygon.length] });
+    const a = polygon[i];
+    const b = polygon[(i + 1) % polygon.length];
+    const ex = b.x - a.x;
+    const ey = b.y - a.y;
+    const elen = Math.hypot(ex, ey);
+    edges.push({
+      a,
+      b,
+      isVertWall: elen > 0.5 && Math.abs(ex) < 0.45 * elen,
+      isHorizWall: elen > 0.5 && Math.abs(ey) < 0.45 * elen,
+    });
   }
 
   return {
@@ -3718,7 +3738,35 @@ function horizontalLinePolygonXIntervals(y, polygon, bounds) {
   return intervals;
 }
 
-function getBlockedYIntervalsAtX(x, allPartGeos, keepPolygons, scanBounds, standoffMm) {
+function ensureEuclideanPartStandoff(
+  pt,
+  ux,
+  uy,
+  allPartGeos,
+  minStandoff = RELIEF_STANDOFF_MM,
+  maxPush = 2.0,
+) {
+  const base = { x: round1(pt.x), y: round1(pt.y), z: 0 };
+  if (minDistancePointToParts(base, allPartGeos) >= minStandoff - 1e-4) {
+    return base;
+  }
+  for (let step = 0.1; step <= maxPush + 1e-6; step += 0.1) {
+    const cand = { x: round1(pt.x + ux * step), y: round1(pt.y + uy * step), z: 0 };
+    if (minDistancePointToParts(cand, allPartGeos) >= minStandoff - 1e-4) {
+      return cand;
+    }
+  }
+  return base;
+}
+
+function getBlockedYIntervalsAtX(
+  x,
+  allPartGeos,
+  keepPolygons,
+  scanBounds,
+  standoffMm,
+  remnantStandoffMm = RELIEF_REMNANT_STANDOFF_MM,
+) {
   const blocked = [];
   const yLow = scanBounds.actualYMin;
   const yHigh = scanBounds.actualYMax;
@@ -3734,11 +3782,11 @@ function getBlockedYIntervalsAtX(x, allPartGeos, keepPolygons, scanBounds, stand
   for (const kp of keepPolygons) {
     const bMinX = kp.bounds.x1 ?? kp.bounds.minX;
     const bMaxX = kp.bounds.x2 ?? kp.bounds.maxX;
-    if (x < bMinX - 0.5 || x > bMaxX + 0.5) continue;
+    if (x < bMinX - remnantStandoffMm || x > bMaxX + remnantStandoffMm) continue;
     const ivs = verticalLinePolygonYIntervals(x, kp.points, kp.bounds);
     for (const [a, b] of ivs) {
-      const lo = a <= scanBounds.minY + 1 ? yLow : a - 0.5;
-      const hi = b >= scanBounds.maxY - 1 ? yHigh : b + 0.5;
+      const lo = a <= scanBounds.minY + 1 ? yLow : a - remnantStandoffMm;
+      const hi = b >= scanBounds.maxY - 1 ? yHigh : b + remnantStandoffMm;
       blocked.push([Math.max(yLow, lo), Math.min(yHigh, hi)]);
     }
   }
@@ -3746,7 +3794,14 @@ function getBlockedYIntervalsAtX(x, allPartGeos, keepPolygons, scanBounds, stand
   return mergeIntervals(blocked, 0.2);
 }
 
-function getBlockedXIntervalsAtY(y, allPartGeos, keepPolygons, scanBounds, standoffMm) {
+function getBlockedXIntervalsAtY(
+  y,
+  allPartGeos,
+  keepPolygons,
+  scanBounds,
+  standoffMm,
+  remnantStandoffMm = RELIEF_REMNANT_STANDOFF_MM,
+) {
   const blocked = [];
   const xLow = scanBounds.actualXMin;
   const xHigh = scanBounds.maxX;
@@ -3762,11 +3817,11 @@ function getBlockedXIntervalsAtY(y, allPartGeos, keepPolygons, scanBounds, stand
   for (const kp of keepPolygons) {
     const bMinY = kp.bounds.y1 ?? kp.bounds.minY;
     const bMaxY = kp.bounds.y2 ?? kp.bounds.maxY;
-    if (y < bMinY - 0.5 || y > bMaxY + 0.5) continue;
+    if (y < bMinY - remnantStandoffMm || y > bMaxY + remnantStandoffMm) continue;
     const ivs = horizontalLinePolygonXIntervals(y, kp.points, kp.bounds);
     for (const [a, b] of ivs) {
-      const lo = a <= scanBounds.minX + 1 ? xLow : a - 0.5;
-      const hi = b >= scanBounds.maxX - 1 ? xHigh : b + 0.5;
+      const lo = a <= scanBounds.minX + 1 ? xLow : a - remnantStandoffMm;
+      const hi = b >= scanBounds.maxX - 1 ? xHigh : b + remnantStandoffMm;
       blocked.push([Math.max(xLow, lo), Math.min(xHigh, hi)]);
     }
   }
@@ -3777,11 +3832,13 @@ function getBlockedXIntervalsAtY(y, allPartGeos, keepPolygons, scanBounds, stand
 /**
  * Đo bề rộng hành lang thoáng vuông góc tại điểm (rx, ry) tính tới TẤT CẢ vật cản
  * (gồm toàn bộ phôi allPartGeos VÀ toàn bộ đa giác tôn thừa giữ lại keepPolygons),
- * tách riêng partDA/partDB cho vách phôi song song (>= 20 mm) và dA/dB tổng hợp.
+ * tách riêng parDA/parDB (vách phôi song song thật lệch < 27°) khỏi partDA/partDB (mọi cạnh gồm vát xiên).
  */
 function measureCorridorAtSample(rx, ry, isVertical, allPartGeos, keepPolygons, scanBounds) {
   let partDA = Number.POSITIVE_INFINITY;
   let partDB = Number.POSITIVE_INFINITY;
+  let parDA = Number.POSITIVE_INFINITY;
+  let parDB = Number.POSITIVE_INFINITY;
   let dA = Number.POSITIVE_INFINITY;
   let dB = Number.POSITIVE_INFINITY;
 
@@ -3806,7 +3863,31 @@ function measureCorridorAtSample(rx, ry, isVertical, allPartGeos, keepPolygons, 
           if (d < partDB) partDB = d;
           if (d < dB) dB = d;
         } else {
-          return { inside: true, partDA: 0, partDB: 0, dA: 0, dB: 0, width: 0 };
+          return {
+            inside: true,
+            partDA: 0,
+            partDB: 0,
+            parDA: 0,
+            parDB: 0,
+            dA: 0,
+            dB: 0,
+            width: 0,
+          };
+        }
+      }
+      for (const edge of pg.edges || []) {
+        if (!edge.isVertWall) continue;
+        const a = edge.a;
+        const b = edge.b;
+        if ((a.y <= ry && b.y > ry) || (b.y <= ry && a.y > ry)) {
+          const ix = a.x + ((ry - a.y) / (b.y - a.y)) * (b.x - a.x);
+          if (ix <= rx + 0.25) {
+            const d = Math.max(0, rx - ix);
+            if (d < parDA) parDA = d;
+          } else {
+            const d = Math.max(0, ix - rx);
+            if (d < parDB) parDB = d;
+          }
         }
       }
     }
@@ -3827,7 +3908,16 @@ function measureCorridorAtSample(rx, ry, isVertical, allPartGeos, keepPolygons, 
           const d = Math.max(0, a - rx);
           if (d < dB) dB = d;
         } else {
-          return { inside: true, partDA: 0, partDB: 0, dA: 0, dB: 0, width: 0 };
+          return {
+            inside: true,
+            partDA: 0,
+            partDB: 0,
+            parDA: 0,
+            parDB: 0,
+            dA: 0,
+            dB: 0,
+            width: 0,
+          };
         }
       }
     }
@@ -3852,7 +3942,31 @@ function measureCorridorAtSample(rx, ry, isVertical, allPartGeos, keepPolygons, 
           if (d < partDB) partDB = d;
           if (d < dB) dB = d;
         } else {
-          return { inside: true, partDA: 0, partDB: 0, dA: 0, dB: 0, width: 0 };
+          return {
+            inside: true,
+            partDA: 0,
+            partDB: 0,
+            parDA: 0,
+            parDB: 0,
+            dA: 0,
+            dB: 0,
+            width: 0,
+          };
+        }
+      }
+      for (const edge of pg.edges || []) {
+        if (!edge.isHorizWall) continue;
+        const a = edge.a;
+        const b = edge.b;
+        if ((a.x <= rx && b.x > rx) || (b.x <= rx && a.x > rx)) {
+          const iy = a.y + ((rx - a.x) / (b.x - a.x)) * (b.y - a.y);
+          if (iy <= ry + 0.25) {
+            const d = Math.max(0, ry - iy);
+            if (d < parDA) parDA = d;
+          } else {
+            const d = Math.max(0, iy - ry);
+            if (d < parDB) parDB = d;
+          }
         }
       }
     }
@@ -3873,7 +3987,16 @@ function measureCorridorAtSample(rx, ry, isVertical, allPartGeos, keepPolygons, 
           const d = Math.max(0, a - ry);
           if (d < dB) dB = d;
         } else {
-          return { inside: true, partDA: 0, partDB: 0, dA: 0, dB: 0, width: 0 };
+          return {
+            inside: true,
+            partDA: 0,
+            partDB: 0,
+            parDA: 0,
+            parDB: 0,
+            dA: 0,
+            dB: 0,
+            width: 0,
+          };
         }
       }
     }
@@ -3887,19 +4010,26 @@ function measureCorridorAtSample(rx, ry, isVertical, allPartGeos, keepPolygons, 
   }
 
   const width = dA < 600 && dB < 600 ? dA + dB : Number.POSITIVE_INFINITY;
-  return { inside: false, partDA, partDB, dA, dB, width };
+  return { inside: false, partDA, partDB, parDA, parDB, dA, dB, width };
 }
 
 /**
- * Khóa chống xẻ chui khe hẹp Lớp 2 & Lớp 3 (Lát 3C-5):
- * - Lớp 2 (điểm bắt đầu p1): cấm đục mồi trong khe < 30 mm (diệt lỗi đục mồi khe 4 mm trên 276.CNC).
+ * Khóa chống xẻ chui khe hẹp Lớp 2 & Lớp 3:
+ * - Lớp 2 (điểm bắt đầu p1, và cả p2 với nhát nội bộ): cấm đục mồi trong khe < 30 mm (276.CNC).
  * - Lớp 3 (toàn thân nhát xẻ từ đầu đến cuối, tính cả allPartGeos + keepPolygons):
  *   + Cấm mọi mặt cắt kẹp 2 bên có bề rộng thoáng < 30 mm.
- *   + KHÓA CỨNG (Lát 3C-5): toàn thân nhát xẻ (từ 8 mm sau chân mồi) phải cách mọi vách phôi song song >= 20 mm
- *     (diệt triệt để lỗi dính sát vách 2 mm trên 544.CNC).
+ *   + KHÓA CỨNG: toàn thân nhát xẻ (từ 8 mm sau chân mồi) phải cách mọi vách phôi song song >= 20 mm (544.CNC),
+ *     và ngoài chân dốc 35 mm cách mọi cạnh phôi kể cả cạnh vát xiên >= 20 mm.
  *   + Cấm chạy bám sát < 10 mm dọc đa giác tôn thừa khi phía đối diện bị kẹp < 50 mm (277.CNC).
  */
-function inspectCorridorForRelief(p1, p2, allPartGeos, keepPolygons, scanBounds) {
+function inspectCorridorForRelief(
+  p1,
+  p2,
+  allPartGeos,
+  keepPolygons,
+  scanBounds,
+  checkEndCorridor = false,
+) {
   const isVertical = Math.abs(p1.x - p2.x) <= 0.25;
   const isHorizontal = Math.abs(p1.y - p2.y) <= 0.25;
   if (!isVertical && !isHorizontal) {
@@ -3935,11 +4065,27 @@ function inspectCorridorForRelief(p1, p2, allPartGeos, keepPolygons, scanBounds)
     if (m.width < startClearWidth) startClearWidth = m.width;
   }
 
+  if (checkEndCorridor) {
+    for (const off of [0, 2, 6]) {
+      if (off > bodyLen) continue;
+      const sx = clampedEnd.x - ux * off;
+      const sy = clampedEnd.y - uy * off;
+      const m = measureCorridorAtSample(sx, sy, isVertical, allPartGeos, keepPolygons, scanBounds);
+      if (m.inside) return { ok: false, startClearWidth: 0, minBodySideClear: 0 };
+      if (m.width < MIN_RELIEF_CORRIDOR_WIDTH_MM) {
+        return { ok: false, startClearWidth: 0, minBodySideClear: 0 };
+      }
+      if (m.width < startClearWidth) startClearWidth = m.width;
+    }
+  }
+
   // Lớp 3: Kiểm tra bề rộng thoáng >= 30 mm & KHÓA CỨNG vách phôi song song >= 20 mm dọc TOÀN THÂN nhát xẻ
   let minBodySideClear = Number.POSITIVE_INFINITY;
+  const sideScoreMargin = bodyLen >= 60 ? 25 : 8;
   for (let i = 0; i <= steps; i += 1) {
     const frac = i / steps;
     const distFromStart = bodyLen * frac;
+    const distFromEnd = bodyLen - distFromStart;
     const sx = p1.x + (clampedEnd.x - p1.x) * frac;
     const sy = p1.y + (clampedEnd.y - p1.y) * frac;
     const m = measureCorridorAtSample(sx, sy, isVertical, allPartGeos, keepPolygons, scanBounds);
@@ -3947,16 +4093,26 @@ function inspectCorridorForRelief(p1, p2, allPartGeos, keepPolygons, scanBounds)
     if (m.width < MIN_RELIEF_CORRIDOR_WIDTH_MM) {
       return { ok: false, startClearWidth: 0, minBodySideClear: 0 };
     }
-    if (distFromStart >= 8) {
-      const minPartSide = Math.min(m.partDA, m.partDB);
-      if (minPartSide < RELIEF_PARALLEL_WALL_MIN_CLEARANCE_MM - 0.05) {
+    if (distFromStart >= 8 && (!checkEndCorridor || distFromEnd >= 8)) {
+      const minParallelSide = Math.min(m.parDA, m.parDB);
+      if (minParallelSide < RELIEF_PARALLEL_WALL_MIN_CLEARANCE_MM - 0.05) {
         return { ok: false, startClearWidth: 0, minBodySideClear: 0 };
+      }
+      if (distFromStart >= 35 && (!checkEndCorridor || distFromEnd >= 35)) {
+        const minPartSide = Math.min(m.partDA, m.partDB);
+        if (minPartSide < RELIEF_PARALLEL_WALL_MIN_CLEARANCE_MM - 0.05) {
+          return { ok: false, startClearWidth: 0, minBodySideClear: 0 };
+        }
       }
       const minAnySide = Math.min(m.dA, m.dB);
       if (minAnySide < RELIEF_SIDE_WALL_MIN_CLEARANCE_MM && Math.max(m.dA, m.dB) < 50) {
         return { ok: false, startClearWidth: 0, minBodySideClear: 0 };
       }
-      if (minAnySide < minBodySideClear) {
+      if (
+        distFromStart >= sideScoreMargin &&
+        (!checkEndCorridor || distFromEnd >= sideScoreMargin) &&
+        minAnySide < minBodySideClear
+      ) {
         minBodySideClear = minAnySide;
       }
     }
@@ -3969,7 +4125,14 @@ function inspectCorridorForRelief(p1, p2, allPartGeos, keepPolygons, scanBounds)
   };
 }
 
-function evaluateReliefSegmentSafety(p1, p2, allPartGeos, keepPolygons, scanBounds) {
+function evaluateReliefSegmentSafety(
+  p1,
+  p2,
+  allPartGeos,
+  keepPolygons,
+  scanBounds,
+  checkEndCorridor = false,
+) {
   if (dist2D(p1, p2) < MIN_RELIEF_CUT_MM) {
     return { ok: false, startClearWidth: 0, minBodySideClear: 0 };
   }
@@ -3991,24 +4154,61 @@ function evaluateReliefSegmentSafety(p1, p2, allPartGeos, keepPolygons, scanBoun
   const minD = minDistanceSegmentToParts(p1, p2, allPartGeos, 0.35);
   if (minD < 0.3) return { ok: false, startClearWidth: 0, minBodySideClear: 0 };
 
-  const samples = Math.max(6, Math.ceil(dist2D(p1, p2) / 10));
-  for (let i = 0; i <= samples; i += 1) {
-    const t = i / samples;
-    const pt = { x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t };
-    for (const kp of keepPolygons) {
-      if (kp.points?.length >= 3 && isPointInPolygon(pt, kp.points)) {
+  const segMinX = Math.min(p1.x, p2.x);
+  const segMaxX = Math.max(p1.x, p2.x);
+  const segMinY = Math.min(p1.y, p2.y);
+  const segMaxY = Math.max(p1.y, p2.y);
+  const remClear = RELIEF_MIN_REMNANT_CLEARANCE_MM;
+  const midPt = { x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5 };
+
+  for (const kp of keepPolygons || []) {
+    if (!kp.points || kp.points.length < 3 || !kp.bounds) continue;
+    const bMinX = kp.bounds.x1 ?? kp.bounds.minX;
+    const bMaxX = kp.bounds.x2 ?? kp.bounds.maxX;
+    const bMinY = kp.bounds.y1 ?? kp.bounds.minY;
+    const bMaxY = kp.bounds.y2 ?? kp.bounds.maxY;
+    if (
+      segMaxX < bMinX - remClear - 0.2 ||
+      segMinX > bMaxX + remClear + 0.2 ||
+      segMaxY < bMinY - remClear - 0.2 ||
+      segMinY > bMaxY + remClear + 0.2
+    ) {
+      continue;
+    }
+    if (
+      isPointInPolygon(p1, kp.points) ||
+      isPointInPolygon(p2, kp.points) ||
+      isPointInPolygon(midPt, kp.points)
+    ) {
+      return { ok: false, startClearWidth: 0, minBodySideClear: 0 };
+    }
+    for (let i = 0; i < kp.points.length; i += 1) {
+      const dRem = segmentToSegmentDist(
+        p1,
+        p2,
+        kp.points[i],
+        kp.points[(i + 1) % kp.points.length],
+      );
+      if (dRem < remClear - 1e-4) {
         return { ok: false, startClearWidth: 0, minBodySideClear: 0 };
       }
     }
   }
 
-  return inspectCorridorForRelief(p1, p2, allPartGeos, keepPolygons, scanBounds);
+  return inspectCorridorForRelief(
+    p1,
+    p2,
+    allPartGeos,
+    keepPolygons,
+    scanBounds,
+    checkEndCorridor,
+  );
 }
 
 /**
  * Lớp 1 khóa chống khe hẹp: sau khi trừ toàn bộ đa giác tôn thừa Tầng 1 (keepOuterPolygons),
- * chạy Morphological Opening bán kính R = minShortMm / 2 (50 mm) để bóc sạch mọi đuôi hành lang mỏng
- * giữa phôi và tôn thừa (diệt gốc hành lang 32.6–44.8 mm trên 277.CNC), chỉ giữ các túi đặc nặng >= 0.15 m².
+ * gieo mầm bằng Opening R = minShortMm / 2 (50 mm) để diệt gốc hành lang mỏng (< 100 mm),
+ * rồi phục hồi góc nhọn tam giác/cạnh vát đơn điệu trong Opening R = 15 mm (tối đa 220 mm).
  */
 function buildPostKeepResidualMask(outerMap, keepOuterPolygons, scanBounds) {
   const { cols, rows, cellMm, freeRaw } = outerMap;
@@ -4037,57 +4237,405 @@ function buildPostKeepResidualMask(outerMap, keepOuterPolygons, scanBounds) {
   return residualRaw;
 }
 
-function extractPostKeepHeavyPockets(outerMap, residualRaw, scanBounds, minShortMm) {
-  const { cols, rows, cellMm } = outerMap;
+function openMaskWithRadius(mask, distSq, cols, rows, cellMm, radiusMm) {
   const total = cols * rows;
-
-  const distSq = computeSquaredEDT(residualRaw, cols, rows, 0);
-  const openRadiusCells = Math.max(1, (minShortMm * 0.5) / cellMm);
-  const openRadiusSq = openRadiusCells * openRadiusCells;
+  const rCells = Math.max(1, radiusMm / cellMm);
+  const rSq = rCells * rCells;
   const eroded = new Uint8Array(total);
   let hasEroded = false;
   for (let i = 0; i < total; i += 1) {
-    if (residualRaw[i] && distSq[i] >= openRadiusSq) {
+    if (mask[i] && distSq[i] >= rSq) {
       eroded[i] = 1;
       hasEroded = true;
     }
   }
+  if (!hasEroded) return null;
+  const opened = new Uint8Array(total);
+  const distSqToEroded = computeSquaredEDT(eroded, cols, rows, 1);
+  for (let i = 0; i < total; i += 1) {
+    if (mask[i] && distSqToEroded[i] <= rSq + 1e-6) {
+      opened[i] = 1;
+    }
+  }
+  return opened;
+}
 
-  const residualOpened = new Uint8Array(total);
-  if (hasEroded) {
-    const distSqToEroded = computeSquaredEDT(eroded, cols, rows, 1);
-    for (let i = 0; i < total; i += 1) {
-      if (residualRaw[i] && distSqToEroded[i] <= openRadiusSq + 1e-6) {
-        residualOpened[i] = 1;
+function buildDiskOffsets(rCells) {
+  const rInt = Math.floor(rCells);
+  const rSq = rCells * rCells + 1e-6;
+  const dcs = [];
+  const drs = [];
+  for (let dr = -rInt; dr <= rInt; dr += 1) {
+    for (let dc = -rInt; dc <= rInt; dc += 1) {
+      if (dc === 0 && dr === 0) continue;
+      if (dc * dc + dr * dr <= rSq) {
+        dcs.push(dc);
+        drs.push(dr);
       }
     }
   }
+  return { dcs: Int8Array.from(dcs), drs: Int8Array.from(drs), count: dcs.length };
+}
 
-  const rawPockets = extractConnectedPockets(
-    residualOpened,
-    cols,
-    rows,
-    cellMm,
-    scanBounds,
-    HEAVY_POCKET_MIN_AREA_MM2,
-  );
+function isPocketSandwichedByRemnant(pocket, side, keepOuterPolygons, scanBounds) {
+  const pb = pocket.bounds;
+  if (!keepOuterPolygons?.length || !pb) return false;
+  const adjTol = 25;
+  if (side === 'left') {
+    return keepOuterPolygons.some((kp) => {
+      const b = kp.bounds;
+      if (!b) return false;
+      const bMinX = b.x1 ?? b.minX;
+      const bMinY = b.y1 ?? b.minY;
+      const bMaxY = b.y2 ?? b.maxY;
+      if (bMinX > scanBounds.minX + 1.0) return false;
+      const adjacentAbove = bMinY >= pb.y2 - 20 && bMinY <= pb.y2 + adjTol;
+      const adjacentBelow = bMaxY <= pb.y1 + 20 && bMaxY >= pb.y1 - adjTol;
+      return adjacentAbove || adjacentBelow;
+    });
+  }
+  if (side === 'bottom') {
+    return keepOuterPolygons.some((kp) => {
+      const b = kp.bounds;
+      if (!b) return false;
+      const bMinY = b.y1 ?? b.minY;
+      const bMinX = b.x1 ?? b.minX;
+      const bMaxX = b.x2 ?? b.maxX;
+      if (bMinY > scanBounds.minY + 1.0) return false;
+      const adjacentRight = bMinX >= pb.x2 - 20 && bMinX <= pb.x2 + adjTol;
+      const adjacentLeft = bMaxX <= pb.x1 + 20 && bMaxX >= pb.x1 - adjTol;
+      return adjacentRight || adjacentLeft;
+    });
+  }
+  return false;
+}
 
-  const heavyPockets = [];
-  for (const pocket of rawPockets) {
-    const pb = pocket.bounds;
-    const shortDim = Math.min(pb.width, pb.height);
-    const longDim = Math.max(pb.width, pb.height);
-    if (shortDim < 140 || longDim < 250) continue;
-    heavyPockets.push({
-      ...pocket,
-      id: `heavy-${heavyPockets.length + 1}`,
-      gridCols: cols,
-      gridRows: rows,
-      cellMm,
+function extractPostKeepHeavyPockets(
+  outerMap,
+  residualRaw,
+  scanBounds,
+  minShortMm,
+  keepOuterPolygons = [],
+) {
+  const { cols, rows, cellMm } = outerMap;
+  const total = cols * rows;
+
+  const distSq = computeSquaredEDT(residualRaw, cols, rows, 0);
+  const seedMask = openMaskWithRadius(residualRaw, distSq, cols, rows, cellMm, minShortMm * 0.5);
+  if (!seedMask) return [];
+
+  // 1. Gieo mầm từ Opening R = minShort/2 (50 mm) để chống dính khe hẹp
+  const labels = new Int32Array(total);
+  const bfsQ = new Int32Array(total);
+  const seedMeta = [null];
+  let numSeeds = 0;
+  let allCount = 0;
+
+  for (let i = 0; i < total; i += 1) {
+    if (!seedMask[i] || labels[i]) continue;
+    numSeeds += 1;
+    let head = allCount;
+    let sMinC = cols;
+    let sMaxC = -1;
+    let sMinR = rows;
+    let sMaxR = -1;
+    const startCount = allCount;
+    bfsQ[allCount++] = i;
+    labels[i] = numSeeds;
+
+    while (head < allCount) {
+      const cur = bfsQ[head++];
+      const r = (cur / cols) | 0;
+      const c = cur - r * cols;
+      if (c < sMinC) sMinC = c;
+      if (c > sMaxC) sMaxC = c;
+      if (r < sMinR) sMinR = r;
+      if (r > sMaxR) sMaxR = r;
+
+      if (c > 0 && seedMask[cur - 1] && !labels[cur - 1]) {
+        labels[cur - 1] = numSeeds;
+        bfsQ[allCount++] = cur - 1;
+      }
+      if (c + 1 < cols && seedMask[cur + 1] && !labels[cur + 1]) {
+        labels[cur + 1] = numSeeds;
+        bfsQ[allCount++] = cur + 1;
+      }
+      if (r > 0 && seedMask[cur - cols] && !labels[cur - cols]) {
+        labels[cur - cols] = numSeeds;
+        bfsQ[allCount++] = cur - cols;
+      }
+      if (r + 1 < rows && seedMask[cur + cols] && !labels[cur + cols]) {
+        labels[cur + cols] = numSeeds;
+        bfsQ[allCount++] = cur + cols;
+      }
+    }
+
+    seedMeta.push({
+      seedAreaMm2: (allCount - startCount) * cellMm * cellMm,
+      seedW: (sMaxC - sMinC + 1) * cellMm,
+      seedH: (sMaxR - sMinR + 1) * cellMm,
     });
   }
 
-  return heavyPockets;
+  if (numSeeds === 0) return [];
+
+  // 2. Phục hồi góc nhọn đơn điệu trong Opening R = 15 mm bằng tra cứu đĩa tròn trực tiếp (0 EDT phụ)
+  const tipRCells = Math.max(1, POCKET_CORNER_RECOVERY_TIP_RADIUS_MM / cellMm);
+  const tipRSq = tipRCells * tipRCells;
+  const tipDisk = buildDiskOffsets(tipRCells);
+  const isInTipMask = (idx, r, c) => {
+    if (!residualRaw[idx]) return false;
+    if (distSq[idx] >= tipRSq) return true;
+    const { dcs, drs, count } = tipDisk;
+    for (let k = 0; k < count; k += 1) {
+      const nc = c + dcs[k];
+      const nr = r + drs[k];
+      if (nc >= 0 && nc < cols && nr >= 0 && nr < rows) {
+        const j = nr * cols + nc;
+        if (residualRaw[j] && distSq[j] >= tipRSq) return true;
+      }
+    }
+    return false;
+  };
+
+  const steps = new Int16Array(total);
+  const maxCornerSteps = Math.ceil(POCKET_CORNER_RECOVERY_MAX_DIST_MM / cellMm);
+  let bh = 0;
+  let bt = allCount;
+
+  const tryExpandCorner = (nb, nr, nc, lbl, curD, nextStep) => {
+    if (labels[nb] !== 0 || distSq[nb] > curD + 1.5 || !isInTipMask(nb, nr, nc)) return;
+    labels[nb] = lbl;
+    steps[nb] = nextStep;
+    bfsQ[bt++] = nb;
+  };
+
+  while (bh < bt) {
+    const cur = bfsQ[bh++];
+    const nextStep = steps[cur] + 1;
+    if (nextStep > maxCornerSteps) continue;
+    const lbl = labels[cur];
+    const curD = distSq[cur];
+    const r = (cur / cols) | 0;
+    const c = cur - r * cols;
+    if (c > 0) tryExpandCorner(cur - 1, r, c - 1, lbl, curD, nextStep);
+    if (c + 1 < cols) tryExpandCorner(cur + 1, r, c + 1, lbl, curD, nextStep);
+    if (r > 0) tryExpandCorner(cur - cols, r - 1, c, lbl, curD, nextStep);
+    if (r + 1 < rows) tryExpandCorner(cur + cols, r + 1, c, lbl, curD, nextStep);
+  }
+
+  // 3. Phục hồi thêm tối đa 5 ô (25 mm) chóp nhọn đơn điệu giảm distSq trong residualRaw
+  const tipSteps = new Int8Array(total);
+  let th = 0;
+  let tt = bt;
+
+  const tryExpandTip = (nb, lbl, curD, nextStep) => {
+    if (labels[nb] !== 0 || !residualRaw[nb] || distSq[nb] >= curD) return;
+    labels[nb] = lbl;
+    tipSteps[nb] = nextStep;
+    bfsQ[tt++] = nb;
+  };
+
+  while (th < tt) {
+    const cur = bfsQ[th++];
+    const nextStep = tipSteps[cur] + 1;
+    if (nextStep > 5) continue;
+    const lbl = labels[cur];
+    const curD = distSq[cur];
+    const r = (cur / cols) | 0;
+    const c = cur - r * cols;
+    if (c > 0) tryExpandTip(cur - 1, lbl, curD, nextStep);
+    if (c + 1 < cols) tryExpandTip(cur + 1, lbl, curD, nextStep);
+    if (r > 0) tryExpandTip(cur - cols, lbl, curD, nextStep);
+    if (r + 1 < rows) tryExpandTip(cur + cols, lbl, curD, nextStep);
+  }
+
+  // 4. Gom thống kê trực tiếp trên bfsQ[0..tt-1] (0 quét toàn lưới) và áp ngưỡng diện tích chuẩn
+  const stats = Array.from({ length: numSeeds + 1 }, () => ({
+    cells: [],
+    minC: cols,
+    maxC: -1,
+    minR: rows,
+    maxR: -1,
+    sx: 0,
+    sy: 0,
+  }));
+  for (let k = 0; k < tt; k += 1) {
+    const i = bfsQ[k];
+    const lbl = labels[i];
+    const st = stats[lbl];
+    st.cells.push(i);
+    const r = (i / cols) | 0;
+    const c = i - r * cols;
+    if (c < st.minC) st.minC = c;
+    if (c > st.maxC) st.maxC = c;
+    if (r < st.minR) st.minR = r;
+    if (r > st.maxR) st.maxR = r;
+    st.sx += scanBounds.minX + (c + 0.5) * cellMm;
+    st.sy += scanBounds.minY + (r + 0.5) * cellMm;
+  }
+
+  const heavyPockets = [];
+  for (let lbl = 1; lbl <= numSeeds; lbl += 1) {
+    const st = stats[lbl];
+    const sm = seedMeta[lbl];
+    if (!st.cells.length) continue;
+    const areaMm2 = st.cells.length * cellMm * cellMm;
+    if (areaMm2 < TRAPPED_EDGE_POCKET_MIN_AREA_MM2) continue;
+
+    const x1 = scanBounds.minX + st.minC * cellMm;
+    const x2 = Math.min(scanBounds.maxX, scanBounds.minX + (st.maxC + 1) * cellMm);
+    const y1 = scanBounds.minY + st.minR * cellMm;
+    const y2 = Math.min(scanBounds.maxY, scanBounds.minY + (st.maxR + 1) * cellMm);
+    const w = x2 - x1;
+    const h = y2 - y1;
+    // Giữ điều kiện chiều ngắn trên mầm R=50 (>= 140 mm) để không hút nhầm dải hẹp biên Trên (13946.CNC)
+    if (Math.min(sm.seedW, sm.seedH) < 140 || Math.max(w, h) < 250) continue;
+
+    const candidate = {
+      cellCount: st.cells.length,
+      areaMm2,
+      seedAreaMm2: sm.seedAreaMm2,
+      areaM2: Number((areaMm2 / 1e6).toFixed(4)),
+      bounds: {
+        x1: round1(x1),
+        x2: round1(x2),
+        y1: round1(y1),
+        y2: round1(y2),
+        width: round1(w),
+        height: round1(h),
+      },
+      centroid: {
+        x: round1(st.sx / st.cells.length),
+        y: round1(st.sy / st.cells.length),
+      },
+      touchesLeft: st.minC <= 1,
+      touchesRight: st.maxC >= cols - 2,
+      touchesBottom: st.minR <= 1,
+      touchesTop: st.maxR >= rows - 2,
+      cells: Int32Array.from(st.cells),
+      gridCols: cols,
+      gridRows: rows,
+      cellMm,
+    };
+
+    const trappedLeft =
+      candidate.touchesLeft &&
+      isPocketSandwichedByRemnant(candidate, 'left', keepOuterPolygons, scanBounds);
+    const trappedBottom =
+      candidate.touchesBottom &&
+      isPocketSandwichedByRemnant(candidate, 'bottom', keepOuterPolygons, scanBounds);
+    const minAreaThresholdMm2 =
+      trappedLeft || trappedBottom ? TRAPPED_EDGE_POCKET_MIN_AREA_MM2 : HEAVY_POCKET_MIN_AREA_MM2;
+    if (areaMm2 < minAreaThresholdMm2) continue;
+
+    heavyPockets.push({
+      ...candidate,
+      trappedLeft,
+      trappedBottom,
+      minAreaThresholdMm2,
+    });
+  }
+
+  heavyPockets.sort((a, b) => b.areaMm2 - a.areaMm2);
+  return heavyPockets.map((p, idx) => ({
+    ...p,
+    id: `heavy-${idx + 1}`,
+  }));
+}
+
+/**
+ * Khóa cứng hướng cắt mọi đường chẻ ra 4 biên tấm (X=0, Y=0, Y=maxY/actualYMax, X=ripCut):
+ * - Nếu 1 đầu nằm trong tấm và 1 đầu chạm/vượt biên -> bắt buộc chẻ từ TRONG ra NGOÀI BIÊN, preserveDirection = true.
+ * - Nếu cả 2 đầu đều sát/vượt biên -> ưu tiên đảo hoặc lùi điểm đục mồi vào an toàn trong [0..maxX] x [0..maxY], preserveDirection = true.
+ */
+function isPointOutsideNominalSheet(pt, scanBounds) {
+  const minX = scanBounds.minX ?? 0;
+  const maxX = scanBounds.maxX ?? Number.POSITIVE_INFINITY;
+  const minY = scanBounds.minY ?? 0;
+  const maxY = scanBounds.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
+  return (
+    pt.x < minX - 0.05 ||
+    pt.x > maxX + 0.05 ||
+    pt.y < minY - 0.05 ||
+    pt.y > maxY + 0.05
+  );
+}
+
+function isPointAtOrOutsideSheetBoundary(pt, scanBounds) {
+  const minX = scanBounds.minX ?? 0;
+  const maxX = scanBounds.maxX ?? Number.POSITIVE_INFINITY;
+  const minY = scanBounds.minY ?? 0;
+  const maxY = scanBounds.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
+  return (
+    pt.x <= minX + 0.1 ||
+    pt.x >= maxX - 0.1 ||
+    pt.y <= minY + 0.1 ||
+    pt.y >= maxY - 0.1
+  );
+}
+
+function reverseSimpleOpenContour(contour) {
+  const segs = (contour.segments || [])
+    .slice()
+    .reverse()
+    .map((s) => ({
+      ...s,
+      from: { ...s.to },
+      to: { ...s.from },
+    }));
+  return {
+    ...contour,
+    startPoint: { ...contour.endPoint },
+    endPoint: { ...contour.startPoint },
+    segments: segs,
+  };
+}
+
+export function enforceOutwardBoundaryDirection(contour, scanBounds) {
+  if (!contour || !contour.startPoint || !contour.endPoint || !scanBounds) {
+    return contour;
+  }
+
+  const startAtBoundary = isPointAtOrOutsideSheetBoundary(contour.startPoint, scanBounds);
+  const endAtBoundary = isPointAtOrOutsideSheetBoundary(contour.endPoint, scanBounds);
+  if (!startAtBoundary && !endAtBoundary) {
+    return contour;
+  }
+
+  let out = contour;
+  if (startAtBoundary && !endAtBoundary) {
+    out = reverseSimpleOpenContour(out);
+  } else if (startAtBoundary && endAtBoundary) {
+    const startOutside = isPointOutsideNominalSheet(out.startPoint, scanBounds);
+    const endOutside = isPointOutsideNominalSheet(out.endPoint, scanBounds);
+    if (startOutside && !endOutside) {
+      out = reverseSimpleOpenContour(out);
+    } else if (startOutside && endOutside) {
+      const minX = scanBounds.minX ?? 0;
+      const maxX = scanBounds.maxX ?? Number.POSITIVE_INFINITY;
+      const minY = scanBounds.minY ?? 0;
+      const maxY = scanBounds.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM;
+      const safeStart = {
+        x: round1(Math.max(minX, Math.min(maxX, out.startPoint.x))),
+        y: round1(Math.max(minY, Math.min(maxY, out.startPoint.y))),
+        z: out.startPoint.z ?? 0,
+      };
+      const updatedSegs = (out.segments || []).map((s, idx) =>
+        idx === 0 ? { ...s, from: { ...safeStart } } : { ...s },
+      );
+      out = {
+        ...out,
+        startPoint: safeStart,
+        segments: updatedSegs,
+      };
+    }
+  }
+
+  return {
+    ...out,
+    preserveDirection: true,
+  };
 }
 
 /**
@@ -4115,17 +4663,24 @@ function buildPocketAxisPrefixSum(pocket, axis) {
 }
 
 /**
- * Tính 1 nhát xẻ độc lập bảo toàn Khung chữ L (giữ liền Trái X=0 & Dưới Y=0) cho 1 túi đặc nặng >= 0.15 m²
- * chưa nối cầu qua được (Lát 3C-5):
- * - Bỏ ưu tiên đoạn thẳng dài nhất (tránh dính sát mép phôi 2 mm như 544.CNC).
- * - Bắt buộc chia cân bằng diện tích 2 nửa (35%–65%), tối đa hóa khoảng cách 2 bên,
- *   và khóa cứng toàn thân nhát xẻ cách mọi vách phôi song song >= 20 mm.
+ * Tính 1 nhát xẻ độc lập theo diện tích cho 1 túi phế liệu lớn chưa có cầu nối chẻ xương:
+ * - Hỗ trợ đủ 5 dạng khoang: Trên, Dưới, Trái (cắt ra X=0 khi bị kẹp giữa phôi và tôn thừa),
+ *   Phải (ra đường cắt đứt) và Nội bộ (quét cả phương Đứng & Ngang).
+ * - Chia cân bằng diện tích 2 nửa (35%–65%), khóa cứng vách phôi song song >= 20 mm,
+ *   cách đa giác tôn thừa >= 1.0 mm, bù standoff cạnh vát >= 0.4 mm,
+ *   và khóa cứng hướng cắt ra biên (trong -> ngoài biên, preserveDirection: true).
  */
-function computeReliefContourForPocket(pocket, allPartGeos, keepOuterPolygons, scanBounds) {
-  if (!pocket.touchesTop && !pocket.touchesBottom && !pocket.touchesLeft) return null;
+function computeReliefContourForPocket(pocket, rawPartGeos, keepOuterPolygons, scanBounds) {
   const pb = pocket.bounds;
   const cellMm = pocket.cellMm || GRID_CELL_MM;
   const totalCells = Math.max(1, pocket.cellCount || pocket.cells?.length || 1);
+  const allPartGeos = (rawPartGeos || []).filter(
+    (pg) =>
+      pg.bounds.maxX >= pb.x1 - 610 &&
+      pg.bounds.minX <= pb.x2 + 610 &&
+      pg.bounds.maxY >= pb.y1 - 610 &&
+      pg.bounds.minY <= pb.y2 + 610,
+  );
 
   const isBetterCandidate = (cand, best) => {
     if (!best) return true;
@@ -4168,11 +4723,11 @@ function computeReliefContourForPocket(pocket, allPartGeos, keepOuterPolygons, s
 
       yStart = round1(Math.max(pb.y1, yStart));
       if (yStart > scanBounds.maxY - 0.1) continue;
-      const p1 = { x: rx, y: yStart, z: 0 };
+      const p1 = ensureEuclideanPartStandoff({ x: rx, y: yStart, z: 0 }, 0, 1, allPartGeos);
       const p2 = { x: rx, y: scanBounds.actualYMax, z: 0 };
       const len = p2.y - p1.y;
       if (len < MIN_RELIEF_CUT_MM) continue;
-      const bodyLen = Math.max(0, scanBounds.maxY - yStart);
+      const bodyLen = Math.max(0, scanBounds.maxY - p1.y);
 
       const check = evaluateReliefSegmentSafety(p1, p2, allPartGeos, keepOuterPolygons, scanBounds);
       if (!check.ok) continue;
@@ -4191,14 +4746,18 @@ function computeReliefContourForPocket(pocket, allPartGeos, keepOuterPolygons, s
         best = cand;
       }
     }
-    if (!best) return null;
-    return makeContourFromPoints([best.p1, best.p2], 'frame_relief', {
-      reliefKind: 'heavy_pocket_top',
-      pocketId: pocket.id,
-      chopX: best.rx,
-      triggerX: best.rx,
-      preserveDirection: true,
-    });
+    if (best) {
+      return enforceOutwardBoundaryDirection(
+        makeContourFromPoints([best.p1, best.p2], 'frame_relief', {
+          reliefKind: 'heavy_pocket_top',
+          pocketId: pocket.id,
+          chopX: best.rx,
+          triggerX: best.rx,
+          preserveDirection: true,
+        }),
+        scanBounds,
+      );
+    }
   }
 
   if (pocket.touchesBottom) {
@@ -4207,7 +4766,9 @@ function computeReliefContourForPocket(pocket, allPartGeos, keepOuterPolygons, s
     let best = null;
     const xStart = Math.max(scanBounds.minX + 10, pb.x1 + 20);
     const xEnd = Math.min(scanBounds.maxX - 10, pb.x2 - 20);
-    const stopY = round1(Math.max(1.0, scanBounds.partsMinY));
+    const stopY = pocket.trappedBottom
+      ? scanBounds.actualYMin
+      : round1(Math.max(1.0, scanBounds.partsMinY));
 
     for (let x = xStart; x <= xEnd; x += 5) {
       const rx = round1(x);
@@ -4233,7 +4794,7 @@ function computeReliefContourForPocket(pocket, allPartGeos, keepOuterPolygons, s
         if (a > stopY + 1 && a < yStart) yStart = a;
       }
       yStart = round1(Math.min(pb.y2, yStart));
-      const p1 = { x: rx, y: yStart, z: 0 };
+      const p1 = ensureEuclideanPartStandoff({ x: rx, y: yStart, z: 0 }, 0, -1, allPartGeos);
       const p2 = { x: rx, y: stopY, z: 0 };
       const len = p1.y - p2.y;
       if (len < MIN_RELIEF_CUT_MM) continue;
@@ -4255,14 +4816,18 @@ function computeReliefContourForPocket(pocket, allPartGeos, keepOuterPolygons, s
         best = cand;
       }
     }
-    if (!best) return null;
-    return makeContourFromPoints([best.p1, best.p2], 'frame_relief', {
-      reliefKind: 'heavy_pocket_bottom',
-      pocketId: pocket.id,
-      chopX: best.rx,
-      triggerX: best.rx,
-      preserveDirection: true,
-    });
+    if (best) {
+      return enforceOutwardBoundaryDirection(
+        makeContourFromPoints([best.p1, best.p2], 'frame_relief', {
+          reliefKind: 'heavy_pocket_bottom',
+          pocketId: pocket.id,
+          chopX: best.rx,
+          triggerX: best.rx,
+          preserveDirection: true,
+        }),
+        scanBounds,
+      );
+    }
   }
 
   if (pocket.touchesLeft) {
@@ -4271,7 +4836,9 @@ function computeReliefContourForPocket(pocket, allPartGeos, keepOuterPolygons, s
     let best = null;
     const yStartLim = Math.max(scanBounds.minY + 10, pb.y1 + 20);
     const yEndLim = Math.min(scanBounds.maxY - 10, pb.y2 - 20);
-    const stopX = round1(Math.max(1.0, scanBounds.partsMinX));
+    const stopX = pocket.trappedLeft
+      ? scanBounds.actualXMin
+      : round1(Math.max(1.0, scanBounds.partsMinX));
 
     for (let y = yStartLim; y <= yEndLim; y += 5) {
       const ry = round1(y);
@@ -4297,7 +4864,7 @@ function computeReliefContourForPocket(pocket, allPartGeos, keepOuterPolygons, s
         if (a > stopX + 1 && a < xStart) xStart = a;
       }
       xStart = round1(Math.min(pb.x2, xStart));
-      const p1 = { x: xStart, y: ry, z: 0 };
+      const p1 = ensureEuclideanPartStandoff({ x: xStart, y: ry, z: 0 }, -1, 0, allPartGeos);
       const p2 = { x: stopX, y: ry, z: 0 };
       const len = p1.x - p2.x;
       if (len < MIN_RELIEF_CUT_MM) continue;
@@ -4319,17 +4886,229 @@ function computeReliefContourForPocket(pocket, allPartGeos, keepOuterPolygons, s
         best = cand;
       }
     }
-    if (!best) return null;
-    return makeContourFromPoints([best.p1, best.p2], 'frame_relief', {
-      reliefKind: 'heavy_pocket_left',
-      pocketId: pocket.id,
-      chopX: round1(best.p1.x),
-      triggerX: round1(best.p1.x),
-      preserveDirection: true,
-    });
+    if (best) {
+      return enforceOutwardBoundaryDirection(
+        makeContourFromPoints([best.p1, best.p2], 'frame_relief', {
+          reliefKind: 'heavy_pocket_left',
+          pocketId: pocket.id,
+          chopX: round1(best.p1.x),
+          triggerX: round1(best.p1.x),
+          preserveDirection: true,
+        }),
+        scanBounds,
+      );
+    }
   }
 
-  return null;
+  if (pocket.touchesRight) {
+    const prefixY = buildPocketAxisPrefixSum(pocket, 'y');
+    const minDeepBodyLen = Math.max(MIN_RELIEF_CUT_MM, Math.min(100, pb.width * 0.45));
+    let best = null;
+    const yStartLim = Math.max(scanBounds.minY + 10, pb.y1 + 20);
+    const yEndLim = Math.min(scanBounds.maxY - 10, pb.y2 - 20);
+    const stopX = scanBounds.maxX;
+
+    for (let y = yStartLim; y <= yEndLim; y += 5) {
+      const ry = round1(y);
+      const rowIdx = Math.max(
+        0,
+        Math.min(pocket.gridRows, Math.round((ry - scanBounds.minY) / cellMm)),
+      );
+      const splitRatio = prefixY[rowIdx] / totalCells;
+      if (splitRatio < 0.2 || splitRatio > 0.8) continue;
+
+      const blocked = getBlockedXIntervalsAtY(
+        ry,
+        allPartGeos,
+        keepOuterPolygons,
+        scanBounds,
+        RELIEF_STANDOFF_MM,
+      );
+      const rightBlocked = blocked.some(([a, b]) => stopX >= a && stopX <= b);
+      if (rightBlocked) continue;
+
+      let xStart = pb.x1;
+      for (const [, b] of blocked) {
+        if (b < stopX - 1 && b > xStart) xStart = b;
+      }
+      xStart = round1(Math.max(pb.x1, xStart));
+      const p1 = ensureEuclideanPartStandoff({ x: xStart, y: ry, z: 0 }, 1, 0, allPartGeos);
+      const p2 = { x: stopX, y: ry, z: 0 };
+      const len = p2.x - p1.x;
+      if (len < MIN_RELIEF_CUT_MM) continue;
+
+      const check = evaluateReliefSegmentSafety(p1, p2, allPartGeos, keepOuterPolygons, scanBounds);
+      if (!check.ok) continue;
+
+      const inBalance =
+        splitRatio >= RELIEF_AREA_BALANCE_MIN_RATIO &&
+        splitRatio <= RELIEF_AREA_BALANCE_MAX_RATIO;
+      const tier = inBalance ? (len >= minDeepBodyLen ? 0 : 1) : 2;
+      const cappedSideClear = Math.min(check.minBodySideClear, 150);
+      const balancePenalty = Math.abs(splitRatio - 0.5) * 350;
+      const score =
+        cappedSideClear * 2.5 - balancePenalty - Math.abs(ry - pocket.centroid.y) * 0.02;
+
+      const cand = { p1, p2, ry, tier, score };
+      if (isBetterCandidate(cand, best)) {
+        best = cand;
+      }
+    }
+    if (best) {
+      return enforceOutwardBoundaryDirection(
+        makeContourFromPoints([best.p1, best.p2], 'frame_relief', {
+          reliefKind: 'heavy_pocket_right',
+          pocketId: pocket.id,
+          chopX: round1(best.p1.x),
+          triggerX: round1(best.p1.x),
+          preserveDirection: true,
+        }),
+        scanBounds,
+      );
+    }
+  }
+
+  // Khoang nội bộ (kẹp kín giữa các phôi và/hoặc tôn thừa Tầng 1): quét cả phương Đứng & Ngang
+  const prefixX = buildPocketAxisPrefixSum(pocket, 'x');
+  const prefixY = buildPocketAxisPrefixSum(pocket, 'y');
+  let bestInternal = null;
+
+  const xStart = Math.max(scanBounds.minX + 10, pb.x1 + 20);
+  const xEnd = Math.min(scanBounds.maxX - 10, pb.x2 - 20);
+  for (let x = xStart; x <= xEnd; x += 5) {
+    const rx = round1(x);
+    const colIdx = Math.max(
+      0,
+      Math.min(pocket.gridCols, Math.round((rx - scanBounds.minX) / cellMm)),
+    );
+    const splitRatio = prefixX[colIdx] / totalCells;
+    if (splitRatio < 0.25 || splitRatio > 0.75) continue;
+
+    const blocked = getBlockedYIntervalsAtX(
+      rx,
+      allPartGeos,
+      keepOuterPolygons,
+      scanBounds,
+      RELIEF_STANDOFF_MM,
+    );
+    const opens = [];
+    let curY = scanBounds.minY;
+    for (const [a, b] of blocked) {
+      if (a > curY + 1) opens.push([curY, a]);
+      curY = Math.max(curY, b);
+    }
+    if (curY < scanBounds.maxY - 1) opens.push([curY, scanBounds.maxY]);
+
+    let targetIv = null;
+    for (const [a, b] of opens) {
+      const ov = Math.min(b, pb.y2) - Math.max(a, pb.y1);
+      if (ov >= MIN_RELIEF_CUT_MM && (!targetIv || ov > targetIv.ov)) {
+        targetIv = { a: round1(a), b: round1(b), ov };
+      }
+    }
+    if (!targetIv) continue;
+
+    const p1 = ensureEuclideanPartStandoff({ x: rx, y: targetIv.a, z: 0 }, 0, 1, allPartGeos);
+    const p2 = ensureEuclideanPartStandoff({ x: rx, y: targetIv.b, z: 0 }, 0, -1, allPartGeos);
+    const len = p2.y - p1.y;
+    if (len < MIN_RELIEF_CUT_MM) continue;
+
+    const check = evaluateReliefSegmentSafety(
+      p1,
+      p2,
+      allPartGeos,
+      keepOuterPolygons,
+      scanBounds,
+      true,
+    );
+    if (!check.ok) continue;
+
+    const inBalance =
+      splitRatio >= RELIEF_AREA_BALANCE_MIN_RATIO &&
+      splitRatio <= RELIEF_AREA_BALANCE_MAX_RATIO;
+    const tier = inBalance ? 0 : 1;
+    const score =
+      Math.min(check.minBodySideClear, 120) * 2.0 - Math.abs(splitRatio - 0.5) * 400 - len * 0.5;
+    const cand = { p1, p2, tier, score };
+    if (isBetterCandidate(cand, bestInternal)) {
+      bestInternal = cand;
+    }
+  }
+
+  const yStartLim = Math.max(scanBounds.minY + 10, pb.y1 + 20);
+  const yEndLim = Math.min(scanBounds.maxY - 10, pb.y2 - 20);
+  for (let y = yStartLim; y <= yEndLim; y += 5) {
+    const ry = round1(y);
+    const rowIdx = Math.max(
+      0,
+      Math.min(pocket.gridRows, Math.round((ry - scanBounds.minY) / cellMm)),
+    );
+    const splitRatio = prefixY[rowIdx] / totalCells;
+    if (splitRatio < 0.25 || splitRatio > 0.75) continue;
+
+    const blocked = getBlockedXIntervalsAtY(
+      ry,
+      allPartGeos,
+      keepOuterPolygons,
+      scanBounds,
+      RELIEF_STANDOFF_MM,
+    );
+    const opens = [];
+    let curX = scanBounds.minX;
+    for (const [a, b] of blocked) {
+      if (a > curX + 1) opens.push([curX, a]);
+      curX = Math.max(curX, b);
+    }
+    if (curX < scanBounds.maxX - 1) opens.push([curX, scanBounds.maxX]);
+
+    let targetIv = null;
+    for (const [a, b] of opens) {
+      const ov = Math.min(b, pb.x2) - Math.max(a, pb.x1);
+      if (ov >= MIN_RELIEF_CUT_MM && (!targetIv || ov > targetIv.ov)) {
+        targetIv = { a: round1(a), b: round1(b), ov };
+      }
+    }
+    if (!targetIv) continue;
+
+    const p1 = ensureEuclideanPartStandoff({ x: targetIv.a, y: ry, z: 0 }, 1, 0, allPartGeos);
+    const p2 = ensureEuclideanPartStandoff({ x: targetIv.b, y: ry, z: 0 }, -1, 0, allPartGeos);
+    const len = p2.x - p1.x;
+    if (len < MIN_RELIEF_CUT_MM) continue;
+
+    const check = evaluateReliefSegmentSafety(
+      p1,
+      p2,
+      allPartGeos,
+      keepOuterPolygons,
+      scanBounds,
+      true,
+    );
+    if (!check.ok) continue;
+
+    const inBalance =
+      splitRatio >= RELIEF_AREA_BALANCE_MIN_RATIO &&
+      splitRatio <= RELIEF_AREA_BALANCE_MAX_RATIO;
+    const tier = inBalance ? 0 : 1;
+    const score =
+      Math.min(check.minBodySideClear, 120) * 2.0 - Math.abs(splitRatio - 0.5) * 400 - len * 0.5;
+    const cand = { p1, p2, tier, score };
+    if (isBetterCandidate(cand, bestInternal)) {
+      bestInternal = cand;
+    }
+  }
+
+  if (!bestInternal) return null;
+  const midX = round1((bestInternal.p1.x + bestInternal.p2.x) * 0.5);
+  return enforceOutwardBoundaryDirection(
+    makeContourFromPoints([bestInternal.p1, bestInternal.p2], 'frame_relief', {
+      reliefKind: 'heavy_pocket_internal',
+      pocketId: pocket.id,
+      chopX: midX,
+      triggerX: midX,
+      preserveDirection: false,
+    }),
+    scanBounds,
+  );
 }
 
 /**
@@ -4611,7 +5390,7 @@ function detectTopNarrowStripReliefCuts(
           triggerX: chosen.rx,
           preserveDirection: true,
         });
-        if (c) cuts.push(c);
+        if (c) cuts.push(enforceOutwardBoundaryDirection(c, scanBounds));
       }
     }
   }
@@ -4877,7 +5656,13 @@ export function computeTier1RemnantPlan(programOrValidation, options = {}) {
 
   const heavyPockets =
     requestedMode === REMNANT_MODES.SMART && residualRaw
-      ? extractPostKeepHeavyPockets(outerMap, residualRaw, scanBounds, minShortMm)
+      ? extractPostKeepHeavyPockets(
+          outerMap,
+          residualRaw,
+          scanBounds,
+          minShortMm,
+          keepOuterPolygons,
+        )
       : [];
 
   const totalParts = validation?.parts?.length || 0;

@@ -130,7 +130,15 @@ export const CNC_GUARDRAILS = Object.freeze({
     RELIEF_AREA_BALANCE_MIN_RATIO: 0.35,
     RELIEF_AREA_BALANCE_MAX_RATIO: 0.65,
     RELIEF_PART_STANDOFF_MM: 0.4,
+    /** Khoảng lùi mặc định từ đường xẻ khung tới đa giác tôn thừa Tầng 1 (đảm bảo sau làm tròn SeYoung >= 1.0 mm). */
+    RELIEF_REMNANT_STANDOFF_MM: 1.1,
     HEAVY_POCKET_MIN_AREA_MM2: 150000,
+    /** Ngưỡng diện tích cho mảng phế liệu bám biên (X=0 hoặc Y=0) bị kẹp giữa phôi và tôn thừa Tầng 1 (0.11 m²). */
+    TRAPPED_EDGE_POCKET_MIN_AREA_MM2: 110000,
+    /** Bán kính Opening phụ (mm) khi phục hồi góc nhọn tam giác/cạnh vát, vẫn chặn tuyệt đối khe < 30 mm. */
+    POCKET_CORNER_RECOVERY_TIP_RADIUS_MM: 15,
+    /** Tầm phục hồi góc nhọn tối đa từ mầm Opening R = 50 mm (mm). */
+    POCKET_CORNER_RECOVERY_MAX_DIST_MM: 220,
     SMALL_GRID_PART_RATIO: 0.7,
     BEVEL_EXTEND_MIN_GAIN_MM2: 25000,
     CONTOUR_EXTEND_MIN_CORNER_AREA_MM2: 120000,

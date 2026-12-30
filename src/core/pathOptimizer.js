@@ -2721,17 +2721,63 @@ function getOrBuildPocketSplitGrid(pocket) {
     mask[(r - rMin) * localW + (c - cMin)] = 1;
   }
 
-  const grid = { cMin, rMin, localW, localH, mask, cellMm: pocket.cellMm || 5 };
+  const total = localW * localH;
+  const grid = {
+    cMin,
+    rMin,
+    localW,
+    localH,
+    mask,
+    cellMm: pocket.cellMm || 5,
+    active: new Uint8Array(mask),
+    visitedMarks: new Int32Array(total),
+    visitStamp: 0,
+    queue: new Int32Array(total),
+    cutIndices: new Int32Array(total),
+  };
   pocket._splitGrid = grid;
   return grid;
 }
 
 /**
+ * Thu thập nhanh các ô lưới 5 mm của túi bị đoạn (ptA -> ptB) cắt qua (O(chiều dài đoạn)),
+ * dùng làm bước tiền lọc siêu nhanh trước khi kiểm tra va chạm và chạy BFS chia đôi túi.
+ */
+function collectPocketCutIndices(ptA, ptB, grid, scanBounds) {
+  const { cMin, rMin, localW, localH, mask, cellMm, cutIndices } = grid;
+  const cutRadius = Math.max(7.5, cellMm * 1.5);
+  const sMinX = Math.min(ptA.x, ptB.x) - cutRadius;
+  const sMaxX = Math.max(ptA.x, ptB.x) + cutRadius;
+  const sMinY = Math.min(ptA.y, ptB.y) - cutRadius;
+  const sMaxY = Math.max(ptA.y, ptB.y) + cutRadius;
+
+  const lc1 = Math.max(0, Math.floor((sMinX - scanBounds.minX) / cellMm) - cMin);
+  const lc2 = Math.min(localW - 1, Math.ceil((sMaxX - scanBounds.minX) / cellMm) - cMin);
+  const lr1 = Math.max(0, Math.floor((sMinY - scanBounds.minY) / cellMm) - rMin);
+  const lr2 = Math.min(localH - 1, Math.ceil((sMaxY - scanBounds.minY) / cellMm) - rMin);
+
+  let cutCount = 0;
+  for (let lr = lr1; lr <= lr2; lr += 1) {
+    const cy = scanBounds.minY + (rMin + lr + 0.5) * cellMm;
+    const rowOff = lr * localW;
+    for (let lc = lc1; lc <= lc2; lc += 1) {
+      const idx = rowOff + lc;
+      if (!mask[idx]) continue;
+      const cx = scanBounds.minX + (cMin + lc + 0.5) * cellMm;
+      if (pointToSegmentDist2D({ x: cx, y: cy }, ptA, ptB) <= cutRadius) {
+        cutIndices[cutCount++] = idx;
+      }
+    }
+  }
+  return cutCount;
+}
+
+/**
  * Kiểm định BFS chẻ đôi mảng thật trên lưới 5 mm cục bộ của túi đặc nặng:
  * Đường cắt (ptA -> ptB) chỉ đạt chuẩn chẻ xương nếu tách túi thành >= 2 mảnh rõ rệt (>= 0.015 m²),
- * với mảnh lớn nhất < 0.15 m² hoặc <= 78% diện tích túi ban đầu.
+ * với mảnh lớn nhất < ngưỡng túi và <= 75% diện tích túi ban đầu.
  */
-function doesSegmentSplitHeavyPocket(ptA, ptB, pocket, scanBounds) {
+function doesSegmentSplitHeavyPocket(ptA, ptB, pocket, scanBounds, precomputedCutCount = -1) {
   const pb = pocket.bounds;
   const pad = 12;
   if (
@@ -2744,91 +2790,93 @@ function doesSegmentSplitHeavyPocket(ptA, ptB, pocket, scanBounds) {
   }
 
   const grid = getOrBuildPocketSplitGrid(pocket);
-  const { cMin, rMin, localW, localH, mask, cellMm } = grid;
-  const cutRadius = Math.max(7.5, cellMm * 1.5);
+  const { localW, localH, cellMm, active, visitedMarks, queue, cutIndices } = grid;
   const total = localW * localH;
-  const active = new Uint8Array(mask);
-  let cutCount = 0;
 
-  const sMinX = Math.min(ptA.x, ptB.x) - cutRadius;
-  const sMaxX = Math.max(ptA.x, ptB.x) + cutRadius;
-  const sMinY = Math.min(ptA.y, ptB.y) - cutRadius;
-  const sMaxY = Math.max(ptA.y, ptB.y) + cutRadius;
-
-  const lc1 = Math.max(0, Math.floor((sMinX - scanBounds.minX) / cellMm) - cMin);
-  const lc2 = Math.min(localW - 1, Math.ceil((sMaxX - scanBounds.minX) / cellMm) - cMin);
-  const lr1 = Math.max(0, Math.floor((sMinY - scanBounds.minY) / cellMm) - rMin);
-  const lr2 = Math.min(localH - 1, Math.ceil((sMaxY - scanBounds.minY) / cellMm) - rMin);
-
-  for (let lr = lr1; lr <= lr2; lr += 1) {
-    const cy = scanBounds.minY + (rMin + lr + 0.5) * cellMm;
-    const rowOff = lr * localW;
-    for (let lc = lc1; lc <= lc2; lc += 1) {
-      if (!active[rowOff + lc]) continue;
-      const cx = scanBounds.minX + (cMin + lc + 0.5) * cellMm;
-      if (pointToSegmentDist2D({ x: cx, y: cy }, ptA, ptB) <= cutRadius) {
-        active[rowOff + lc] = 0;
-        cutCount += 1;
-      }
-    }
-  }
-
+  const cutCount =
+    precomputedCutCount >= 0
+      ? precomputedCutCount
+      : collectPocketCutIndices(ptA, ptB, grid, scanBounds);
   if (cutCount < 3) return null;
 
-  const visited = new Uint8Array(total);
-  const queue = new Int32Array(total);
+  for (let i = 0; i < cutCount; i += 1) {
+    active[cutIndices[i]] = 0;
+  }
+
+  grid.visitStamp += 1;
+  if (grid.visitStamp >= 0x7fffffff) {
+    visitedMarks.fill(0);
+    grid.visitStamp = 1;
+  }
+  const stamp = grid.visitStamp;
   const cellArea = cellMm * cellMm;
+  const pocketMinArea = pocket.minAreaThresholdMm2 ?? HEAVY_POCKET_MIN_AREA_MM2;
+  const maxAllowedByArea = Math.ceil(pocketMinArea / cellArea);
+  const maxAllowedByRatio =
+    pocket.areaMm2 > 0 ? Math.floor((pocket.areaMm2 * 0.75) / cellArea) + 1 : total + 1;
+  const abortCells = Math.min(maxAllowedByArea, maxAllowedByRatio);
+
   const majorAreas = [];
+  let aborted = false;
 
   for (let idx = 0; idx < total; idx += 1) {
-    if (!active[idx] || visited[idx]) continue;
+    if (!active[idx] || visitedMarks[idx] === stamp) continue;
     let head = 0;
     let tail = 0;
     queue[tail++] = idx;
-    visited[idx] = 1;
+    visitedMarks[idx] = stamp;
     while (head < tail) {
       const cur = queue[head++];
-      const lr = Math.floor(cur / localW);
+      const lr = (cur / localW) | 0;
       const lc = cur - lr * localW;
       if (lc > 0) {
         const n = cur - 1;
-        if (active[n] && !visited[n]) {
-          visited[n] = 1;
+        if (active[n] && visitedMarks[n] !== stamp) {
+          visitedMarks[n] = stamp;
           queue[tail++] = n;
         }
       }
       if (lc + 1 < localW) {
         const n = cur + 1;
-        if (active[n] && !visited[n]) {
-          visited[n] = 1;
+        if (active[n] && visitedMarks[n] !== stamp) {
+          visitedMarks[n] = stamp;
           queue[tail++] = n;
         }
       }
       if (lr > 0) {
         const n = cur - localW;
-        if (active[n] && !visited[n]) {
-          visited[n] = 1;
+        if (active[n] && visitedMarks[n] !== stamp) {
+          visitedMarks[n] = stamp;
           queue[tail++] = n;
         }
       }
       if (lr + 1 < localH) {
         const n = cur + localW;
-        if (active[n] && !visited[n]) {
-          visited[n] = 1;
+        if (active[n] && visitedMarks[n] !== stamp) {
+          visitedMarks[n] = stamp;
           queue[tail++] = n;
         }
       }
+      if (tail >= abortCells) {
+        aborted = true;
+        break;
+      }
     }
+    if (aborted) break;
     const compArea = tail * cellArea;
     if (compArea >= 15_000) {
       majorAreas.push(compArea);
     }
   }
 
-  if (majorAreas.length < 2) return null;
+  for (let i = 0; i < cutCount; i += 1) {
+    active[cutIndices[i]] = 1;
+  }
+
+  if (aborted || majorAreas.length < 2) return null;
   const maxSubAreaMm2 = Math.max(...majorAreas);
   const maxSubRatio = pocket.areaMm2 > 0 ? maxSubAreaMm2 / pocket.areaMm2 : 1;
-  if (maxSubAreaMm2 >= HEAVY_POCKET_MIN_AREA_MM2 || maxSubRatio > 0.75) {
+  if (maxSubAreaMm2 >= pocketMinArea || maxSubRatio > 0.75) {
     return null;
   }
 
@@ -2926,6 +2974,8 @@ function getGeometricSkeletonPairsForPocket(
 
   const pb = pocket.bounds;
   const scanBounds = tier1Plan.scanBounds;
+  const grid = getOrBuildPocketSplitGrid(pocket);
+  const pad = 12;
   const level0Parts = (validation.parts || []).filter(
     (p) =>
       (p.nestingLevel ?? 0) === 0 &&
@@ -2943,21 +2993,38 @@ function getGeometricSkeletonPairsForPocket(
 
   const pairs = [];
   for (let i = 0; i < candsByPart.length; i += 1) {
+    const e1 = candsByPart[i];
+    if (!e1.cands.length) continue;
+    const b1 = e1.part.bounds;
+
     for (let j = i + 1; j < candsByPart.length; j += 1) {
-      const e1 = candsByPart[i];
       const e2 = candsByPart[j];
-      if (!e1.cands.length || !e2.cands.length) continue;
+      if (!e2.cands.length) continue;
+      const b2 = e2.part.bounds;
+      const dxBox = Math.max(0, b1.minX - b2.maxX, b2.minX - b1.maxX);
+      const dyBox = Math.max(0, b1.minY - b2.maxY, b2.minY - b1.maxY);
+      if (Math.hypot(dxBox, dyBox) > maxDistMm + 1) continue;
 
       let bestPair = null;
       for (const c1 of e1.cands) {
         for (const c2 of e2.cands) {
           const d = dist2D(c1.point, c2.point);
           if (d < 20 || d > maxDistMm + EPS) continue;
+          if (bestPair && d >= bestPair.geomScore) continue;
+          if (
+            Math.max(c1.point.x, c2.point.x) < pb.x1 - pad ||
+            Math.min(c1.point.x, c2.point.x) > pb.x2 + pad ||
+            Math.max(c1.point.y, c2.point.y) < pb.y1 - pad ||
+            Math.min(c1.point.y, c2.point.y) > pb.y2 + pad
+          ) {
+            continue;
+          }
 
-          // Kiểm tra sơ bộ xem đoạn có đi qua gần vùng pocket trước khi gọi kiểm tra va chạm
-          const splitInfo = doesSegmentSplitHeavyPocket(c1.point, c2.point, pocket, scanBounds);
-          if (!splitInfo) continue;
+          // Bước 1: tiền lọc siêu nhanh xem đoạn có cắt ít nhất 3 ô của túi không
+          const cutCount = collectPocketCutIndices(c1.point, c2.point, grid, scanBounds);
+          if (cutCount < 3) continue;
 
+          // Bước 2: kiểm tra va chạm phôi & tôn thừa trước khi chạy BFS lưới 5 mm
           if (
             !isBridgeSegmentSafe(
               c1.point,
@@ -2970,6 +3037,16 @@ function getGeometricSkeletonPairsForPocket(
           ) {
             continue;
           }
+
+          // Bước 3: kiểm định BFS chia đôi mảng thật (tái dùng cutIndices + thoát sớm)
+          const splitInfo = doesSegmentSplitHeavyPocket(
+            c1.point,
+            c2.point,
+            pocket,
+            scanBounds,
+            cutCount,
+          );
+          if (!splitInfo) continue;
 
           const geomScore = d + splitInfo.maxSubRatio * 120;
           if (!bestPair || geomScore < bestPair.geomScore) {
@@ -4070,6 +4147,29 @@ export function scheduleSynchronizedCycle(
     base.length > 0 && base[0].role === 'part' && !firstBodyPinned
       ? computeOriginBestCleanDist(base[0]) + FIRST_PIERCE_MAX_EXTRA_ORIGIN_MM
       : firstBodyOriginDist + FIRST_PIERCE_MAX_EXTRA_ORIGIN_MM;
+  let cachedFirstExtraOriginLimit = null;
+  const getFirstExtraOriginLimit = () => {
+    if (cachedFirstExtraOriginLimit !== null) return cachedFirstExtraOriginLimit;
+    let firstStageMinOriginDist = Number.POSITIVE_INFINITY;
+    const level0ValParts = (options.validation?.parts || []).filter(
+      (p) => (p.nestingLevel ?? 0) === 0,
+    );
+    if (level0ValParts.length > 0) {
+      const minStageX = Math.min(...level0ValParts.map((p) => p.bounds.minX));
+      for (const p of level0ValParts) {
+        if (p.bounds.minX <= minStageX + 0.2) {
+          const c0 = findBestCleanStartOnContour(p.contour, ORIGIN_POINT);
+          if (c0 && c0.distance < firstStageMinOriginDist) {
+            firstStageMinOriginDist = c0.distance;
+          }
+        }
+      }
+    }
+    cachedFirstExtraOriginLimit = Number.isFinite(firstStageMinOriginDist)
+      ? Math.min(firstBodyOriginLimit, firstStageMinOriginDist + FIRST_PIERCE_MAX_EXTRA_ORIGIN_MM)
+      : firstBodyOriginLimit;
+    return cachedFirstExtraOriginLimit;
+  };
 
   for (const { task, span } of sortedExtras) {
     const cutSets = buildCutPartIdSetsBySlot(seq);
@@ -4125,7 +4225,7 @@ export function scheduleSynchronizedCycle(
       const prevCanReanchor = Boolean(prevContour && canReanchorPartContour(prevContour));
 
       for (const v of variants) {
-        // Thử cả phương án giữ nguyên prevContour và tái neo thử prevContour sát v.startPoint (nếu hợp lệ)
+        // Thử cả phương án giữ nguyên prevContour, tái neo prevContour (phôi), hoặc đảo prevContour mở không khóa chiều
         const prevCandidates = [{ contour: null, pt: basePrevPt, prevDelta: 0, extraTier: 0 }];
         const isPrevFirst = s - 1 === 0;
         if (
@@ -4178,12 +4278,47 @@ export function scheduleSynchronizedCycle(
           }
         }
 
+        if (
+          prevContour &&
+          isExtraCycleRole(prevContour.role) &&
+          !prevContour.preserveDirection &&
+          !prevContour.isClosed
+        ) {
+          const revPrev = reverseRemnantTask(prevContour);
+          const revOriginDist = dist2D(ORIGIN_POINT, revPrev.startPoint);
+          const breaksFirstOriginGuard =
+            isPrevFirst &&
+            (firstBodyPinned || revOriginDist > getFirstExtraOriginLimit() - 0.1);
+          const revCrossesIn =
+            safeCutEnabled && crossesAnyCutPart(prevBeforePt, revPrev.startPoint, cutSets[s - 1]);
+          const revSevereBackIn =
+            safeCutEnabled && s >= 2 && revPrev.startPoint.x < prevBeforePt.x - 100;
+          if (!breaksFirstOriginGuard && !revCrossesIn && !revSevereBackIn) {
+            const prevDelta =
+              dist2D(prevBeforePt, revPrev.startPoint) -
+              dist2D(prevBeforePt, prevContour.startPoint);
+            const revExtraTier =
+              safeCutEnabled &&
+              s >= 2 &&
+              revPrev.startPoint.x < prevBeforePt.x - SAFE_MAX_EXTRA_BACKTRACK_X_MM
+                ? 20
+                : 0;
+            prevCandidates.push({
+              contour: revPrev,
+              pt: revPrev.endPoint,
+              prevDelta,
+              extraTier: revExtraTier,
+            });
+          }
+        }
+
         for (const pc of prevCandidates) {
           const prevPt = pc.pt;
           const dxIn = v.startPoint.x - prevPt.x;
           const dxOut = nextPt ? nextPt.x - v.endPoint.x : 0;
 
-          const maxFirstExtraDist = Math.min(firstBodyOriginLimit, firstBodyOriginDist + 10);
+          const maxFirstExtraDist =
+            s === 0 ? Math.min(getFirstExtraOriginLimit(), firstBodyOriginDist + 10) : 0;
           const stealsOriginFirst =
             s === 0 &&
             (firstBodyPinned || dist2D(ORIGIN_POINT, v.startPoint) > maxFirstExtraDist + 0.1);

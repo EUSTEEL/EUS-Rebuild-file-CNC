@@ -49,6 +49,7 @@ export {
   REMNANT_MODES,
   normalizeRemnantMode,
   resolveScanBounds,
+  enforceOutwardBoundaryDirection,
   measureMinClearanceToParts,
   checkContoursIntrudeParts,
   clampRemnantRectEdge,

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import * as coreApi from '../../src/core/index.js';
 import {
   CNC_GUARDRAILS,
   OPTIMIZE_MODES,
@@ -8,7 +9,9 @@ import {
   adjustRipCut,
   autoPilotOptimizeSheet,
   buildFullRipCutContour,
+  checkContoursIntrudeParts,
   compareCuttingModes,
+  computeRemnantPlan,
   computeTier1RemnantPlan,
   distancePointToContourExact,
   findBestCleanStartOnContour,
@@ -21,13 +24,15 @@ import {
 } from '../../src/core/index.js';
 import { DEFAULT_WORKSHOP_SETTINGS } from '../../src/services/settingsService.js';
 import { computeCanDownloadBatch, resolveSheetExportState } from '../../src/App.jsx';
+import * as ParametersPanelMod from '../../src/components/ParametersPanel.jsx';
 
 const FIXTURES_DIR = resolve(process.cwd(), 'tests/fixtures/cnc');
 
-const ALL_24_FIXTURES = [
+const ALL_25_FIXTURES = [
   '13944.CNC',
   '13946.CNC',
   '17518.CNC',
+  '17561.CNC',
   '197.CNC',
   '252.CNC',
   '273.CNC',
@@ -337,9 +342,9 @@ describe('Kiểm toán an toàn độc lập — Khóa hồi quy 6 lỗi (TDD)',
   });
 
   it(
-    'Kiểm toán tổng thể 24 tệp thật (Auto-Pilot + Tệp gốc + Tôn thừa smart): 0 lỗi cú pháp, 0 đục mồi ngoài khổ [0..1200]',
+    'Kiểm toán tổng thể 25 tệp thật (Auto-Pilot + Tệp gốc + Tôn thừa smart): 0 lỗi cú pháp, 0 đục mồi ngoài khổ [0..1200]',
     () => {
-      for (const filename of ALL_24_FIXTURES) {
+      for (const filename of ALL_25_FIXTURES) {
         const { program, validation } = loadAdjustedFixture(filename);
         const tier1Plan = computeTier1RemnantPlan(validation, {
           remnantMode: REMNANT_MODES.SMART,
@@ -588,7 +593,132 @@ function auditBackwardRapidCrossings(contours, validation) {
   return { extraViolations, crossColumnViolations };
 }
 
-describe('TDD Lỗi #1 & Lỗi #2 — Điểm hạ tia gần gốc (0,0) & Lập lịch hàng đợi bình đẳng trục X (3 tệp mới + kiểm toán 24 tệp)', () => {
+function segToSegDist2D(a1, a2, b1, b2) {
+  const cross = (ax, ay, bx, by) => ax * by - ay * bx;
+  const d1 = cross(b2.x - b1.x, b2.y - b1.y, a1.x - b1.x, a1.y - b1.y);
+  const d2 = cross(b2.x - b1.x, b2.y - b1.y, a2.x - b1.x, a2.y - b1.y);
+  const d3 = cross(a2.x - a1.x, a2.y - a1.y, b1.x - a1.x, b1.y - a1.y);
+  const d4 = cross(a2.x - a1.x, a2.y - a1.y, b2.x - a1.x, b2.y - a1.y);
+  if (
+    ((d1 > 1e-6 && d2 < -1e-6) || (d1 < -1e-6 && d2 > 1e-6)) &&
+    ((d3 > 1e-6 && d4 < -1e-6) || (d3 < -1e-6 && d4 > 1e-6))
+  ) {
+    return 0;
+  }
+  return Math.min(
+    pointToSegDist2D(a1, b1, b2),
+    pointToSegDist2D(a2, b1, b2),
+    pointToSegDist2D(b1, a1, a2),
+    pointToSegDist2D(b2, a1, a2),
+  );
+}
+
+function minDistSegmentToPolygon2D(a, b, poly) {
+  if (!poly || poly.length < 3) return Number.POSITIVE_INFINITY;
+  const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  if (isPointInPolygon(a, poly) || isPointInPolygon(b, poly) || isPointInPolygon(mid, poly)) {
+    return 0;
+  }
+  let best = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < poly.length; i += 1) {
+    const d = segToSegDist2D(a, b, poly[i], poly[(i + 1) % poly.length]);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function measureMinParallelWallDist2D(contour, parts, scanBounds) {
+  const p1 = contour.startPoint;
+  const p2 = contour.endPoint;
+  const isVert = Math.abs(p1.x - p2.x) <= 0.25;
+  const isHoriz = Math.abs(p1.y - p2.y) <= 0.25;
+  if (!isVert && !isHoriz) return Number.POSITIVE_INFINITY;
+
+  const clampedEnd = {
+    x: Math.max(scanBounds.minX, Math.min(scanBounds.maxX, p2.x)),
+    y: Math.max(scanBounds.minY, Math.min(scanBounds.maxY, p2.y)),
+  };
+  const bodyLen = Math.hypot(clampedEnd.x - p1.x, clampedEnd.y - p1.y);
+  if (bodyLen <= 16) return Number.POSITIVE_INFINITY;
+
+  const polys = (parts || []).map((p) => sampleContourPoints(p.contour, 3));
+  const isInternal = contour.reliefKind === 'heavy_pocket_internal';
+  const steps = Math.max(6, Math.ceil(bodyLen / 5));
+  let minDist = Number.POSITIVE_INFINITY;
+
+  for (let k = 0; k <= steps; k += 1) {
+    const f = k / steps;
+    const dStart = bodyLen * f;
+    const dEnd = bodyLen - dStart;
+    if (dStart < 8 || (isInternal && dEnd < 8)) continue;
+    const sx = p1.x + (clampedEnd.x - p1.x) * f;
+    const sy = p1.y + (clampedEnd.y - p1.y) * f;
+
+    for (const poly of polys) {
+      for (let i = 0; i < poly.length; i += 1) {
+        const a = poly[i];
+        const b = poly[(i + 1) % poly.length];
+        const ex = b.x - a.x;
+        const ey = b.y - a.y;
+        const elen = Math.hypot(ex, ey);
+        if (elen <= 0.5) continue;
+        if (isVert) {
+          if (Math.abs(ex) / elen >= 0.45) continue;
+          if ((a.y <= sy && b.y > sy) || (b.y <= sy && a.y > sy)) {
+            const ix = a.x + ((sy - a.y) / ey) * ex;
+            const d = Math.abs(ix - sx);
+            if (d < minDist) minDist = d;
+          }
+        } else {
+          if (Math.abs(ey) / elen >= 0.45) continue;
+          if ((a.x <= sx && b.x > sx) || (b.x <= sx && a.x > sx)) {
+            const iy = a.y + ((sx - a.x) / ex) * ey;
+            const d = Math.abs(iy - sy);
+            if (d < minDist) minDist = d;
+          }
+        }
+      }
+    }
+  }
+
+  return minDist;
+}
+
+function isAtOrOutsideSheetBoundary(pt, sb) {
+  return (
+    pt.x <= sb.minX + 0.1 ||
+    pt.x >= sb.maxX - 0.1 ||
+    pt.y <= sb.minY + 0.1 ||
+    pt.y >= sb.maxY - 0.1
+  );
+}
+
+function assertOutwardBoundaryLock(contour, sb, label) {
+  const sp = contour.startPoint;
+  const ep = contour.endPoint;
+  const startAtBoundary = isAtOrOutsideSheetBoundary(sp, sb);
+  const endAtBoundary = isAtOrOutsideSheetBoundary(ep, sb);
+
+  // Mọi điểm đục mồi phải luôn nằm an toàn trong [minX..maxX] x [minY..maxY]
+  expect(sp.x, `${label} startPoint.x ngoài khổ`).toBeGreaterThanOrEqual(sb.minX - 0.05);
+  expect(sp.x, `${label} startPoint.x vượt ripCut`).toBeLessThanOrEqual(sb.maxX + 0.05);
+  expect(sp.y, `${label} startPoint.y < 0`).toBeGreaterThanOrEqual(sb.minY - 0.05);
+  expect(sp.y, `${label} startPoint.y > maxY`).toBeLessThanOrEqual(sb.maxY + 0.05);
+
+  if (startAtBoundary || endAtBoundary) {
+    expect(contour.preserveDirection, `${label} chạm biên phải khóa preserveDirection = true`).toBe(
+      true,
+    );
+    if (startAtBoundary !== endAtBoundary) {
+      expect(startAtBoundary, `${label} phải chẻ từ trong tấm ra biên (không bắt đầu ở biên)`).toBe(
+        false,
+      );
+      expect(endAtBoundary, `${label} phải kết thúc ở phía biên`).toBe(true);
+    }
+  }
+}
+
+describe('TDD Lỗi #1 & Lỗi #2 — Điểm hạ tia gần gốc (0,0) & Lập lịch hàng đợi bình đẳng trục X (3 tệp mới + kiểm toán 25 tệp)', () => {
   it('Lỗi #1 (13944.CNC, 13946.CNC, 17518.CNC): điểm hạ tia đầu tiên phải bám gần gốc (0,0), không đánh đổi kéo sang mép phải phôi dài để nối cầu', () => {
     // 13944.CNC & 13946.CNC: trước sửa bay 1,139 mm và 1,935 mm -> sau sửa bắt buộc <= 180 mm
     for (const filename of ['13944.CNC', '13946.CNC']) {
@@ -829,11 +959,11 @@ describe('TDD Lỗi #1 & Lỗi #2 — Điểm hạ tia gần gốc (0,0) & Lập
   });
 
   it(
-    'Kiểm toán tự động toàn bộ 24 tệp mẫu khi bật Cắt An Toàn (cả bật/tắt Cắt nối cầu): 0 quay lùi băng ngang phôi đã cắt, 0 cướp điểm mồi đầu xa gốc, 0 đục mồi ngoài khổ',
+    'Kiểm toán tự động toàn bộ 25 tệp mẫu khi bật Cắt An Toàn (cả bật/tắt Cắt nối cầu): 0 quay lùi băng ngang phôi đã cắt, 0 cướp điểm mồi đầu xa gốc, 0 đục mồi ngoài khổ, tôn thừa >= 1.0 mm, vách song song >= 20 mm, khóa hướng ra 4 biên',
     () => {
       const originMaxExtra =
         CNC_GUARDRAILS.FIRST_PIERCE_ORIGIN_GUARD?.MAX_EXTRA_DIST_FROM_ORIGIN_MM ?? 180;
-      for (const filename of ALL_24_FIXTURES) {
+      for (const filename of ALL_25_FIXTURES) {
         const { program, validation } = loadAdjustedFixture(filename);
         const level0Parts = validation.parts.filter((p) => (p.nestingLevel ?? 0) === 0);
         const minPartX = Math.min(...level0Parts.map((p) => p.bounds.minX));
@@ -859,10 +989,14 @@ describe('TDD Lỗi #1 & Lỗi #2 — Điểm hạ tia gần gốc (0,0) & Lập
             ...DEFAULT_WORKSHOP_OPTS,
           });
           const cs = opt.program.contours;
+          const scanBounds = opt.remnantPlan?.scanBounds ?? {
+            minX: 0,
+            maxX: validation.ripCut?.contour.startPoint.x ?? 6100,
+            minY: 0,
+            maxY: 1200,
+          };
 
-          // 1. Khóa Lỗi #1: nếu contour đầu là phôi Cấp 0 -> không kéo quá minOriginDist + 185 mm;
-          //    nếu là phôi Cấp 2 lồng trong lỗ (vd 289.CNC) -> bám gần gốc nhất trên chính biên phôi đó;
-          //    và không tôn thừa/xẻ khung nào được cướp contour [0] nếu xa gốc hơn phôi đầu + 185 mm.
+          // 1. Khóa Lỗi #1: bảo vệ điểm hạ tia đầu tiên gần gốc (0,0) (kể cả nhánh reverseRemnantTask)
           const first = cs[0];
           const firstDist = Math.hypot(first.startPoint.x, first.startPoint.y);
           if (first.role === 'part') {
@@ -896,12 +1030,40 @@ describe('TDD Lỗi #1 & Lỗi #2 — Điểm hạ tia gần gốc (0,0) & Lập
             `${filename} (br=${bridgeCutEnabled}) vi phạm quay lùi băng ngang cột phôi đã cắt`,
           ).toEqual([]);
 
-          // 3. Khóa rào chắn bất biến: 0 đục mồi ngoài [0..1200], X_min phôi không giảm, RipCut 0 -> 1204
+          // 3. Khóa rào chắn bất biến: 0 đục mồi ngoài [0..maxX] x [0..1200], X_min phôi không giảm, RipCut 0 -> 1204
           for (const c of cs) {
             expect(c.startPoint.x, `${filename} X < 0`).toBeGreaterThanOrEqual(-0.05);
+            expect(c.startPoint.x, `${filename} X > ripCut`).toBeLessThanOrEqual(
+              scanBounds.maxX + 0.05,
+            );
             expect(c.startPoint.y, `${filename} Y < 0`).toBeGreaterThanOrEqual(-0.05);
             expect(c.startPoint.y, `${filename} Y > 1200`).toBeLessThanOrEqual(1200.05);
           }
+
+          // 4. Kiểm định mọi đường xẻ khung: hướng cắt từ trong ra biên, tôn thừa >= 1.0 mm, vách song song >= 20 mm
+          const keepPolys = opt.remnantPlan?.keepOuterPolygons || [];
+          for (const rc of opt.remnantPlan?.reliefContours || []) {
+            assertOutwardBoundaryLock(
+              rc,
+              scanBounds,
+              `${filename} (br=${bridgeCutEnabled}) relief ${rc.reliefKind}`,
+            );
+            for (const kp of keepPolys) {
+              const dRem = minDistSegmentToPolygon2D(rc.startPoint, rc.endPoint, kp.points);
+              expect(
+                dRem,
+                `${filename} (br=${bridgeCutEnabled}) relief cách tôn thừa ${kp.id} = ${dRem.toFixed(2)} mm < 1.0 mm`,
+              ).toBeGreaterThanOrEqual(1.0 - 0.05);
+            }
+            if (rc.reliefKind !== 'top_narrow_strip') {
+              const minPar = measureMinParallelWallDist2D(rc, validation.parts, scanBounds);
+              expect(
+                minPar,
+                `${filename} (br=${bridgeCutEnabled}) relief ${rc.reliefKind} cách vách song song ${minPar.toFixed(1)} mm < 20 mm`,
+              ).toBeGreaterThanOrEqual(19.9);
+            }
+          }
+
           const partsOnly = cs.filter((c) => c.role === 'part');
           for (let k = 1; k < partsOnly.length; k += 1) {
             expect(partsOnly[k].partMinX).toBeGreaterThanOrEqual(partsOnly[k - 1].partMinX - 0.15);
@@ -913,6 +1075,262 @@ describe('TDD Lỗi #1 & Lỗi #2 — Điểm hạ tia gần gốc (0,0) & Lập
         }
       }
     },
-    60000,
+    65000,
   );
+});
+
+describe('TDD Nâng cấp xẻ khung theo diện tích (17561.CNC), khóa hướng ra 4 biên & rút gọn giao diện 2 nút', () => {
+  it('TDD-1 (17561.CNC — tắt Cắt nối cầu): phát hiện và xẻ đủ cả 3 mảng phế liệu lớn, không phạm phôi/tôn thừa, 0 quay lùi', () => {
+    const { program, validation } = loadAdjustedFixture('17561.CNC');
+    const opt = optimizeCuttingPath(program, {
+      mode: OPTIMIZE_MODES.OPTIMAL,
+      safeCutEnabled: true,
+      holeCutMode: 'before',
+      bridgeCutEnabled: false,
+      microJointEnabled: false,
+      remnantMode: REMNANT_MODES.SMART,
+      precomputedValidation: validation,
+      ...DEFAULT_WORKSHOP_OPTS,
+    });
+
+    const reliefs = opt.remnantPlan?.reliefContours || [];
+    const scanBounds = opt.remnantPlan.scanBounds;
+    expect(reliefs, '17561.CNC (tắt nối cầu) phải có đúng 3 nhát xẻ khung').toHaveLength(3);
+
+    // 1. Tam giác góc trên-trái sát biên X=0 (kẹp giữa Phôi #1 và tôn thừa rect-2)
+    const leftCut = reliefs.find((c) => c.reliefKind === 'heavy_pocket_left');
+    expect(leftCut, 'Phải xẻ tam giác góc trên-trái sát biên X=0').toBeDefined();
+    expect(leftCut.preserveDirection).toBe(true);
+    expect(leftCut.startPoint.x).toBeGreaterThan(200);
+    expect(leftCut.endPoint.x).toBeLessThanOrEqual(0.1);
+    expect(leftCut.startPoint.y).toBeGreaterThanOrEqual(600);
+    expect(leftCut.startPoint.y).toBeLessThanOrEqual(1045);
+
+    // 2. Tam giác ngược giữa Phôi 1-2 phía trên tôn thừa rect-1
+    const midCut = reliefs.find(
+      (c) =>
+        c.reliefKind === 'heavy_pocket_internal' &&
+        c.startPoint.x >= 1400 &&
+        c.startPoint.x <= 2150,
+    );
+    expect(midCut, 'Phải xẻ tam giác ngược giữa Phôi 1-2 phía trên rect-1').toBeDefined();
+
+    // 3. Khoang trống phải giữa Phôi 3 - phôi thang (#5) - phôi chữ nhật (#4)
+    const rightCut = reliefs.find(
+      (c) =>
+        c.reliefKind === 'heavy_pocket_internal' &&
+        c.startPoint.x >= 4350 &&
+        c.startPoint.x <= 5600,
+    );
+    expect(rightCut, 'Phải xẻ khoang trống phải khi tắt Cắt nối cầu').toBeDefined();
+
+    // Kiểm định an toàn hình học & lịch cắt
+    expect(checkContoursIntrudeParts(reliefs, validation.parts)).toEqual([]);
+    const keepPolys = opt.remnantPlan.keepOuterPolygons || [];
+    for (const rc of reliefs) {
+      assertOutwardBoundaryLock(rc, scanBounds, `17561 tắt nối cầu ${rc.reliefKind}`);
+      for (const kp of keepPolys) {
+        expect(minDistSegmentToPolygon2D(rc.startPoint, rc.endPoint, kp.points)).toBeGreaterThanOrEqual(
+          1.0 - 0.05,
+        );
+      }
+      expect(measureMinParallelWallDist2D(rc, validation.parts, scanBounds)).toBeGreaterThanOrEqual(
+        19.9,
+      );
+    }
+
+    const cncText = generateSeYoungCnc(opt.program);
+    const reparsed = independentReadEmittedCnc(cncText);
+    expect(reparsed.errors).toEqual([]);
+
+    const audit = auditBackwardRapidCrossings(opt.program.contours, validation);
+    expect(audit.extraViolations).toEqual([]);
+    expect(audit.crossColumnViolations).toEqual([]);
+  });
+
+  it('TDD-2 (17561.CNC — bật Cắt nối cầu): khoang phải dùng 1 Cầu nối kiêm chẻ xương (<= 300 mm), 2 mảng còn lại vẫn xẻ độc lập nhất quán', () => {
+    const { program, validation } = loadAdjustedFixture('17561.CNC');
+    const opt = optimizeCuttingPath(program, {
+      mode: OPTIMIZE_MODES.OPTIMAL,
+      safeCutEnabled: true,
+      holeCutMode: 'before',
+      bridgeCutEnabled: true,
+      microJointEnabled: false,
+      remnantMode: REMNANT_MODES.SMART,
+      precomputedValidation: validation,
+      ...DEFAULT_WORKSHOP_OPTS,
+    });
+
+    const skelBridges = opt.bridges.filter((b) => b.bridgeKind === 'skeleton_split');
+    expect(skelBridges.length, 'Khoang phải phải được xử lý bằng Cầu nối kiêm chẻ xương').toBe(1);
+    expect(skelBridges[0].length).toBeGreaterThan(0);
+    expect(skelBridges[0].length).toBeLessThanOrEqual(300);
+
+    const reliefs = opt.remnantPlan?.reliefContours || [];
+    expect(
+      reliefs,
+      'Khi khoang phải đã nối cầu chẻ xương, 2 mảng còn lại vẫn phải có đúng 2 nhát xẻ',
+    ).toHaveLength(2);
+    expect(reliefs.some((c) => c.reliefKind === 'heavy_pocket_left')).toBe(true);
+    expect(
+      reliefs.some(
+        (c) =>
+          c.reliefKind === 'heavy_pocket_internal' &&
+          c.startPoint.x >= 1400 &&
+          c.startPoint.x <= 2150,
+      ),
+    ).toBe(true);
+    // Không xẻ trùng lại khoang phải đã có cầu nối chẻ xương
+    expect(
+      reliefs.some(
+        (c) =>
+          c.reliefKind === 'heavy_pocket_internal' &&
+          c.startPoint.x >= 4350 &&
+          c.startPoint.x <= 5600,
+      ),
+    ).toBe(false);
+
+    const scanBounds = opt.remnantPlan.scanBounds;
+    for (const rc of reliefs) {
+      assertOutwardBoundaryLock(rc, scanBounds, `17561 bật nối cầu ${rc.reliefKind}`);
+    }
+
+    const audit = auditBackwardRapidCrossings(opt.program.contours, validation);
+    expect(audit.extraViolations).toEqual([]);
+    expect(audit.crossColumnViolations).toEqual([]);
+  });
+
+  it('TDD-3 (Khóa cứng hướng cắt mọi đường chẻ ra 4 biên X=0, Y=0, Y=maxY, X=ripCut + ca 2 đầu sát biên & mở khóa X/Y < 0)', () => {
+    expect(typeof coreApi.enforceOutwardBoundaryDirection).toBe('function');
+    const sb = {
+      minX: 0,
+      maxX: 5000,
+      minY: 0,
+      maxY: 1200,
+      actualXMin: -3,
+      actualYMin: -3,
+      actualYMax: 1204,
+    };
+    const makeLine = (p1, p2, preserveDirection = false) => ({
+      role: 'frame_relief',
+      startPoint: { x: p1.x, y: p1.y, z: 0 },
+      endPoint: { x: p2.x, y: p2.y, z: 0 },
+      segments: [{ type: 'G01', from: { x: p1.x, y: p1.y, z: 0 }, to: { x: p2.x, y: p2.y, z: 0 } }],
+      preserveDirection,
+    });
+
+    // 1. Biên Trái (X=0 hoặc X=-3): đảo nếu đi từ ngoài vào trong
+    const leftRev = coreApi.enforceOutwardBoundaryDirection(
+      makeLine({ x: -3, y: 900 }, { x: 330, y: 900 }),
+      sb,
+    );
+    expect(leftRev.preserveDirection).toBe(true);
+    expect(leftRev.startPoint.x).toBe(330);
+    expect(leftRev.endPoint.x).toBe(-3);
+
+    // 2. Biên Dưới (Y=0 hoặc Y=-3): đảo nếu đi từ ngoài vào trong
+    const botRev = coreApi.enforceOutwardBoundaryDirection(
+      makeLine({ x: 800, y: -3 }, { x: 800, y: 350 }),
+      sb,
+    );
+    expect(botRev.preserveDirection).toBe(true);
+    expect(botRev.startPoint.y).toBe(350);
+    expect(botRev.endPoint.y).toBe(-3);
+
+    // 3. Biên Trên (Y=maxY hoặc actualYMax=1204): đảo nếu đi từ trên xuống trong
+    const topRev = coreApi.enforceOutwardBoundaryDirection(
+      makeLine({ x: 1200, y: 1204 }, { x: 1200, y: 800 }),
+      sb,
+    );
+    expect(topRev.preserveDirection).toBe(true);
+    expect(topRev.startPoint.y).toBe(800);
+    expect(topRev.endPoint.y).toBe(1204);
+
+    // 4. Biên Phải (X=ripCut): đảo nếu đi từ đường cắt đứt vào trong
+    const rightRev = coreApi.enforceOutwardBoundaryDirection(
+      makeLine({ x: 5000, y: 600 }, { x: 4600, y: 600 }),
+      sb,
+    );
+    expect(rightRev.preserveDirection).toBe(true);
+    expect(rightRev.startPoint.x).toBe(4600);
+    expect(rightRev.endPoint.x).toBe(5000);
+
+    // 5. Ca 2 đầu đều sát biên (một đầu ở 0, một đầu vượt biên 1204): điểm mồi bắt buộc nằm an toàn trong [0..1200]
+    const bothOneOver = coreApi.enforceOutwardBoundaryDirection(
+      makeLine({ x: 2000, y: 1204 }, { x: 2000, y: 0 }),
+      sb,
+    );
+    expect(bothOneOver.preserveDirection).toBe(true);
+    expect(bothOneOver.startPoint.y).toBe(0);
+    expect(bothOneOver.endPoint.y).toBe(1204);
+
+    // 6. Ca 2 đầu đều vượt ngoài khổ (-3 và 1204): điểm mồi bắt buộc lùi vào trong [0..1200]
+    const bothOver = coreApi.enforceOutwardBoundaryDirection(
+      makeLine({ x: 2000, y: -3 }, { x: 2000, y: 1204 }),
+      sb,
+    );
+    expect(bothOver.preserveDirection).toBe(true);
+    expect(bothOver.startPoint.y).toBeGreaterThanOrEqual(0);
+    expect(bothOver.startPoint.y).toBeLessThanOrEqual(1200);
+
+    // 7. Thực tế trên 17561.CNC khi mở khóa clampXToZero=false (X cắt lố -3.0):
+    //    nhát góc trên-trái vẫn đục mồi trong tấm (~333.6) và chẻ ra X=-3.0, không đục mồi ở X=-3.0!
+    const f17561 = loadAdjustedFixture('17561.CNC');
+    const remUnlockedX = computeRemnantPlan(f17561.validation, {
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: 1200,
+      actualSheetWidthMm: 1205,
+      edgeSeekOffsetY: 2,
+      edgeSeekOffsetX: 2,
+      overcutMm: 1,
+      clampYToZero: false,
+      clampXToZero: false,
+    });
+    const leftUnlocked = remUnlockedX.reliefContours.find((c) => c.reliefKind === 'heavy_pocket_left');
+    expect(leftUnlocked).toBeDefined();
+    expect(leftUnlocked.preserveDirection).toBe(true);
+    expect(leftUnlocked.startPoint.x).toBeGreaterThan(200);
+    expect(leftUnlocked.endPoint.x).toBeCloseTo(-3.0, 1);
+    assertOutwardBoundaryLock(leftUnlocked, remUnlockedX.scanBounds, '17561 clampX=false');
+  });
+
+  it('TDD-4 (Rút gọn giao diện tôn thừa 2 nút Thông minh | Tắt, thuần Việt không "/" "_" và không dùng "băm xương", giữ đủ 4 chế độ lõi)', () => {
+    const opts = ParametersPanelMod.REMNANT_MODE_OPTIONS;
+    expect(Array.isArray(opts), 'ParametersPanel.jsx phải export REMNANT_MODE_OPTIONS').toBe(true);
+    expect(opts.map((o) => o.id)).toEqual([REMNANT_MODES.SMART, REMNANT_MODES.OFF]);
+    expect(opts.map((o) => o.shortLabel)).toEqual(['Thông minh', 'Tắt']);
+
+    for (const o of opts) {
+      expect(o.shortLabel).not.toMatch(/[/_]/);
+      expect(o.hint).not.toMatch(/[/_]/);
+      expect(o.shortLabel.toLowerCase()).not.toContain('băm xương');
+      expect(o.hint.toLowerCase()).not.toContain('băm xương');
+    }
+
+    const paramsSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/ParametersPanel.jsx'),
+      'utf8',
+    );
+    const canvasSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/CadCanvasPanel.jsx'),
+      'utf8',
+    );
+    expect(paramsSrc.toLowerCase()).not.toContain('băm xương');
+    expect(canvasSrc.toLowerCase()).not.toContain('băm xương');
+    expect(canvasSrc).not.toContain('Trái/Dưới');
+    expect(paramsSrc).not.toContain('Khoanh chữ nhật');
+    expect(paramsSrc).not.toContain('Khoanh bám biên');
+
+    // Mã lõi vẫn tương thích 100% cả 4 chế độ cũ
+    const { validation } = loadAdjustedFixture('17561.CNC');
+    for (const mode of [
+      REMNANT_MODES.OFF,
+      REMNANT_MODES.RECT_ONLY,
+      REMNANT_MODES.CONTOUR_EXTEND,
+      REMNANT_MODES.SMART,
+    ]) {
+      const plan = computeRemnantPlan(validation, { remnantMode: mode, maxY: 1200 });
+      expect(plan.effectiveMode).toBe(mode);
+    }
+  });
 });

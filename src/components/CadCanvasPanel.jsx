@@ -2858,8 +2858,8 @@ export function CadCanvasPanel({
     if (remnantPlan.effectiveMode === REMNANT_MODES.SMART) {
       parts.push(
         remnantPlan.reliefCount > 0
-          ? `Khung chữ L: ${remnantPlan.reliefCount} nhát xẻ (giữ liền Trái/Dưới)`
-          : 'Khung chữ L: giữ nguyên 0 nhát xẻ',
+          ? `Xẻ khung: ${remnantPlan.reliefCount} nhát xẻ`
+          : 'Xẻ khung: giữ nguyên 0 nhát xẻ',
       );
     } else if (remnantPlan.effectiveMode === REMNANT_MODES.CONTOUR_EXTEND) {
       parts.push('Khoanh bám biên sạch');

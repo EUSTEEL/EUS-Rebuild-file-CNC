@@ -208,7 +208,7 @@ describe('Lát 3C-5 — Bộ test TDD & Golden Test toàn cục (4 tệp mới +
     const oldHeavyFiles = [
       ['197.CNC', 1],
       ['273.CNC', 1],
-      ['276.CNC', 2],
+      ['276.CNC', 3],
       ['279.CNC', 2],
       ['288.CNC', 2],
       ['304.CNC', 6],
