@@ -955,13 +955,23 @@ export function detectSmallPartIds(classifiedContours, optionsOrMaxX = {}) {
         optionsOrMaxX?.smallPartBothLtMm ??
         defaults.AUTO_BOTH_MAX_MM);
 
+  const minAreaMm2 = defaults.MIN_PART_AREA_MM2 ?? 25;
+  const minSpanMm = defaults.MIN_PART_SPAN_MM ?? 1.0;
+
   const ids = new Set();
   if (!Array.isArray(classifiedContours)) return ids;
 
   for (const item of classifiedContours) {
     if (item.role !== 'part') continue;
+    // Bỏ qua đường hở hoặc nét thẳng/dẹt diện tích ≈ 0 (tuyệt đối không tự bật Gap giữ phôi)
+    if (item.isClosedStrict === false || (item.isClosedStrict === undefined && item.contour?.isClosed === false)) {
+      continue;
+    }
     const widthX = item.bounds.width;
     const heightY = item.bounds.height;
+    if (Math.min(widthX, heightY) < minSpanMm - EPS) continue;
+    if (typeof item.area === 'number' && item.area < minAreaMm2 - EPS) continue;
+
     const matchXRule = widthX <= maxXMm + EPS;
     const matchBothRule = widthX <= bothMaxMm + EPS && heightY <= bothMaxMm + EPS;
     if (matchXRule || matchBothRule) {
@@ -1118,6 +1128,8 @@ function buildProductionTree(validation) {
   const buildPartNode = (partItem, rootMinX) => {
     const childHoles = (holesByParent.get(partItem.id) ?? []).map((h) => ({
       item: h,
+      rootMinX,
+      dividers: dividersByParent.get(h.id) ?? [],
       nestedParts: (nestedPartsByHole.get(h.id) ?? []).map((np) =>
         buildPartNode(np, rootMinX),
       ),
@@ -1138,6 +1150,7 @@ function buildProductionTree(validation) {
     for (const d of node.dividers) visitedIds.add(d.id);
     for (const h of node.holes) {
       visitedIds.add(h.item.id);
+      for (const hd of h.dividers || []) visitedIds.add(hd.id);
       for (const np of h.nestedParts) markVisited(np);
     }
   };
@@ -1229,8 +1242,8 @@ function emitDividersForPart(dividers, startPos, nextTarget = null, rootMinX = 0
 }
 
 /**
- * Sắp xếp cắt danh sách lỗ (kèm phôi lồng Cấp 2 bên trong từng lỗ):
- * Bất biến vật lý: mọi phôi Cấp 2 lồng trong lỗ LUÔN cắt trước lỗ Cấp 1 bao quanh nó!
+ * Sắp xếp cắt danh sách lỗ (kèm phôi lồng Cấp 2 và nét nội bộ bên trong từng lỗ):
+ * Bất biến vật lý: mọi phôi Cấp 2 & nét bán kính nằm trong lỗ LUÔN cắt trước lỗ Cấp 1 bao quanh nó!
  */
 function emitHoleNodes(holeNodes, startPos, ctx) {
   if (!holeNodes || holeNodes.length === 0) {
@@ -1281,6 +1294,20 @@ function emitHoleNodes(holeNodes, startPos, ctx) {
         emitted.push(...res.emitted);
         pos = res.endPos;
       }
+    }
+
+    // 1b. BẮT BUỘC cắt toàn bộ nét bán kính / đường nội bộ nằm lọt trong lỗ này TRƯỚC khi cắt biên lỗ
+    if (chosen.dividers?.length > 0) {
+      const holeEntry =
+        findNearestStartOnHole(chosen.item.contour, pos)?.point ?? chosen.item.contour.startPoint;
+      const divRes = emitDividersForPart(
+        chosen.dividers,
+        pos,
+        holeEntry,
+        chosen.rootMinX ?? chosen.item.bounds.minX,
+      );
+      emitted.push(...divRes.emitted);
+      pos = divRes.endPos;
     }
 
     // 2. Sau đó cắt lỗ Cấp 1 (hoặc Cấp 3)

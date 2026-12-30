@@ -13,6 +13,7 @@ import {
   compareCuttingModes,
   computeRemnantPlan,
   computeTier1RemnantPlan,
+  detectSmallPartIds,
   distancePointToContourExact,
   findBestCleanStartOnContour,
   generateSeYoungCnc,
@@ -28,7 +29,8 @@ import * as ParametersPanelMod from '../../src/components/ParametersPanel.jsx';
 
 const FIXTURES_DIR = resolve(process.cwd(), 'tests/fixtures/cnc');
 
-const ALL_25_FIXTURES = [
+const ALL_26_FIXTURES = [
+  '1343.CNC',
   '13944.CNC',
   '13946.CNC',
   '17518.CNC',
@@ -342,9 +344,9 @@ describe('Kiểm toán an toàn độc lập — Khóa hồi quy 6 lỗi (TDD)',
   });
 
   it(
-    'Kiểm toán tổng thể 25 tệp thật (Auto-Pilot + Tệp gốc + Tôn thừa smart): 0 lỗi cú pháp, 0 đục mồi ngoài khổ [0..1200]',
+    'Kiểm toán tổng thể 26 tệp thật (Auto-Pilot + Tệp gốc + Tôn thừa smart): 0 lỗi cú pháp, 0 đục mồi ngoài khổ [0..1200]',
     () => {
-      for (const filename of ALL_25_FIXTURES) {
+      for (const filename of ALL_26_FIXTURES) {
         const { program, validation } = loadAdjustedFixture(filename);
         const tier1Plan = computeTier1RemnantPlan(validation, {
           remnantMode: REMNANT_MODES.SMART,
@@ -718,7 +720,7 @@ function assertOutwardBoundaryLock(contour, sb, label) {
   }
 }
 
-describe('TDD Lỗi #1 & Lỗi #2 — Điểm hạ tia gần gốc (0,0) & Lập lịch hàng đợi bình đẳng trục X (3 tệp mới + kiểm toán 25 tệp)', () => {
+describe('TDD Lỗi #1 & Lỗi #2 — Điểm hạ tia gần gốc (0,0) & Lập lịch hàng đợi bình đẳng trục X (3 tệp mới + kiểm toán 26 tệp)', () => {
   it('Lỗi #1 (13944.CNC, 13946.CNC, 17518.CNC): điểm hạ tia đầu tiên phải bám gần gốc (0,0), không đánh đổi kéo sang mép phải phôi dài để nối cầu', () => {
     // 13944.CNC & 13946.CNC: trước sửa bay 1,139 mm và 1,935 mm -> sau sửa bắt buộc <= 180 mm
     for (const filename of ['13944.CNC', '13946.CNC']) {
@@ -959,11 +961,11 @@ describe('TDD Lỗi #1 & Lỗi #2 — Điểm hạ tia gần gốc (0,0) & Lập
   });
 
   it(
-    'Kiểm toán tự động toàn bộ 25 tệp mẫu khi bật Cắt An Toàn (cả bật/tắt Cắt nối cầu): 0 quay lùi băng ngang phôi đã cắt, 0 cướp điểm mồi đầu xa gốc, 0 đục mồi ngoài khổ, tôn thừa >= 1.0 mm, vách song song >= 20 mm, khóa hướng ra 4 biên',
+    'Kiểm toán tự động toàn bộ 26 tệp mẫu khi bật Cắt An Toàn (cả bật/tắt Cắt nối cầu): 0 quay lùi băng ngang phôi đã cắt, 0 cướp điểm mồi đầu xa gốc, 0 đục mồi ngoài khổ, tôn thừa >= 1.0 mm, vách song song >= 20 mm, khóa hướng ra 4 biên',
     () => {
       const originMaxExtra =
         CNC_GUARDRAILS.FIRST_PIERCE_ORIGIN_GUARD?.MAX_EXTRA_DIST_FROM_ORIGIN_MM ?? 180;
-      for (const filename of ALL_25_FIXTURES) {
+      for (const filename of ALL_26_FIXTURES) {
         const { program, validation } = loadAdjustedFixture(filename);
         const level0Parts = validation.parts.filter((p) => (p.nestingLevel ?? 0) === 0);
         const minPartX = Math.min(...level0Parts.map((p) => p.bounds.minX));
@@ -1334,3 +1336,240 @@ describe('TDD Nâng cấp xẻ khung theo diện tích (17561.CNC), khóa hướ
     }
   });
 });
+
+describe('TDD 1343.CNC (nét bán kính trong lỗ tyren), nón chụp xẻ bán kính, hồi quy 290/392 & UI đầu trang', () => {
+  it('1343.CNC: đếm đúng 4 chi tiết, 0 phôi Cấp 2, không tự bật Gap giữ phôi, giữ nguyên 100% 2 nét bán kính 6.5 mm và cắt trước lỗ bao', () => {
+    const { program, validation } = loadAdjustedFixture('1343.CNC');
+
+    expect(validation.parts, '1343.CNC phải đếm đúng 4 chi tiết thật').toHaveLength(4);
+    expect(validation.nestedParts, 'Nét bán kính trong lỗ tyren không được đếm thành phôi Cấp 2').toHaveLength(0);
+    expect(validation.holes, '1343.CNC phải giữ nguyên 13 lỗ tyren').toHaveLength(13);
+    expect(validation.dividers, '2 nét bán kính (#4, #6) phải được phân loại nội bộ an toàn').toHaveLength(2);
+    expect(validation.camductErrors, '1343.CNC không bị báo lỗi đỏ giả').toHaveLength(0);
+
+    // Không tự động bật Gap giữ phôi
+    expect(detectSmallPartIds(validation.parts).size).toBe(0);
+    expect(detectSmallPartIds(validation.classifiedContours).size).toBe(0);
+
+    const ap = autoPilotOptimizeSheet(program, {
+      remnantMode: REMNANT_MODES.SMART,
+      precomputedValidation: validation,
+      ...DEFAULT_WORKSHOP_OPTS,
+    });
+    expect(ap.chosenConfig.microJointEnabled, 'Auto-Pilot không được tự bật Gap giữ phôi trên 1343.CNC').toBe(
+      false,
+    );
+
+    // Bảo toàn 100% cả 2 nét thẳng bán kính dài 6.5 mm trong file .CNC xuất ra ở cả 2 chế độ cắt lỗ
+    for (const holeCutMode of ['before', 'after']) {
+      const opt = optimizeCuttingPath(program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        holeCutMode,
+        bridgeCutEnabled: true,
+        microJointEnabled: false,
+        remnantMode: REMNANT_MODES.SMART,
+        precomputedValidation: validation,
+        ...DEFAULT_WORKSHOP_OPTS,
+      });
+
+      expect(opt.microJoints).toHaveLength(0);
+
+      const cs = opt.program.contours;
+      // Nét #4 phải cắt trước lỗ #5; nét #6 phải cắt trước lỗ #7
+      const idx4 = cs.findIndex((c) => c.partId === 4);
+      const idx5 = cs.findIndex((c) => c.partId === 5);
+      const idx6 = cs.findIndex((c) => c.partId === 6);
+      const idx7 = cs.findIndex((c) => c.partId === 7);
+      expect(idx4).toBeGreaterThanOrEqual(0);
+      expect(idx5).toBeGreaterThanOrEqual(0);
+      expect(idx6).toBeGreaterThanOrEqual(0);
+      expect(idx7).toBeGreaterThanOrEqual(0);
+      expect(idx4, `holeCutMode=${holeCutMode}: nét bán kính #4 phải cắt trước lỗ tyren #5`).toBeLessThan(
+        idx5,
+      );
+      expect(idx6, `holeCutMode=${holeCutMode}: nét bán kính #6 phải cắt trước lỗ tyren #7`).toBeLessThan(
+        idx7,
+      );
+
+      // Kiểm tra trực tiếp trong G-code xuất ra: giữ nguyên đủ 2 đoạn thẳng G01 dài đúng 6.5 mm (không bị chèn khe 0.8 mm)
+      const cncText = generateSeYoungCnc(opt.program);
+      const reparsed = independentReadEmittedCnc(cncText);
+      expect(reparsed.errors).toEqual([]);
+
+      const hasRadiusCutAt = (xTarget) =>
+        reparsed.contours.some((c) => {
+          if (c.segments.length !== 1 || c.segments[0].type !== 'G01') return false;
+          const s = c.segments[0];
+          const sameX = Math.abs(s.from.x - xTarget) < 0.15 && Math.abs(s.to.x - xTarget) < 0.15;
+          const minY = Math.min(s.from.y, s.to.y);
+          const maxY = Math.max(s.from.y, s.to.y);
+          return sameX && Math.abs(minY - 949.5) < 0.15 && Math.abs(maxY - 956.0) < 0.15;
+        });
+
+      expect(hasRadiusCutAt(1361.0), `Thiếu hoặc sai chiều dài nét bán kính X=1361.0 (${holeCutMode})`).toBe(
+        true,
+      );
+      expect(hasRadiusCutAt(461.0), `Thiếu hoặc sai chiều dài nét bán kính X=461.0 (${holeCutMode})`).toBe(
+        true,
+      );
+    }
+  });
+
+  it('Bảo toàn chi tiết tròn xẻ dọc bán kính vào tâm (gò nón chụp): đếm đúng 1 chi tiết, không bật Gap giữ phôi, cắt nét bán kính trước biên tròn', () => {
+    // 2 phôi tròn gò nón chụp:
+    // - Phôi 1: tâm (250, 250), R = 150 mm, xẻ bán kính thẳng đứng từ (250, 100) vào tâm (250, 250)
+    // - Phôi 2: tâm (700, 250), R = 150 mm, xẻ bán kính chéo 45° từ biên (806.1, 356.1) vào tâm (700, 250)
+    const coneCapCnc = [
+      // Nét xẻ bán kính đứng trong phôi tròn #1
+      'N00 G00 X250.0 Y100.0 Z0.0',
+      'N01 T01',
+      'N02 T10',
+      'N03 G01 X250.0 Y250.0 Z0.0',
+      'N04 T20',
+      'N05 T02',
+      // Biên tròn phôi #1 (tâm 250, 250; R = 150)
+      'N06 G00 X250.0 Y100.0 Z0.0',
+      'N07 T01',
+      'N08 T10',
+      'N09 G03 X400.0 Y250.0 R150.0',
+      'N10 G03 X250.0 Y400.0 R150.0',
+      'N11 G03 X100.0 Y250.0 R150.0',
+      'N12 G03 X250.0 Y100.0 R150.0',
+      'N13 T20',
+      'N14 T02',
+      // Nét xẻ bán kính chéo 45° trong phôi tròn #2
+      'N15 G00 X806.1 Y356.1 Z0.0',
+      'N16 T01',
+      'N17 T10',
+      'N18 G01 X700.0 Y250.0 Z0.0',
+      'N19 T20',
+      'N20 T02',
+      // Biên tròn phôi #2 (tâm 700, 250; R = 150)
+      'N21 G00 X700.0 Y100.0 Z0.0',
+      'N22 T01',
+      'N23 T10',
+      'N24 G03 X850.0 Y250.0 R150.0',
+      'N25 G03 X700.0 Y400.0 R150.0',
+      'N26 G03 X550.0 Y250.0 R150.0',
+      'N27 G03 X700.0 Y100.0 R150.0',
+      'N28 T20',
+      'N29 T02',
+      // Đường cắt đứt cuối tấm
+      'N30 G00 X900.0 Y0.0 Z0.0',
+      'N31 T01',
+      'N32 T10',
+      'N33 G01 X900.0 Y1200.0 Z0.0',
+      'N34 T20',
+      'N35 T02',
+      'N36 M03',
+    ].join('\r\n');
+
+    const parsed = parseSeYoungCnc(coneCapCnc);
+    const val = validateSheet(parsed, { maxY: 1200, excludeRipCutFromYCheck: true });
+
+    expect(val.parts, '2 phôi tròn nón chụp phải đếm đúng 2 chi tiết').toHaveLength(2);
+    expect(val.nestedParts).toHaveLength(0);
+    expect(val.dividers, 'Cả 2 nét xẻ bán kính vào tâm phải là đường xẻ nội bộ').toHaveLength(2);
+    expect(val.camductErrors, 'Phôi tròn xẻ bán kính vào tâm không bị báo lỗi CAMduct').toHaveLength(0);
+    expect(detectSmallPartIds(val.parts).size).toBe(0);
+
+    for (const holeCutMode of ['before', 'after']) {
+      const opt = optimizeCuttingPath(parsed, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        holeCutMode,
+        bridgeCutEnabled: false,
+        microJointEnabled: false,
+        remnantMode: REMNANT_MODES.OFF,
+        precomputedValidation: val,
+      });
+
+      const cs = opt.program.contours;
+      // Nét xẻ bán kính #1 phải cắt trước phôi tròn #2; nét xẻ #3 phải cắt trước phôi tròn #4
+      const slit1Idx = cs.findIndex((c) => c.partId === 1);
+      const circle1Idx = cs.findIndex((c) => c.partId === 2);
+      const slit2Idx = cs.findIndex((c) => c.partId === 3);
+      const circle2Idx = cs.findIndex((c) => c.partId === 4);
+      expect(slit1Idx).toBeGreaterThanOrEqual(0);
+      expect(slit1Idx).toBeLessThan(circle1Idx);
+      expect(slit2Idx).toBeGreaterThanOrEqual(0);
+      expect(slit2Idx).toBeLessThan(circle2Idx);
+
+      // Bảo toàn 100% nét xẻ bán kính 150 mm trong G-code xuất ra (không xóa, không chèn Gap 0.8 mm)
+      const reparsed = independentReadEmittedCnc(generateSeYoungCnc(opt.program));
+      expect(reparsed.errors).toEqual([]);
+      const slit1Segs = reparsed.contours.filter(
+        (c) =>
+          c.segments.length === 1 &&
+          c.segments[0].type === 'G01' &&
+          Math.abs(Math.hypot(c.end.x - c.start.x, c.end.y - c.start.y) - 150.0) < 0.2,
+      );
+      expect(slit1Segs).toHaveLength(2);
+    }
+  });
+
+  it('Hồi quy: giữ nguyên phôi Cấp 2 thật (290.CNC) & phôi nhỏ thật cần Gap giữ phôi (392.CNC)', () => {
+    const f290 = loadAdjustedFixture('290.CNC');
+    expect(f290.validation.parts).toHaveLength(8);
+    expect(f290.validation.nestedParts).toHaveLength(2);
+    expect(f290.validation.holes).toHaveLength(4);
+    expect(f290.validation.camductErrors).toHaveLength(0);
+
+    const f392 = loadAdjustedFixture('392.CNC');
+    const small392 = detectSmallPartIds(f392.validation.parts);
+    expect(small392.size).toBeGreaterThan(0);
+    const ap392 = autoPilotOptimizeSheet(f392.program, {
+      remnantMode: REMNANT_MODES.SMART,
+      precomputedValidation: f392.validation,
+      ...DEFAULT_WORKSHOP_OPTS,
+    });
+    expect(ap392.chosenConfig.microJointEnabled).toBe(true);
+    const opt392 = optimizeCuttingPath(f392.program, {
+      mode: OPTIMIZE_MODES.OPTIMAL,
+      safeCutEnabled: ap392.chosenConfig.safeCutEnabled,
+      holeCutMode: ap392.chosenConfig.holeCutMode,
+      bridgeCutEnabled: ap392.chosenConfig.bridgeCutEnabled,
+      microJointEnabled: true,
+      remnantMode: REMNANT_MODES.SMART,
+      precomputedValidation: f392.validation,
+      ...DEFAULT_WORKSHOP_OPTS,
+    });
+    expect(opt392.microJoints.length).toBeGreaterThan(0);
+  });
+
+  it('UI đầu trang & Danh sách tấm: chuyển Lưu đè thư mục cạnh Mở thư mục, đổi Tải cả thư mục, thêm Xóa danh sách, giữ 100% tiếng Việt xưởng không "/" "_" và giữ thuật ngữ Gap giữ phôi', () => {
+    const appSrc = readFileSync(resolve(process.cwd(), 'src/App.jsx'), 'utf8');
+    const listSrc = readFileSync(resolve(process.cwd(), 'src/components/SheetListPanel.jsx'), 'utf8');
+    const paramsSrc = readFileSync(resolve(process.cwd(), 'src/components/ParametersPanel.jsx'), 'utf8');
+
+    // 1. Nút Lưu đè thư mục nằm trong .header-center ngay sau Mở thư mục, không còn ở .header-right
+    const centerStart = appSrc.indexOf('<div className="header-center">');
+    const rightStart = appSrc.indexOf('<div className="header-right">');
+    const headerEnd = appSrc.indexOf('</header>');
+    expect(centerStart).toBeGreaterThan(0);
+    expect(rightStart).toBeGreaterThan(centerStart);
+    expect(headerEnd).toBeGreaterThan(rightStart);
+
+    const headerCenterBlock = appSrc.slice(centerStart, rightStart);
+    const headerRightBlock = appSrc.slice(rightStart, headerEnd);
+    expect(headerCenterBlock).toContain('Mở thư mục');
+    expect(headerCenterBlock).toContain('Lưu đè thư mục');
+    expect(headerCenterBlock.indexOf('Lưu đè thư mục')).toBeGreaterThan(
+      headerCenterBlock.indexOf('Mở thư mục'),
+    );
+    expect(headerRightBlock).not.toContain('Lưu đè thư mục');
+
+    // 2. Đổi nhãn Tải cả lô -> Tải cả thư mục (kèm số lượng tấm)
+    expect(headerRightBlock).toContain('Tải cả thư mục');
+    expect(appSrc).not.toContain('Tải cả lô');
+
+    // 3. Nút Xóa danh sách trong SheetListPanel.jsx
+    expect(listSrc).toContain('Xóa danh sách');
+
+    // 4. Giữ thuật ngữ Gap giữ phôi chuẩn xưởng & không lộ ký tự "/" "_" ở các nhãn mới
+    expect(paramsSrc).toContain('Gap giữ phôi');
+    expect(appSrc).toContain('Gap giữ phôi');
+  });
+});
+

@@ -62,6 +62,9 @@ export const CNC_GUARDRAILS = Object.freeze({
     AUTO_BOTH_MAX_MM: 200,
     /** Alias tương thích ngược cho cài đặt đã lưu. */
     AUTO_BOTH_LT_MM: 200,
+    /** Diện tích tối thiểu (mm²) và cạnh ngắn nhất tối thiểu (mm) để tránh nhận nhầm nét thẳng/dẹt làm phôi nhỏ cần Gap giữ phôi. */
+    MIN_PART_AREA_MM2: 25,
+    MIN_PART_SPAN_MM: 1.0,
   }),
   /** Thông số mặc định cho Cắt nối cầu (thường & Cầu nối kiêm chẻ xương). */
   BRIDGE_CUT_DEFAULTS: Object.freeze({

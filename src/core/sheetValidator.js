@@ -448,11 +448,148 @@ function isValidInternalDivider(item, parentItem) {
   return hasDeepInterior;
 }
 
+const FLAT_CONTOUR_MAX_AREA_MM2 = 2.0;
+const FLAT_CONTOUR_MAX_DEVIATION_MM = 0.6;
+const SMALL_HOLE_MAX_DIM_MM = 60;
+
+function isSmallHoleItem(item) {
+  if (!item?.bounds) return false;
+  return Math.max(item.bounds.width, item.bounds.height) <= SMALL_HOLE_MAX_DIM_MM + EPS;
+}
+
+/**
+ * Kiểm tra contour có phải nét thẳng / đường dẹt diện tích xấp xỉ 0 (không phải phôi kín lấy tôn).
+ */
+function isLinearOrFlatContour(item) {
+  if (!item?.contour?.segments?.length) return false;
+  if (item.area > FLAT_CONTOUR_MAX_AREA_MM2) return false;
+
+  const segs = item.contour.segments;
+  if (segs.length === 1 && segs[0].type === 'G01') return true;
+  if (Math.min(item.bounds.width, item.bounds.height) <= FLAT_CONTOUR_MAX_DEVIATION_MM) {
+    return true;
+  }
+
+  const pts = item.polygon || [];
+  if (pts.length < 2) return true;
+  const p0 = pts[0];
+  let farPt = pts[pts.length - 1];
+  let maxD = dist2D(p0, farPt);
+  for (let i = 1; i < pts.length; i += 1) {
+    const d = dist2D(p0, pts[i]);
+    if (d > maxD) {
+      maxD = d;
+      farPt = pts[i];
+    }
+  }
+  if (maxD <= 0.5) return true;
+  for (let i = 0; i < pts.length; i += 1) {
+    if (pointToSegmentDistance(pts[i], p0, farPt) > FLAT_CONTOUR_MAX_DEVIATION_MM) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Kiểm tra biên cha kín có dạng hình tròn (dùng cung G02/G03 hoặc đa giác xấp xỉ tròn).
+ * Trả về { cx, cy, radius } nếu là hình tròn, ngược lại trả về null.
+ */
+function getCircularContourInfo(parentItem) {
+  if (!parentItem || !parentItem.isClosedStrict || parentItem.area <= 10) return null;
+  const { minX, maxX, minY, maxY, width, height } = parentItem.bounds;
+  if (width < 2 || height < 2) return null;
+  const aspect = Math.min(width, height) / Math.max(width, height);
+  if (aspect < 0.94) return null;
+
+  const radius = (width + height) / 4;
+  const expectedArea = Math.PI * radius * radius;
+  if (expectedArea <= EPS || Math.abs(parentItem.area - expectedArea) / expectedArea > 0.08) {
+    return null;
+  }
+
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const radialTol = Math.max(1.5, radius * 0.04);
+  const poly = parentItem.polygon || [];
+  if (poly.length < 8) return null;
+  for (let i = 0; i < poly.length; i += 1) {
+    const rDist = Math.hypot(poly[i].x - cx, poly[i].y - cy);
+    if (Math.abs(rDist - radius) > radialTol) {
+      return null;
+    }
+  }
+  return { cx, cy, radius };
+}
+
+/**
+ * Nhận diện nét thẳng bán kính đi từ biên hình tròn vào tâm:
+ * - Áp dụng cho cả phôi tròn xẻ dọc bán kính vào tâm (gò nón chụp)
+ *   lẫn nét thẳng bán kính nằm lọt bên trong lỗ tròn nhỏ (như lỗ tyren trên 1343.CNC).
+ * - Không bao giờ khớp với hình chữ nhật / hình vuông (để giữ nguyên phát hiện đường cắt lạ CAMduct).
+ */
+function isRadialSlitInCircularParent(item, parentItem) {
+  if (!item || !parentItem || item.role === 'rip_cut') return false;
+  if (!isLinearOrFlatContour(item)) return false;
+
+  const circle = getCircularContourInfo(parentItem);
+  if (!circle) return false;
+
+  const segs = item.contour.segments || [];
+  if (segs.length === 0) return false;
+  const pStart = item.contour.startPoint ?? segs[0].from;
+  let pEnd = item.contour.endPoint ?? segs[segs.length - 1].to;
+
+  // Nếu là nét dẹt đi-về khép kín (A -> B -> A), lấy đỉnh xa pStart nhất làm đầu mút thứ 2
+  if (item.isClosedStrict && dist2D(pStart, pEnd) <= 0.5) {
+    let bestD = 0;
+    for (const pt of item.polygon || []) {
+      const d = dist2D(pStart, pt);
+      if (d > bestD) {
+        bestD = d;
+        pEnd = pt;
+      }
+    }
+  }
+
+  const span = dist2D(pStart, pEnd);
+  if (span < Math.max(2.0, circle.radius * 0.65) || span > circle.radius * 1.15 + 1.5) {
+    return false;
+  }
+
+  const edgeTol = Math.max(1.5, circle.radius * 0.12);
+  const centerTol = Math.max(2.0, circle.radius * 0.18);
+  const center = { x: circle.cx, y: circle.cy };
+
+  const dEdgeStart = distancePointToContourExact(pStart, parentItem.contour);
+  const dEdgeEnd = distancePointToContourExact(pEnd, parentItem.contour);
+  const dCenterStart = dist2D(pStart, center);
+  const dCenterEnd = dist2D(pEnd, center);
+
+  const startAtEdgeEndAtCenter = dEdgeStart <= edgeTol && dCenterEnd <= centerTol;
+  const endAtEdgeStartAtCenter = dEdgeEnd <= edgeTol && dCenterStart <= centerTol;
+  if (!startAtEdgeEndAtCenter && !endAtEdgeStartAtCenter) {
+    return false;
+  }
+
+  const probes = sampleInteriorProbePoints(item.contour);
+  for (const pt of probes) {
+    const inside = isPointInPolygon(pt, parentItem.polygon);
+    const dEdge = distancePointToContourExact(pt, parentItem.contour);
+    if (!inside && dEdge > DIVIDER_ENDPOINT_TOL_MM + 0.05) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 /**
  * Phân loại toàn bộ contours theo cây phân cấp lồng phôi chẵn-lẻ đa tầng (Cấp 0 -> 1 -> 2 -> 3):
  * - Cấp chẵn (0, 2, 4...): 'part' (chi tiết lấy phôi; Cấp >= 2 đặt isNestedPart = true)
  * - Cấp lẻ (1, 3, 5...): 'hole' (cổ trổ / lỗ khoét)
- * - Đường chia hở chạm sát biên khung cha <= 1 mm cả 2 đầu theo mọi hướng: 'internal_divider'
+ * - Đường chia hở chạm sát biên khung cha <= 1 mm cả 2 đầu theo mọi hướng, nét thẳng/dẹt diện tích ≈ 0 nằm trong lỗ,
+ *   và nét xẻ bán kính vào tâm trong phôi tròn (nón chụp): 'internal_divider'
  * - Đường cắt đứt cuối tấm: 'rip_cut'
  */
 export function classifyContours(contours) {
@@ -523,8 +660,20 @@ export function classifyContours(contours) {
   }
 
   // 3. Gán vai trò chẵn-lẻ cho contour kín trước (Cấp 0, 2, 4... = part; Cấp 1, 3... = hole)
+  //    Ngoại lệ: nét thẳng/dẹt diện tích ≈ 0 đi-về nằm trong lỗ nhỏ hoặc xẻ bán kính trong phôi tròn không đếm thành part
   for (const item of nonRipItems) {
     if (!item.isClosedStrict) continue;
+    const parent = item.parentId !== null ? itemById.get(item.parentId) : null;
+    if (
+      parent &&
+      isLinearOrFlatContour(item) &&
+      ((parent.nestingLevel % 2 === 1 && isSmallHoleItem(parent)) ||
+        isRadialSlitInCircularParent(item, parent))
+    ) {
+      item.role = 'internal_divider';
+      item.isNestedPart = false;
+      continue;
+    }
     if (item.nestingLevel % 2 === 0) {
       item.role = 'part';
       item.isNestedPart = item.nestingLevel >= 2;
@@ -534,11 +683,18 @@ export function classifyContours(contours) {
     }
   }
 
-  // 4. Phân loại contour hở: nhận diện ngoại lệ đường chia dấu ngã vs lỗ hở / đường lạ / chi tiết hở
+  // 4. Phân loại contour hở: đường chia dấu ngã, nét xẻ bán kính trong phôi tròn/lỗ tròn,
+  //    nét thẳng/dẹt diện tích ≈ 0 nằm lọt trong lỗ nhỏ, vs lỗ hở / đường lạ / chi tiết hở
   for (const item of nonRipItems) {
     if (item.isClosedStrict) continue;
     const parent = item.parentId !== null ? itemById.get(item.parentId) : null;
     if (parent && isValidInternalDivider(item, parent)) {
+      item.role = 'internal_divider';
+      item.isNestedPart = false;
+    } else if (parent && isRadialSlitInCircularParent(item, parent)) {
+      item.role = 'internal_divider';
+      item.isNestedPart = false;
+    } else if (parent && parent.role === 'hole' && isSmallHoleItem(parent) && isLinearOrFlatContour(item)) {
       item.role = 'internal_divider';
       item.isNestedPart = false;
     } else if (parent && parent.role === 'part') {

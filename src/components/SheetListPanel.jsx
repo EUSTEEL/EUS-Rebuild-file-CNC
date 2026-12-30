@@ -5,6 +5,7 @@ import {
   IconFileList,
   IconPlus,
   IconSearch,
+  IconTrash,
   IconWarning,
 } from './UiIcons.jsx';
 
@@ -22,8 +23,10 @@ export function SheetListPanel({
   sheetConfigsById,
   sampleFiles = EMPTY_SAMPLES,
   loadingSample,
+  resetNonce = 0,
   onSelectSheet,
   onRemoveSheet,
+  onClearAllSheets,
   onUploadFiles,
   onLoadSample,
   onCollapse,
@@ -40,6 +43,14 @@ export function SheetListPanel({
   const itemRefs = useRef(new Map());
   const samplePopoverRef = useRef(null);
   const sampleSearchInputRef = useRef(null);
+
+  useEffect(() => {
+    if (resetNonce <= 0) return;
+    setSearchQuery('');
+    setFilterMode('all');
+    setIsSamplePopoverOpen(false);
+    setSampleQuery('');
+  }, [resetNonce]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -270,6 +281,18 @@ export function SheetListPanel({
             )}
           </div>
         </div>
+
+        {sheets.length > 0 ? (
+          <button
+            type="button"
+            className="btn-clear-sheet-list"
+            onClick={() => onClearAllSheets?.()}
+            title="Xóa toàn bộ tệp đã nạp và làm trống danh sách để nạp lô mới"
+          >
+            <IconTrash className="ui-icon-xs" />
+            <span>Xóa danh sách</span>
+          </button>
+        ) : null}
 
         <div className="search-input-wrap">
           <IconSearch className="search-input-icon" />

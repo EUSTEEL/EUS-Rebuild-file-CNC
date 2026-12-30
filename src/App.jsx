@@ -433,6 +433,7 @@ export function App() {
   const [noticeMsg, setNoticeMsg] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
   const [isLeftCollapsed, setIsLeftCollapsed] = useState(false);
+  const [listResetNonce, setListResetNonce] = useState(0);
   const [isDirMenuOpen, setIsDirMenuOpen] = useState(false);
   const [dirSubdirQuery, setDirSubdirQuery] = useState('');
   const deferredDirSubdirQuery = useDeferredValue(dirSubdirQuery);
@@ -1661,6 +1662,39 @@ export function App() {
     }
   };
 
+  const executeClearAllSheets = () => {
+    setRawSheets([]);
+    setSelectedId(null);
+    setSheetConfigsById({});
+    setMicroJointOverridesBySheet({});
+    setBridgeCutOverridesBySheet({});
+    setCustomStartPointsBySheet({});
+    setCustomRemnantRectsBySheet({});
+    setEditHistoryBySheet({});
+    setIsEdit2DMode(false);
+    setEdit2DDraft(null);
+    setPendingEditExitAction(null);
+    setSelectedEditCount(0);
+    setEditBlockedNotice(null);
+    setActiveDirHandle(null);
+    setActiveDirectoryName('');
+    setSkippedRebuiltCount(0);
+    setConfirmOverwriteOpen(false);
+    setIsDirMenuOpen(false);
+    setErrorMsg(null);
+    setListResetNonce((n) => n + 1);
+    setNoticeMsg('Đã xóa danh sách tấm. Sẵn sàng nạp lô mới.');
+  };
+
+  const handleRequestClearAllSheets = () => {
+    if (rawSheets.length === 0) return;
+    if (isDraftActive && hasUnsavedEdit2DChanges) {
+      setPendingEditExitAction({ type: 'clearAll' });
+      return;
+    }
+    executeClearAllSheets();
+  };
+
   useEffect(() => {
     setEditBlockedNotice(null);
   }, [selectedId, isEdit2DMode]);
@@ -2615,6 +2649,19 @@ export function App() {
             </div>
           )}
 
+          {supportsDirectoryAccess && activeDirHandle ? (
+            <button
+              type="button"
+              className="btn-dir-overwrite btn-header"
+              disabled={!canDownloadBatch || isSavingDir}
+              onClick={handleRequestOverwriteDirectory}
+              title={`Sao lưu bản gốc ra ngoài (${backupTargetPathPreview}) rồi ghi đè trực tiếp vào "${activeDirectoryName}"`}
+            >
+              <IconSave className="ui-icon-sm" />
+              <span>{isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}</span>
+            </button>
+          ) : null}
+
           {supportsDirectoryAccess && needsDirectoryReconnect && (
             <button
               type="button"
@@ -2642,19 +2689,6 @@ export function App() {
 
           <span className="header-divider" aria-hidden="true" />
 
-          {supportsDirectoryAccess && activeDirHandle ? (
-            <button
-              type="button"
-              className="btn-dir-overwrite btn-header"
-              disabled={!canDownloadBatch || isSavingDir}
-              onClick={handleRequestOverwriteDirectory}
-              title={`Sao lưu bản gốc ra ngoài (${backupTargetPathPreview}) rồi ghi đè trực tiếp vào "${activeDirectoryName}"`}
-            >
-              <IconSave className="ui-icon-sm" />
-              <span>{isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}</span>
-            </button>
-          ) : null}
-
           <button
             type="button"
             className="btn-secondary btn-header"
@@ -2666,7 +2700,7 @@ export function App() {
             <span>
               {isExportingBatch
                 ? 'Đang đóng gói...'
-                : `Tải cả lô (${sheetsWithValidation.length})`}
+                : `Tải cả thư mục (${sheetsWithValidation.length})`}
             </span>
           </button>
 
@@ -2734,8 +2768,10 @@ export function App() {
             sheetConfigsById={sheetConfigsById}
             sampleFiles={FIXTURE_SAMPLE_NAMES}
             loadingSample={loadingSample}
+            resetNonce={listResetNonce}
             onSelectSheet={handleSelectSheetSafe}
             onRemoveSheet={handleRemoveSheet}
+            onClearAllSheets={handleRequestClearAllSheets}
             onUploadFiles={handleUploadFiles}
             onLoadSample={handleLoadSample}
             onCollapse={() => setIsLeftCollapsed(true)}
@@ -2866,18 +2902,33 @@ export function App() {
               </button>
             </div>
             <div className="confirm-modal-body">
-              <p>
-                Tấm <strong>{selectedSheet?.name}</strong> đang có thay đổi bố trí 2D chưa lưu. Bạn
-                muốn lưu lại trước khi{' '}
-                {pendingEditExitAction.type === 'selectSheet'
-                  ? 'chuyển sang tấm khác'
-                  : 'thoát về chế độ xem mô phỏng'}
-                ?
-              </p>
-              <p className="confirm-modal-note">
-                Chọn <strong>Lưu chỉnh sửa</strong> để chốt bố trí mới và tự tính lại toàn bộ đường
-                cắt, hoặc <strong>Bỏ thay đổi</strong> để giữ nguyên bố trí trước đó.
-              </p>
+              {pendingEditExitAction.type === 'clearAll' ? (
+                <>
+                  <p>
+                    Tấm <strong>{selectedSheet?.name}</strong> đang có thay đổi bố trí 2D chưa lưu.
+                    Bạn có chắc muốn xóa toàn bộ danh sách tấm đang mở không?
+                  </p>
+                  <p className="confirm-modal-note">
+                    Chọn <strong>Xóa danh sách</strong> để bỏ các thay đổi chưa lưu và làm trống
+                    toàn bộ danh sách, hoặc <strong>Ở lại</strong> để tiếp tục chỉnh sửa 2D.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p>
+                    Tấm <strong>{selectedSheet?.name}</strong> đang có thay đổi bố trí 2D chưa lưu.
+                    Bạn muốn lưu lại trước khi{' '}
+                    {pendingEditExitAction.type === 'selectSheet'
+                      ? 'chuyển sang tấm khác'
+                      : 'thoát về chế độ xem mô phỏng'}
+                    ?
+                  </p>
+                  <p className="confirm-modal-note">
+                    Chọn <strong>Lưu chỉnh sửa</strong> để chốt bố trí mới và tự tính lại toàn bộ
+                    đường cắt, hoặc <strong>Bỏ thay đổi</strong> để giữ nguyên bố trí trước đó.
+                  </p>
+                </>
+              )}
             </div>
             <div className="workshop-modal-footer">
               <button
@@ -2888,34 +2939,46 @@ export function App() {
                 Ở lại
               </button>
               <div className="modal-footer-right">
-                <button
-                  type="button"
-                  className="btn-danger-outline btn-modal-action"
-                  onClick={() =>
-                    handleDiscardEdit2DDraft({
-                      nextSheetId:
-                        pendingEditExitAction.type === 'selectSheet'
-                          ? pendingEditExitAction.nextSheetId
-                          : null,
-                    })
-                  }
-                >
-                  Bỏ thay đổi
-                </button>
-                <button
-                  type="button"
-                  className="btn-save-edit2d btn-modal-action"
-                  onClick={() =>
-                    handleSaveEdit2DDraft({
-                      nextSheetId:
-                        pendingEditExitAction.type === 'selectSheet'
-                          ? pendingEditExitAction.nextSheetId
-                          : null,
-                    })
-                  }
-                >
-                  Lưu chỉnh sửa
-                </button>
+                {pendingEditExitAction.type === 'clearAll' ? (
+                  <button
+                    type="button"
+                    className="btn-danger-solid btn-modal-action"
+                    onClick={executeClearAllSheets}
+                  >
+                    Xóa danh sách
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-danger-outline btn-modal-action"
+                      onClick={() =>
+                        handleDiscardEdit2DDraft({
+                          nextSheetId:
+                            pendingEditExitAction.type === 'selectSheet'
+                              ? pendingEditExitAction.nextSheetId
+                              : null,
+                        })
+                      }
+                    >
+                      Bỏ thay đổi
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-save-edit2d btn-modal-action"
+                      onClick={() =>
+                        handleSaveEdit2DDraft({
+                          nextSheetId:
+                            pendingEditExitAction.type === 'selectSheet'
+                              ? pendingEditExitAction.nextSheetId
+                              : null,
+                        })
+                      }
+                    >
+                      Lưu chỉnh sửa
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>
