@@ -89,6 +89,40 @@ const EMPTY_ARRAY = [];
 const EMPTY_OBJ = {};
 const EMPTY_EDIT_HISTORY = { past: EMPTY_ARRAY, future: EMPTY_ARRAY };
 
+const SAVE_SPINNER_SVG = (
+  <svg
+    className="save-progress-spinner-svg"
+    viewBox="0 0 40 40"
+    fill="none"
+    aria-hidden="true"
+  >
+    <circle
+      cx="20"
+      cy="20"
+      r="16"
+      stroke="rgba(148, 163, 184, 0.24)"
+      strokeWidth="3.5"
+    />
+    <path
+      d="M20 4a16 16 0 0 1 16 16"
+      stroke="#38bdf8"
+      strokeWidth="3.5"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+function yieldForUiPaint() {
+  if (typeof window === 'undefined') return Promise.resolve();
+  return new Promise((resolve) => {
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => window.setTimeout(resolve, 0));
+    } else {
+      window.setTimeout(resolve, 0);
+    }
+  });
+}
+
 const cncOutputTextCache = new WeakMap();
 
 function getCachedSeYoungCnc(program) {
@@ -157,6 +191,8 @@ export function createInitialSheetConfig(params, validation, options = {}) {
       remnantMode: REMNANT_MODES.OFF,
       autoPilotStatus: 'done',
       autoPilotSummary: null,
+      gapCount: 0,
+      bridgeCount: 0,
     };
   }
 
@@ -176,6 +212,8 @@ export function createInitialSheetConfig(params, validation, options = {}) {
     remnantMode: REMNANT_MODES.SMART,
     autoPilotStatus: 'pending',
     autoPilotSummary: null,
+    gapCount: smallIds.size,
+    bridgeCount: 0,
   };
 }
 
@@ -291,6 +329,9 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
     customRemnantRectsBySheet,
   } = ctx;
 
+  const cache = options.sheetCache ?? ctx.sheetCache ?? null;
+  let bucket = cache ? cache.get(sheetItem.id) : null;
+
   const originalCnc = getCachedSeYoungCnc(sheetItem.originalParsed ?? sheetItem.parsed);
   const sheetMicroJointOverrides = microJointOverridesBySheet?.[sheetItem.id] ?? EMPTY_OBJ;
   const sheetBridgeCutOverrides = bridgeCutOverridesBySheet?.[sheetItem.id] ?? EMPTY_OBJ;
@@ -312,6 +353,28 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
     };
   }
 
+  const adjKey = buildAdjustedCacheKey(params);
+  let adj;
+  if (bucket && bucket.adjParsed === sheetItem.parsed && bucket.adjKey === adjKey && bucket.adjusted) {
+    adj = bucket.adjusted;
+  } else {
+    adj = adjustRipCut(sheetItem.parsed, {
+      actualSheetWidthMm: params.actualSheetWidthMm,
+      edgeSeekOffsetY: params.edgeSeekOffsetY,
+      overcutMm: params.overcutMm,
+      clampYToZero: params.clampYToZero,
+    });
+    if (cache) {
+      if (!bucket) {
+        bucket = {};
+        cache.set(sheetItem.id, bucket);
+      }
+      bucket.adjParsed = sheetItem.parsed;
+      bucket.adjKey = adjKey;
+      bucket.adjusted = adj;
+    }
+  }
+
   if (options.finishPendingAutoPilot && sheetCfg.autoPilotStatus === 'pending') {
     const resolvedAuto = runAutoPilotForSheet(
       sheetItem,
@@ -320,6 +383,7 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
       sheetCustomStarts,
       sheetCfg.remnantMode ?? params.remnantMode,
       sheetCustomRects,
+      adj,
     );
     sheetCfg = { ...sheetCfg, ...resolvedAuto };
   }
@@ -331,13 +395,6 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
   const sheetSafeCutEnabled = sheetCfg.safeCutEnabled ?? params.safeCutEnabled;
   const sheetHoleCutMode = sheetCfg.holeCutMode ?? params.holeCutMode;
 
-  const adj = adjustRipCut(sheetItem.parsed, {
-    actualSheetWidthMm: params.actualSheetWidthMm,
-    edgeSeekOffsetY: params.edgeSeekOffsetY,
-    overcutMm: params.overcutMm,
-    clampYToZero: params.clampYToZero,
-  });
-
   const ripDiffersFromOriginal = Boolean(
     adj.ripCutInfo &&
       (Math.abs(adj.ripCutInfo.adjustedStartY - adj.ripCutInfo.originalStartY) > 0.05 ||
@@ -345,32 +402,115 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
   );
 
   let finalProgram;
+  let resolvedGapCount = sheetCfg.gapCount ?? 0;
+  let resolvedBridgeCount = sheetCfg.bridgeCount ?? 0;
+
   if (sheetMode === OPTIMIZE_MODES.OPTIMAL) {
-    const opt = optimizeCuttingPath(adj.program, {
-      mode: OPTIMIZE_MODES.OPTIMAL,
+    const tier1Key = buildTier1CacheKey(params, sheetRemnantMode, false);
+    const hasCachedTier1 = Boolean(
+      bucket &&
+        bucket.tier1Program === adj.program &&
+        bucket.tier1CustomRects === sheetCustomRects &&
+        bucket.tier1Key === tier1Key &&
+        bucket.tier1 !== undefined,
+    );
+    const cmpKey = buildComparisonCacheKey(params, {
       safeCutEnabled: sheetSafeCutEnabled,
       holeCutMode: sheetHoleCutMode,
-      splitHalfMinSavingPerPierceMm: params.splitHalfMinSavingPerPierceMm,
       microJointEnabled: sheetMicroJointEnabled,
-      microJointMm: params.microJointMm,
-      smallPartMaxXMm: params.smallPartMaxXMm,
-      smallPartBothMaxMm: params.smallPartBothLtMm,
-      microJointOverrides: sheetMicroJointOverrides,
       bridgeCutEnabled: sheetBridgeCutEnabled,
-      bridgeCutOverrides: sheetBridgeCutOverrides,
-      bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
-      skeletonBridgeMaxDistanceMm: params.skeletonBridgeMaxDistanceMm,
-      customStartPoints: sheetCustomStarts,
-      ...buildPathRemnantParams(params, sheetRemnantMode, sheetCustomRects),
+      remnantMode: sheetRemnantMode,
     });
-    finalProgram = opt.program;
+
+    if (
+      hasCachedTier1 &&
+      bucket.cmpProgram === adj.program &&
+      bucket.cmpTier1 === bucket.tier1 &&
+      bucket.cmpKey === cmpKey &&
+      bucket.cmpMj === sheetMicroJointOverrides &&
+      bucket.cmpBr === sheetBridgeCutOverrides &&
+      bucket.cmpStarts === sheetCustomStarts &&
+      bucket.cmpCustomRects === sheetCustomRects &&
+      bucket.comparison?.optimized?.program
+    ) {
+      finalProgram = bucket.comparison.optimized.program;
+      resolvedGapCount = bucket.comparison.optimized.microJoints?.length ?? 0;
+      resolvedBridgeCount = bucket.comparison.optimized.bridges?.length ?? 0;
+    } else if (
+      bucket &&
+      bucket.exportOptProgram === adj.program &&
+      bucket.exportOptTier1Key === tier1Key &&
+      bucket.exportOptKey === cmpKey &&
+      bucket.exportOptMj === sheetMicroJointOverrides &&
+      bucket.exportOptBr === sheetBridgeCutOverrides &&
+      bucket.exportOptStarts === sheetCustomStarts &&
+      bucket.exportOptCustomRects === sheetCustomRects &&
+      bucket.exportOptResult?.program
+    ) {
+      finalProgram = bucket.exportOptResult.program;
+      resolvedGapCount = bucket.exportOptResult.microJoints?.length ?? 0;
+      resolvedBridgeCount = bucket.exportOptResult.bridges?.length ?? 0;
+    } else {
+      const opt = optimizeCuttingPath(adj.program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: sheetSafeCutEnabled,
+        holeCutMode: sheetHoleCutMode,
+        splitHalfMinSavingPerPierceMm: params.splitHalfMinSavingPerPierceMm,
+        microJointEnabled: sheetMicroJointEnabled,
+        microJointMm: params.microJointMm,
+        smallPartMaxXMm: params.smallPartMaxXMm,
+        smallPartBothMaxMm: params.smallPartBothLtMm,
+        microJointOverrides: sheetMicroJointOverrides,
+        bridgeCutEnabled: sheetBridgeCutEnabled,
+        bridgeCutOverrides: sheetBridgeCutOverrides,
+        bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
+        skeletonBridgeMaxDistanceMm: params.skeletonBridgeMaxDistanceMm,
+        customStartPoints: sheetCustomStarts,
+        ...(hasCachedTier1 ? { tier1Plan: bucket.tier1 } : {}),
+        ...buildPathRemnantParams(params, sheetRemnantMode, sheetCustomRects),
+      });
+      finalProgram = opt.program;
+      resolvedGapCount = opt.microJoints?.length ?? 0;
+      resolvedBridgeCount = opt.bridges?.length ?? 0;
+      if (cache) {
+        if (!bucket) {
+          bucket = {};
+          cache.set(sheetItem.id, bucket);
+        }
+        bucket.exportOptProgram = adj.program;
+        bucket.exportOptTier1Key = tier1Key;
+        bucket.exportOptKey = cmpKey;
+        bucket.exportOptMj = sheetMicroJointOverrides;
+        bucket.exportOptBr = sheetBridgeCutOverrides;
+        bucket.exportOptStarts = sheetCustomStarts;
+        bucket.exportOptCustomRects = sheetCustomRects;
+        bucket.exportOptResult = opt;
+      }
+    }
   } else {
+    resolvedGapCount = 0;
+    resolvedBridgeCount = 0;
     const baseProgram =
       (hasManualRipCutEdit && ripDiffersFromOriginal) || sheetRemnantMode !== REMNANT_MODES.OFF
         ? adj.program
         : sheetItem.parsed;
 
     if (sheetRemnantMode !== REMNANT_MODES.OFF) {
+      const origRemKey = `${sheetRemnantMode}|${hasManualRipCutEdit ? 1 : 0}|${params.maxY}`;
+      if (
+        bucket &&
+        bucket.origExpProgram === baseProgram &&
+        bucket.origExpCustomRects === sheetCustomRects &&
+        bucket.origExpKey === origRemKey &&
+        bucket.origExpState?.finalProgram
+      ) {
+        const cachedState = bucket.origExpState;
+        return {
+          ...cachedState,
+          resolvedConfig: { ...sheetCfg, gapCount: 0, bridgeCount: 0 },
+        };
+      }
+
       const sheetRemnantPlan = computeRemnantPlan(
         baseProgram,
         buildRemnantOptions(params, sheetRemnantMode, sheetCustomRects),
@@ -401,11 +541,16 @@ export function resolveSheetExportState(sheetItem, ctx, options = {}) {
   }
 
   const outputCnc = getCachedSeYoungCnc(finalProgram);
+  const resolvedConfig =
+    sheetCfg.gapCount === resolvedGapCount && sheetCfg.bridgeCount === resolvedBridgeCount
+      ? sheetCfg
+      : { ...sheetCfg, gapCount: resolvedGapCount, bridgeCount: resolvedBridgeCount };
+
   return {
     finalProgram,
     outputCnc,
     hasChanges: outputCnc !== originalCnc,
-    resolvedConfig: sheetCfg,
+    resolvedConfig,
   };
 }
 
@@ -456,6 +601,7 @@ export function App() {
   const [isExportingBatch, setIsExportingBatch] = useState(false);
   const [isOpeningDir, setIsOpeningDir] = useState(false);
   const [isSavingDir, setIsSavingDir] = useState(false);
+  const [saveProgressModal, setSaveProgressModal] = useState(null);
   const [activeDirHandle, setActiveDirHandle] = useState(null);
   const [activeDirectoryName, setActiveDirectoryName] = useState('');
   const [activeDirIsRootLoose, setActiveDirIsRootLoose] = useState(false);
@@ -488,10 +634,41 @@ export function App() {
   const sheetCacheRef = useRef(new Map());
   const latestHandlersRef = useRef(null);
   const supportsDirectoryAccess = isDirectoryAccessSupported();
+  const isSaveBlocking = saveProgressModal !== null;
 
   const needsDirectoryReconnect =
     (Boolean(cncRootHandle) && cncRootPermission !== 'granted') ||
     (Boolean(backupRootHandle) && backupRootPermission !== 'granted');
+
+  // Khóa chặt mọi phím tắt (↑↓←→, Ctrl+S/Z/Y, Esc...) và gắn tạm cảnh báo beforeunload khi đang lưu/đóng gói
+  useEffect(() => {
+    if (!isSaveBlocking) return undefined;
+    if (typeof document !== 'undefined' && typeof document.activeElement?.blur === 'function') {
+      document.activeElement.blur();
+    }
+    const blockAllKeys = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') {
+        e.stopImmediatePropagation();
+      }
+    };
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+      return '';
+    };
+    window.addEventListener('keydown', blockAllKeys, true);
+    window.addEventListener('keyup', blockAllKeys, true);
+    window.addEventListener('keypress', blockAllKeys, true);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('keydown', blockAllKeys, true);
+      window.removeEventListener('keyup', blockAllKeys, true);
+      window.removeEventListener('keypress', blockAllKeys, true);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [isSaveBlocking]);
 
   const filteredCncSubdirs = useMemo(() => {
     const q = deferredDirSubdirQuery.trim().toLowerCase();
@@ -500,7 +677,7 @@ export function App() {
   }, [cncSubdirs, deferredDirSubdirQuery]);
 
   useEffect(() => {
-    if (!isDirMenuOpen) return undefined;
+    if (!isDirMenuOpen || isSaveBlocking) return undefined;
     const onPointerDown = (e) => {
       if (dirMenuRef.current && !dirMenuRef.current.contains(e.target)) {
         setIsDirMenuOpen(false);
@@ -517,7 +694,7 @@ export function App() {
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isDirMenuOpen]);
+  }, [isDirMenuOpen, isSaveBlocking]);
 
   useEffect(() => {
     if (!noticeMsg || skippedRebuiltCount > 0) return undefined;
@@ -1263,6 +1440,7 @@ export function App() {
       );
 
       // Lưu sẵn Tầng 1 + kết quả compareCuttingModes cho cấu hình vừa chốt để khi chuyển sang tấm này đạt < 30 ms
+      let warmedComparison = null;
       if (!nextPending.isRebuiltFile) {
         const tier1Key = buildTier1CacheKey(params, sheetRemnantMode, false);
         let tier1;
@@ -1293,17 +1471,17 @@ export function App() {
         };
         const cmpKey = buildComparisonCacheKey(params, finalCfgForCmp);
         if (
-          !(
-            bucket.cmpProgram === adj.program &&
-            bucket.cmpTier1 === tier1 &&
-            bucket.cmpKey === cmpKey &&
-            bucket.cmpMj === sheetMjOverrides &&
-            bucket.cmpBr === sheetBrOverrides &&
-            bucket.cmpStarts === sheetCustomStarts &&
-            bucket.cmpCustomRects === sheetCustomRects &&
-            bucket.comparison
-          )
+          bucket.cmpProgram === adj.program &&
+          bucket.cmpTier1 === tier1 &&
+          bucket.cmpKey === cmpKey &&
+          bucket.cmpMj === sheetMjOverrides &&
+          bucket.cmpBr === sheetBrOverrides &&
+          bucket.cmpStarts === sheetCustomStarts &&
+          bucket.cmpCustomRects === sheetCustomRects &&
+          bucket.comparison
         ) {
+          warmedComparison = bucket.comparison;
+        } else {
           const cmp = compareCuttingModes(adj.program, {
             safeCutEnabled: finalCfgForCmp.safeCutEnabled,
             holeCutMode: finalCfgForCmp.holeCutMode,
@@ -1329,12 +1507,18 @@ export function App() {
           bucket.cmpStarts = sheetCustomStarts;
           bucket.cmpCustomRects = sheetCustomRects;
           bucket.comparison = cmp;
+          warmedComparison = cmp;
           getCachedSeYoungCnc(nextPending.originalParsed ?? nextPending.parsed);
           if (cmp?.optimized?.program) {
             getCachedSeYoungCnc(cmp.optimized.program);
           }
         }
       }
+
+      const resolvedGapCount =
+        warmedComparison?.optimized?.microJoints?.length ??
+        (resolved.microJointEnabled ? resolved.autoPilotSummary?.smallPartCount ?? 0 : 0);
+      const resolvedBridgeCount = warmedComparison?.optimized?.bridges?.length ?? 0;
 
       setSheetConfigsById((prev) => {
         const cur = prev[nextPending.id];
@@ -1344,6 +1528,8 @@ export function App() {
           [nextPending.id]: {
             ...cur,
             ...resolved,
+            gapCount: resolvedGapCount,
+            bridgeCount: resolvedBridgeCount,
           },
         };
       });
@@ -1395,6 +1581,7 @@ export function App() {
       isSettingsOpen ||
       confirmOverwriteOpen ||
       pendingEditExitAction ||
+      isSaveBlocking ||
       sheetsWithValidation.length <= 1 ||
       (isEdit2DMode && selectedEditCount > 0)
     ) {
@@ -1442,6 +1629,7 @@ export function App() {
     isSettingsOpen,
     confirmOverwriteOpen,
     pendingEditExitAction,
+    isSaveBlocking,
     sheetsWithValidation,
     selectedId,
     isEdit2DMode,
@@ -1693,6 +1881,38 @@ export function App() {
     tier1RemnantPlan,
   ]);
 
+  const selectedLiveGapCount =
+    selectedSheet && !selectedSheet.isRebuiltFile
+      ? comparison?.optimized?.microJoints?.length ?? null
+      : null;
+  const selectedLiveBridgeCount =
+    selectedSheet && !selectedSheet.isRebuiltFile
+      ? comparison?.optimized?.bridges?.length ?? null
+      : null;
+
+  // Đồng bộ số phôi bật Gap & số mạch Bridge thực tế của tấm đang xem vào sheetConfigsById
+  // Chỉ cập nhật khi giá trị số thực sự đổi (chuyển tấm từ cache trả về prev -> 0 re-render thừa)
+  useEffect(() => {
+    const sheetId = selectedSheet?.id;
+    if (!sheetId || selectedSheet?.isRebuiltFile) return;
+    if (selectedLiveGapCount === null || selectedLiveBridgeCount === null) return;
+    setSheetConfigsById((prev) => {
+      const cur = prev[sheetId];
+      if (!cur) return prev;
+      if (cur.gapCount === selectedLiveGapCount && cur.bridgeCount === selectedLiveBridgeCount) {
+        return prev;
+      }
+      return {
+        ...prev,
+        [sheetId]: {
+          ...cur,
+          gapCount: selectedLiveGapCount,
+          bridgeCount: selectedLiveBridgeCount,
+        },
+      };
+    });
+  }, [selectedSheet?.id, selectedSheet?.isRebuiltFile, selectedLiveGapCount, selectedLiveBridgeCount]);
+
   const activePlan = useMemo(() => {
     if (!comparison) return null;
     if (selectedSheet?.isRebuiltFile) {
@@ -1899,6 +2119,7 @@ export function App() {
       bridgeCutOverridesBySheet,
       customStartPointsBySheet,
       customRemnantRectsBySheet,
+      sheetCache: sheetCacheRef.current,
     }),
     [
       params,
@@ -1969,6 +2190,7 @@ export function App() {
     if (
       bucket.origExpProgram === adjustedResult.program &&
       bucket.origExpRemnant === comparison.original?.remnantPlan &&
+      bucket.origExpCustomRects === currentCustomRemnantRects &&
       bucket.origExpKey === origRemKey &&
       bucket.origExpState
     ) {
@@ -2009,6 +2231,7 @@ export function App() {
     };
     bucket.origExpProgram = adjustedResult.program;
     bucket.origExpRemnant = comparison.original?.remnantPlan;
+    bucket.origExpCustomRects = currentCustomRemnantRects;
     bucket.origExpKey = origRemKey;
     bucket.origExpState = state;
     return state;
@@ -2594,7 +2817,8 @@ export function App() {
       selectedSheet.isRebuiltFile ||
       isSettingsOpen ||
       confirmOverwriteOpen ||
-      pendingEditExitAction
+      pendingEditExitAction ||
+      isSaveBlocking
     ) {
       return undefined;
     }
@@ -2630,6 +2854,7 @@ export function App() {
     isSettingsOpen,
     confirmOverwriteOpen,
     pendingEditExitAction,
+    isSaveBlocking,
   ]);
 
   const handleTogglePartMicroJoint = (partId) => {
@@ -2767,10 +2992,13 @@ export function App() {
   };
 
   const handleDownloadCnc = () => {
-    if (!selectedSheet) return;
+    if (!selectedSheet || isSaveBlocking) return;
     const isPending = sheetConfigsById[selectedSheet.id]?.autoPilotStatus === 'pending';
     const exportRes = isPending
-      ? resolveSheetExportState(selectedSheet, exportCtx, { finishPendingAutoPilot: true })
+      ? resolveSheetExportState(selectedSheet, exportCtx, {
+          finishPendingAutoPilot: true,
+          sheetCache: sheetCacheRef.current,
+        })
       : selectedExportState;
     if (isPending && exportRes?.resolvedConfig) {
       setSheetConfigsById((prev) => ({
@@ -2783,38 +3011,82 @@ export function App() {
   };
 
   const handleDownloadBatchZip = async () => {
-    if (!sheetsWithValidation.length || !canDownloadBatch || isExportingBatch) return;
+    if (!sheetsWithValidation.length || !canDownloadBatch || isExportingBatch || isSaveBlocking) {
+      return;
+    }
+    const totalSheets = sheetsWithValidation.length;
     setIsExportingBatch(true);
     setErrorMsg(null);
+    setSaveProgressModal({
+      kind: 'zip',
+      title: 'Đang đóng gói thư mục...',
+      completed: 0,
+      total: totalSheets,
+      currentName: '',
+    });
     try {
+      await yieldForUiPaint();
       const resolvedUpdates = {};
-      const entries = sheetsWithValidation.map((sheetItem) => {
+      const entries = [];
+      let lastYieldTime = performance.now();
+
+      for (let i = 0; i < totalSheets; i += 1) {
+        const sheetItem = sheetsWithValidation[i];
+        const wasPending = sheetConfigsById[sheetItem.id]?.autoPilotStatus === 'pending';
         const res = resolveSheetExportState(sheetItem, exportCtx, {
           finishPendingAutoPilot: true,
+          sheetCache: sheetCacheRef.current,
         });
-        if (sheetConfigsById[sheetItem.id]?.autoPilotStatus === 'pending') {
+        if (wasPending) {
           resolvedUpdates[sheetItem.id] = res.resolvedConfig;
         }
-        return {
+        entries.push({
           filename: buildRebuiltFilename(sheetItem.name),
           content: res.outputCnc,
-        };
-      });
+        });
+        if (wasPending && performance.now() - lastYieldTime > 40) {
+          setSaveProgressModal((prev) =>
+            prev ? { ...prev, currentName: sheetItem.name } : prev,
+          );
+          await yieldForUiPaint();
+          lastYieldTime = performance.now();
+        }
+      }
 
       if (Object.keys(resolvedUpdates).length > 0) {
         setSheetConfigsById((prev) => ({ ...prev, ...resolvedUpdates }));
       }
 
-      await exportBatchCncZip(entries, buildBatchZipFilename(entries.length));
+      await exportBatchCncZip(entries, buildBatchZipFilename(entries.length), {
+        onProgress: (info) => {
+          setSaveProgressModal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  completed: info.completed,
+                  total: info.total,
+                  currentName: info.filename || prev.currentName,
+                }
+              : prev,
+          );
+        },
+      });
     } catch (err) {
       setErrorMsg(err?.message || 'Lỗi khi đóng gói tệp .ZIP hàng loạt.');
     } finally {
+      setSaveProgressModal(null);
       setIsExportingBatch(false);
     }
   };
 
   const handleRequestOverwriteDirectory = async () => {
-    if (!activeDirHandle || !sheetsWithValidation.length || !canDownloadBatch || isSavingDir) {
+    if (
+      !activeDirHandle ||
+      !sheetsWithValidation.length ||
+      !canDownloadBatch ||
+      isSavingDir ||
+      isSaveBlocking
+    ) {
       return;
     }
     const allowDirectBackupChild = activeDirIsRootLoose;
@@ -2842,7 +3114,7 @@ export function App() {
   };
 
   const handleConfirmOverwriteDirectory = async () => {
-    if (!activeDirHandle || !sheetsWithValidation.length || isSavingDir) return;
+    if (!activeDirHandle || !sheetsWithValidation.length || isSavingDir || isSaveBlocking) return;
     const allowDirectBackupChild = activeDirIsRootLoose;
     let effectiveBackupHandle = backupRootHandle;
     if (!effectiveBackupHandle) {
@@ -2869,15 +3141,27 @@ export function App() {
     setIsSavingDir(true);
     setErrorMsg(null);
     setNoticeMsg(null);
+    setSaveProgressModal({
+      kind: 'overwrite',
+      title: 'Đang lưu đè thư mục...',
+      completed: 0,
+      total: sheetsWithValidation.length,
+      currentName: '',
+    });
     try {
+      await yieldForUiPaint();
       const resolvedUpdates = {};
       const changedEntries = [];
+      let lastYieldTime = performance.now();
 
-      for (const sheetItem of sheetsWithValidation) {
+      for (let i = 0; i < sheetsWithValidation.length; i += 1) {
+        const sheetItem = sheetsWithValidation[i];
+        const wasPending = sheetConfigsById[sheetItem.id]?.autoPilotStatus === 'pending';
         const res = resolveSheetExportState(sheetItem, exportCtx, {
           finishPendingAutoPilot: true,
+          sheetCache: sheetCacheRef.current,
         });
-        if (sheetConfigsById[sheetItem.id]?.autoPilotStatus === 'pending') {
+        if (wasPending) {
           resolvedUpdates[sheetItem.id] = res.resolvedConfig;
         }
         if (res.hasChanges) {
@@ -2887,6 +3171,13 @@ export function App() {
             content: res.outputCnc,
             rawText: sheetItem.rawText,
           });
+        }
+        if (wasPending && performance.now() - lastYieldTime > 40) {
+          setSaveProgressModal((prev) =>
+            prev ? { ...prev, currentName: sheetItem.name } : prev,
+          );
+          await yieldForUiPaint();
+          lastYieldTime = performance.now();
         }
       }
 
@@ -2899,11 +3190,36 @@ export function App() {
         return;
       }
 
+      setSaveProgressModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              completed: 0,
+              total: changedEntries.length,
+              currentName: changedEntries[0]?.filename || '',
+            }
+          : prev,
+      );
+
       const result = await overwriteCncDirectory(
         activeDirHandle,
         effectiveBackupHandle,
         changedEntries,
-        { isRootLooseFiles: activeDirIsRootLoose },
+        {
+          isRootLooseFiles: activeDirIsRootLoose,
+          onProgress: (info) => {
+            setSaveProgressModal((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    completed: info.completed,
+                    total: info.total,
+                    currentName: info.filename || prev.currentName,
+                  }
+                : prev,
+            );
+          },
+        },
       );
       setBackupRootPermission('granted');
       const savedEntryMap = new Map(
@@ -2978,6 +3294,7 @@ export function App() {
         });
       }
     } finally {
+      setSaveProgressModal(null);
       setIsSavingDir(false);
     }
   };
@@ -3738,6 +4055,71 @@ export function App() {
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {saveProgressModal && (
+        <div
+          className="save-progress-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-busy="true"
+          aria-labelledby="save-progress-title"
+          aria-describedby="save-progress-hint"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+        >
+          <div className="save-progress-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="save-progress-spinner-wrap" aria-hidden="true">
+              {SAVE_SPINNER_SVG}
+            </div>
+            <h2 id="save-progress-title" className="save-progress-title">
+              {saveProgressModal.title}
+            </h2>
+            <p className="save-progress-counter mono">
+              Đang xử lý <strong>{saveProgressModal.completed}</strong> trong{' '}
+              <strong>{saveProgressModal.total}</strong> tấm
+            </p>
+            <div
+              className="save-progress-track"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={Math.max(1, saveProgressModal.total)}
+              aria-valuenow={Math.min(saveProgressModal.completed, saveProgressModal.total)}
+            >
+              <div
+                className="save-progress-fill"
+                style={{
+                  width: `${
+                    saveProgressModal.total > 0
+                      ? Math.min(
+                          100,
+                          Math.round((saveProgressModal.completed / saveProgressModal.total) * 100),
+                        )
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            {saveProgressModal.currentName ? (
+              <p className="save-progress-file mono" title={saveProgressModal.currentName}>
+                {saveProgressModal.currentName}
+              </p>
+            ) : null}
+            <p id="save-progress-hint" className="save-progress-hint">
+              Vui lòng chờ hoàn tất, không đóng trình duyệt hoặc thao tác trong lúc đang xử lý.
+            </p>
           </div>
         </div>
       )}

@@ -30,6 +30,8 @@ const SheetRowItem = memo(function SheetRowItem({
   isUnsafe,
   isEdited,
   isPendingAuto,
+  gapCount,
+  bridgeCount,
   onSelectSheet,
   onRemoveSheet,
 }) {
@@ -41,6 +43,8 @@ const SheetRowItem = memo(function SheetRowItem({
   ]
     .filter(Boolean)
     .join(' ');
+
+  const hasSecondaryTags = gapCount > 0 || bridgeCount > 0 || isEdited;
 
   return (
     <li
@@ -97,21 +101,45 @@ const SheetRowItem = memo(function SheetRowItem({
               Đạt
             </span>
           )}
-
-          {isEdited && (
-            <span
-              className="s-badge s-badge-edited"
-              title="Bố trí hình học 2D đã được chỉnh sửa"
-            >
-              Sửa 2D
-            </span>
-          )}
         </div>
 
         <span className="sheet-row-metrics mono">
           {partsCount} phôi · {formatLengthMeters(maxX)}
         </span>
       </div>
+
+      {hasSecondaryTags ? (
+        <div className="sheet-row-tags">
+          {gapCount > 0 ? (
+            <span
+              className="s-badge s-badge-gap"
+              title={`Tấm có ${gapCount} phôi bật Gap giữ phôi`}
+            >
+              <i className="s-dot-gap" aria-hidden="true" />
+              <span>Gap</span>
+            </span>
+          ) : null}
+
+          {bridgeCount > 0 ? (
+            <span
+              className="s-badge s-badge-bridge"
+              title={`Tấm có ${bridgeCount} mạch cắt nối cầu`}
+            >
+              <i className="s-dot-bridge" aria-hidden="true" />
+              <span>Bridge</span>
+            </span>
+          ) : null}
+
+          {isEdited ? (
+            <span
+              className="s-badge s-badge-edited"
+              title="Bố trí hình học 2D đã được chỉnh sửa"
+            >
+              Sửa 2D
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </li>
   );
 });
@@ -215,6 +243,15 @@ export const SheetListPanel = memo(function SheetListPanel({
       const hasWarn = hasCamductErr || isOverY || isUnsafe;
       const isEdited = !isRebuiltFile && Boolean(item.hasGeometryEdits);
       const isPendingAuto = !isRebuiltFile && cfg?.autoPilotStatus === 'pending';
+      const isOptimalMode = !cfg || cfg.selectedMode !== 'original';
+      const gapCount =
+        !isRebuiltFile && isOptimalMode && Number(cfg?.gapCount) > 0
+          ? Number(cfg.gapCount)
+          : 0;
+      const bridgeCount =
+        !isRebuiltFile && isOptimalMode && !isPendingAuto && Number(cfg?.bridgeCount) > 0
+          ? Number(cfg.bridgeCount)
+          : 0;
 
       if (hasWarn) warnCount += 1;
       if (isEdited) editedCount += 1;
@@ -235,6 +272,8 @@ export const SheetListPanel = memo(function SheetListPanel({
         isUnsafe,
         isEdited,
         isPendingAuto,
+        gapCount,
+        bridgeCount,
       });
     }
 
@@ -499,6 +538,8 @@ export const SheetListPanel = memo(function SheetListPanel({
                 isUnsafe={row.isUnsafe}
                 isEdited={row.isEdited}
                 isPendingAuto={row.isPendingAuto}
+                gapCount={row.gapCount}
+                bridgeCount={row.bridgeCount}
                 onSelectSheet={onSelectSheet}
                 onRemoveSheet={onRemoveSheet}
               />

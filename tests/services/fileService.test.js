@@ -6,6 +6,7 @@ import {
   BACKUP_INSIDE_SOURCE_ERROR_CODE,
   BACKUP_ROOT_DIR_NAME,
   LEGACY_BACKUP_ROOT_DIR_NAME,
+  OVERWRITE_CONCURRENCY_LIMIT,
   buildBatchZipBlob,
   buildBatchZipFilename,
   buildRebuildOutputFilename,
@@ -35,6 +36,8 @@ import {
   OPTIMIZE_MODES,
   REMNANT_MODES,
   adjustRipCut,
+  compareCuttingModes,
+  computeTier1RemnantPlan,
   generateSeYoungCnc,
   optimizeCuttingPath,
   parseSeYoungCnc,
@@ -1042,6 +1045,439 @@ describe('fileService (TDD) — 4 nâng cấp: _BackupOriginal, sắp xếp LSX 
     expect(viewOnly.files.every((f) => f.isRebuiltFile === true)).toBe(true);
   });
 });
+
+function createInstrumentedDirectoryHandle(name, initialFiles = {}, hooks = {}) {
+  const base = createMockDirectoryHandle(name, initialFiles, {
+    lockedFilenames: hooks.lockedFilenames || [],
+  });
+  const lockedSubdirFiles = new Set(
+    (hooks.lockedSubdirFilenames || []).map((n) => n.toLowerCase()),
+  );
+
+  function wrapFileHandle(fh, dirLabel) {
+    return {
+      ...fh,
+      async createWritable() {
+        const writable = await fh.createWritable();
+        return {
+          async write(chunk) {
+            hooks.onWriteStart?.(dirLabel, fh.name);
+            try {
+              const delayMs =
+                typeof hooks.getWriteDelayMs === 'function'
+                  ? hooks.getWriteDelayMs(dirLabel, fh.name)
+                  : Number(hooks.writeDelayMs) || 0;
+              if (delayMs > 0) {
+                await new Promise((r) => setTimeout(r, delayMs));
+              }
+              await writable.write(chunk);
+            } finally {
+              hooks.onWriteEnd?.(dirLabel, fh.name);
+            }
+          },
+          async close() {
+            await writable.close();
+          },
+          async abort() {
+            await writable.abort();
+          },
+        };
+      },
+    };
+  }
+
+  function wrapDir(dir, label) {
+    return {
+      ...dir,
+      async getFileHandle(filename, opts = {}) {
+        const fh = await dir.getFileHandle(filename, opts);
+        return wrapFileHandle(fh, label);
+      },
+      async getDirectoryHandle(dirname, opts = {}) {
+        const sub = await dir.getDirectoryHandle(dirname, opts);
+        if (lockedSubdirFiles.size > 0 && !sub.__lockedInjected) {
+          const origGetFile = sub.getFileHandle.bind(sub);
+          sub.getFileHandle = async (filename, fOpts = {}) => {
+            const fh = await origGetFile(filename, fOpts);
+            if (lockedSubdirFiles.has(filename.toLowerCase())) {
+              return {
+                ...fh,
+                async createWritable() {
+                  const err = new Error('Thư mục sao lưu đang khóa tệp');
+                  err.name = 'NoModificationAllowedError';
+                  throw err;
+                },
+              };
+            }
+            return fh;
+          };
+          sub.__lockedInjected = true;
+        }
+        return wrapDir(sub, `${label}/${dirname}`);
+      },
+    };
+  }
+
+  return wrapDir(base, name);
+}
+
+describe('fileService — Ghi song song giới hạn hàng đợi, onProgress, khóa xóa bản gốc khi lỗi & tái sử dụng cache', () => {
+  const FIXTURES_DIR = resolve(process.cwd(), 'tests/fixtures/cnc');
+
+  it('Ca 17: overwriteCncDirectory chạy song song có giới hạn (4–6 tấm), mỗi tấm ghi song song 2 nhánh backup/rebuild, gọi onProgress đủ số tệp và ZIP nén nhanh gọi đủ onProgress', async () => {
+    expect(OVERWRITE_CONCURRENCY_LIMIT).toBeGreaterThanOrEqual(4);
+    expect(OVERWRITE_CONCURRENCY_LIMIT).toBeLessThanOrEqual(6);
+
+    const totalSheets = 12;
+    const initialFiles = {};
+    const items = [];
+    for (let i = 1; i <= totalSheets; i += 1) {
+      const name = `sheet_${String(i).padStart(2, '0')}.CNC`;
+      const rawText = `G00 X0.0 Y0.0\r\n; RAW_${i}\r\nM03\r\n`;
+      const content = `G00 X0.0 Y0.0\r\n; OPT_${i}\r\nM03\r\n`;
+      initialFiles[name] = rawText;
+      items.push({ filename: name, content, rawText });
+    }
+
+    const activeSheets = new Set();
+    let maxConcurrentSheets = 0;
+    const activeBranchesBySheet = new Map();
+    let maxBranchesPerSheet = 0;
+
+    const getSheetKey = (filename) =>
+      filename.replace(/_rebuild\.cnc$/i, '.CNC').toLowerCase();
+
+    const hooks = {
+      getWriteDelayMs: (_dir, filename) => {
+        // Tạo độ trễ lệch nhau để kiểm tra tính ổn định thứ tự đầu ra
+        const m = filename.match(/(\d+)/);
+        const idx = m ? Number(m[1]) : 1;
+        return 12 + ((totalSheets - idx) % 4) * 5;
+      },
+      onWriteStart: (_dir, filename) => {
+        const key = getSheetKey(filename);
+        activeSheets.add(key);
+        if (activeSheets.size > maxConcurrentSheets) {
+          maxConcurrentSheets = activeSheets.size;
+        }
+        const curBranches = (activeBranchesBySheet.get(key) || 0) + 1;
+        activeBranchesBySheet.set(key, curBranches);
+        if (curBranches > maxBranchesPerSheet) {
+          maxBranchesPerSheet = curBranches;
+        }
+      },
+      onWriteEnd: (_dir, filename) => {
+        const key = getSheetKey(filename);
+        const nextBranches = Math.max(0, (activeBranchesBySheet.get(key) || 1) - 1);
+        if (nextBranches === 0) {
+          activeBranchesBySheet.delete(key);
+          activeSheets.delete(key);
+        } else {
+          activeBranchesBySheet.set(key, nextBranches);
+        }
+      },
+    };
+
+    const cutDir = createInstrumentedDirectoryHandle('LSX_13001', initialFiles, hooks);
+    const backupRoot = createInstrumentedDirectoryHandle(BACKUP_ROOT_DIR_NAME, {}, hooks);
+
+    const progressEvents = [];
+    const res = await overwriteCncDirectory(cutDir, backupRoot, items, {
+      concurrency: 4,
+      onProgress: (info) => progressEvents.push({ ...info }),
+    });
+
+    // 1. Xác minh chạy song song thật và tuân thủ chặt giới hạn concurrency = 4
+    expect(maxConcurrentSheets).toBeGreaterThan(1);
+    expect(maxConcurrentSheets).toBeLessThanOrEqual(4);
+    // Mỗi tấm chạy Promise.all ghi đồng thời cả 2 nhánh backup và *_Rebuild.CNC
+    expect(maxBranchesPerSheet).toBe(2);
+
+    // 2. Xác minh callback onProgress gọi đủ 12 lần với completed 1..12
+    expect(progressEvents).toHaveLength(totalSheets);
+    expect(progressEvents.map((e) => e.completed)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ]);
+    expect(progressEvents.every((e) => e.total === totalSheets && e.ok === true)).toBe(true);
+    expect(new Set(progressEvents.map((e) => e.filename)).size).toBe(totalSheets);
+
+    // 3. Xác minh kết quả bảo toàn đúng thứ tự đầu vào và lưu sạch cả 2 thư mục
+    expect(res.failedFiles).toEqual([]);
+    expect(res.savedFiles).toHaveLength(totalSheets);
+    expect(res.savedFiles.map((s) => s.originalName)).toEqual(items.map((i) => i.filename));
+    expect(res.removedOriginals).toEqual(items.map((i) => i.filename));
+    expect(res.backedUpFiles).toEqual(items.map((i) => i.filename));
+
+    const backupSub = backupRoot._getSubdir('LSX_13001_Backup');
+    expect(backupSub).not.toBeNull();
+    for (const item of items) {
+      expect(cutDir._getText(item.filename)).toBeNull();
+      expect(cutDir._getText(buildRebuildOutputFilename(item.filename))).toBe(item.content);
+      expect(backupSub._getText(item.filename)).toBe(item.rawText);
+    }
+
+    // 4. Xác minh buildBatchZipBlob nén nhanh gọi đủ onProgress và giải nén khớp 100%
+    const zipProgress = [];
+    const zipBlob = await buildBatchZipBlob(
+      items.map((i) => ({ filename: buildRebuiltFilename(i.filename), content: i.content })),
+      { onProgress: (info) => zipProgress.push({ ...info }) },
+    );
+    expect(zipProgress).toHaveLength(totalSheets);
+    expect(zipProgress.map((e) => e.completed)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ]);
+    const unpacked = await JSZip.loadAsync(await zipBlob.arrayBuffer());
+    expect(Object.keys(unpacked.files)).toHaveLength(totalSheets);
+    expect(await unpacked.file('sheet_01_rebuild.CNC').async('string')).toBe(items[0].content);
+  });
+
+  it('Ca 18: Tuyệt đối KHÔNG xóa bản gốc nếu 1 trong 2 nhánh ghi (backup hoặc *_Rebuild.CNC) thất bại, vẫn báo đủ onProgress', async () => {
+    const raw201 = 'G00 X0.0 Y0.0\r\n; RAW_201_REBUILD_FAIL\r\nM03\r\n';
+    const raw202 = 'G00 X0.0 Y0.0\r\n; RAW_202_BACKUP_FAIL\r\nM03\r\n';
+    const raw203 = 'G00 X0.0 Y0.0\r\n; RAW_203_OK\r\nM03\r\n';
+    const optText = 'G00 X0.0 Y0.0\r\n; OPT_NEW\r\nM03\r\n';
+
+    // 201_Rebuild.CNC bị khóa khi ghi bản thành phẩm; 202.CNC bị khóa khi ghi vào thư mục sao lưu
+    const cutDir = createInstrumentedDirectoryHandle(
+      'LSX_13002',
+      {
+        '201.CNC': raw201,
+        '202.CNC': raw202,
+        '203.CNC': raw203,
+      },
+      { lockedFilenames: ['201_Rebuild.CNC'], writeDelayMs: 8 },
+    );
+    const backupRoot = createInstrumentedDirectoryHandle(
+      BACKUP_ROOT_DIR_NAME,
+      {},
+      { lockedSubdirFilenames: ['202.CNC'], writeDelayMs: 8 },
+    );
+
+    const progress = [];
+    const res = await overwriteCncDirectory(
+      cutDir,
+      backupRoot,
+      [
+        { filename: '201.CNC', content: optText, rawText: raw201 },
+        { filename: '202.CNC', content: optText, rawText: raw202 },
+        { filename: '203.CNC', content: optText, rawText: raw203 },
+      ],
+      {
+        concurrency: 5,
+        onProgress: (info) => progress.push({ ...info }),
+      },
+    );
+
+    // Đủ 3 sự kiện tiến độ (không kẹt khi có tệp lỗi)
+    expect(progress).toHaveLength(3);
+    expect(progress.map((p) => p.completed)).toEqual([1, 2, 3]);
+
+    // Chỉ 203.CNC thành công và bị xóa bản gốc
+    expect(res.savedFiles).toEqual([
+      { originalName: '203.CNC', outputName: '203_Rebuild.CNC', movedOriginal: true },
+    ]);
+    expect(res.removedOriginals).toEqual(['203.CNC']);
+    expect(res.failedFiles.map((f) => f.filename)).toEqual(['201.CNC', '202.CNC']);
+
+    // Cả 201.CNC (lỗi nhánh rebuild) và 202.CNC (lỗi nhánh backup) đều PHẢI còn nguyên bản gốc trong thư mục cắt
+    expect(cutDir._getText('201.CNC')).toBe(raw201);
+    expect(cutDir._getText('202.CNC')).toBe(raw202);
+    expect(cutDir._getText('203.CNC')).toBeNull();
+    expect(cutDir._getText('203_Rebuild.CNC')).toBe(optText);
+
+    // Kiểm tra tương tự với chế độ tệp lẻ ở Thư mục gốc CNC (isRootLooseFiles: true)
+    const rootLooseDir = createInstrumentedDirectoryHandle(
+      'GoogleDrive_CNC',
+      { '301.CNC': raw201, '302.CNC': raw203 },
+      { writeDelayMs: 5 },
+    );
+    const backupInRoot = createInstrumentedDirectoryHandle(
+      BACKUP_ROOT_DIR_NAME,
+      {},
+      { lockedFilenames: ['301.CNC'], writeDelayMs: 5 },
+    );
+    rootLooseDir._addSubdir(backupInRoot);
+
+    const looseRes = await overwriteCncDirectory(
+      rootLooseDir,
+      backupInRoot,
+      [
+        { filename: '301.CNC', content: optText, rawText: raw201 },
+        { filename: '302.CNC', content: optText, rawText: raw203 },
+      ],
+      { isRootLooseFiles: true },
+    );
+
+    expect(looseRes.removedOriginals).toEqual(['302.CNC']);
+    expect(looseRes.failedFiles.map((f) => f.filename)).toEqual(['301.CNC']);
+    expect(rootLooseDir._getText('301.CNC')).toBe(raw201);
+    expect(rootLooseDir._getText('302.CNC')).toBeNull();
+    expect(rootLooseDir._getText('302_Rebuild.CNC')).toBe(optText);
+    expect(backupInRoot._getText('302.CNC')).toBe(raw203);
+    expect(backupInRoot._listSubdirNames()).toEqual([]);
+  });
+
+  it('Ca 19: resolveSheetExportState tái sử dụng triệt để sheetCache (0 tính lại tấm đã tối ưu) và trả về đúng gapCount/bridgeCount', () => {
+    const rawText = readFileSync(resolve(FIXTURES_DIR, '16617.CNC'), 'utf8');
+    const parsed = parseSeYoungCnc(rawText);
+    const params = {
+      maxY: CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      actualSheetWidthMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.ACTUAL_SHEET_WIDTH_DEFAULT_MM,
+      edgeSeekOffsetY: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.EDGE_SEEK_OFFSET_Y_MM,
+      edgeSeekOffsetX: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.EDGE_SEEK_OFFSET_X_MM,
+      overcutMm: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.OVERCUT_MM,
+      clampYToZero: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.CLAMP_Y_TO_ZERO,
+      clampXToZero: CNC_GUARDRAILS.RIP_CUT_DEFAULTS.CLAMP_X_TO_ZERO,
+      safeCutEnabled: true,
+      holeCutMode: 'before',
+      splitHalfMinSavingPerPierceMm: CNC_GUARDRAILS.SPLIT_HALF_MIN_SAVING_PER_PIERCE_MM,
+      microJointMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.WIDTH_MM,
+      smallPartMaxXMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_MAX_X_MM,
+      smallPartBothLtMm: CNC_GUARDRAILS.MICRO_JOINT_DEFAULTS.AUTO_BOTH_MAX_MM,
+      bridgeMaxDistanceMm: CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.MAX_DISTANCE_MM,
+      skeletonBridgeMaxDistanceMm:
+        CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_DISTANCE_MM,
+      remnantMode: REMNANT_MODES.SMART,
+      remnantClearanceMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.CLEARANCE_MM,
+      remnantMinShortMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_SHORT_MM,
+      remnantMinLongMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MIN_LONG_MM,
+      remnantMaxSegmentLengthMm: CNC_GUARDRAILS.REMNANT_DEFAULTS.MAX_SEGMENT_LENGTH_MM,
+    };
+
+    const validation = validateSheet(parsed, {
+      maxY: params.maxY,
+      actualSheetWidthMm: params.actualSheetWidthMm,
+      edgeSeekOffsetY: params.edgeSeekOffsetY,
+      overcutMm: params.overcutMm,
+      clampYToZero: params.clampYToZero,
+      excludeRipCutFromYCheck: true,
+    });
+    const sheetItem = {
+      id: 'sheet-cache-1',
+      name: '16617.CNC',
+      rawText,
+      parsed,
+      originalParsed: parsed,
+      validation,
+      isRebuiltFile: false,
+      alreadyOptimized: false,
+    };
+
+    const cfg = {
+      selectedMode: OPTIMIZE_MODES.OPTIMAL,
+      safeCutEnabled: true,
+      holeCutMode: 'before',
+      microJointEnabled: true,
+      bridgeCutEnabled: true,
+      remnantMode: REMNANT_MODES.SMART,
+      autoPilotStatus: 'done',
+      autoPilotSummary: null,
+    };
+
+    const adj = adjustRipCut(parsed, {
+      actualSheetWidthMm: params.actualSheetWidthMm,
+      edgeSeekOffsetY: params.edgeSeekOffsetY,
+      overcutMm: params.overcutMm,
+      clampYToZero: params.clampYToZero,
+    });
+    const tier1 = computeTier1RemnantPlan(adj.program, {
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: params.maxY,
+      actualSheetWidthMm: params.actualSheetWidthMm,
+      edgeSeekOffsetY: params.edgeSeekOffsetY,
+      edgeSeekOffsetX: params.edgeSeekOffsetX,
+      overcutMm: params.overcutMm,
+      clampYToZero: params.clampYToZero,
+      clampXToZero: params.clampXToZero,
+      clearanceMm: params.remnantClearanceMm,
+      minShortMm: params.remnantMinShortMm,
+      minLongMm: params.remnantMinLongMm,
+      maxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
+      smallPartMaxXMm: params.smallPartMaxXMm,
+      smallPartBothMaxMm: params.smallPartBothLtMm,
+      customRects: null,
+    });
+    const cmp = compareCuttingModes(adj.program, {
+      safeCutEnabled: true,
+      holeCutMode: 'before',
+      splitHalfMinSavingPerPierceMm: params.splitHalfMinSavingPerPierceMm,
+      microJointEnabled: true,
+      microJointMm: params.microJointMm,
+      smallPartMaxXMm: params.smallPartMaxXMm,
+      smallPartBothMaxMm: params.smallPartBothLtMm,
+      bridgeCutEnabled: true,
+      bridgeMaxDistanceMm: params.bridgeMaxDistanceMm,
+      skeletonBridgeMaxDistanceMm: params.skeletonBridgeMaxDistanceMm,
+      remnantMode: REMNANT_MODES.SMART,
+      maxY: params.maxY,
+      actualSheetWidthMm: params.actualSheetWidthMm,
+      edgeSeekOffsetY: params.edgeSeekOffsetY,
+      edgeSeekOffsetX: params.edgeSeekOffsetX,
+      overcutMm: params.overcutMm,
+      clampYToZero: params.clampYToZero,
+      clampXToZero: params.clampXToZero,
+      remnantClearanceMm: params.remnantClearanceMm,
+      remnantMinShortMm: params.remnantMinShortMm,
+      remnantMinLongMm: params.remnantMinLongMm,
+      remnantMaxSegmentLengthMm: params.remnantMaxSegmentLengthMm,
+      tier1Plan: tier1,
+    });
+
+    const sheetCache = new Map();
+    const ctx = {
+      params,
+      hasManualRipCutEdit: false,
+      sheetConfigsById: { [sheetItem.id]: cfg },
+      sheetCache,
+    };
+
+    // Lần 1: ghi vào exportOpt cache; lần 2: tái sử dụng lại đúng cùng tham chiếu finalProgram & outputCnc
+    const res1 = resolveSheetExportState(sheetItem, ctx);
+    const res2 = resolveSheetExportState(sheetItem, ctx);
+    expect(res2.finalProgram).toBe(res1.finalProgram);
+    expect(res2.outputCnc).toBe(res1.outputCnc);
+    expect(res1.hasChanges).toBe(true);
+    expect(res1.resolvedConfig.gapCount).toBe(cmp.optimized.microJoints.length);
+    expect(res1.resolvedConfig.bridgeCount).toBe(cmp.optimized.bridges.length);
+
+    // Xác minh nhánh tái sử dụng trực tiếp bucket.comparison đã làm ấm bởi Auto-Pilot
+    const warmedCache = new Map();
+    warmedCache.set(sheetItem.id, {
+      adjParsed: parsed,
+      adjKey: `${params.actualSheetWidthMm}|${params.edgeSeekOffsetY}|${params.overcutMm}|${params.clampYToZero ? 1 : 0}`,
+      adjusted: adj,
+      tier1Program: adj.program,
+      tier1CustomRects: null,
+      tier1Key: `${REMNANT_MODES.SMART}|0|${params.maxY}|${params.actualSheetWidthMm}|${params.edgeSeekOffsetY}|${params.edgeSeekOffsetX}|${params.overcutMm}|${params.clampYToZero ? 1 : 0}|${params.clampXToZero ? 1 : 0}|${params.remnantClearanceMm}|${params.remnantMinShortMm}|${params.remnantMinLongMm}|${params.remnantMaxSegmentLengthMm}|${params.smallPartMaxXMm}|${params.smallPartBothLtMm}`,
+      tier1,
+      cmpProgram: adj.program,
+      cmpTier1: tier1,
+      cmpKey: `1|before|1|1|${REMNANT_MODES.SMART}|${params.splitHalfMinSavingPerPierceMm}|${params.microJointMm}|${params.smallPartMaxXMm}|${params.smallPartBothLtMm}|${params.bridgeMaxDistanceMm}|${params.skeletonBridgeMaxDistanceMm}`,
+      cmpMj: ctx.microJointOverridesBySheet?.[sheetItem.id] ?? undefined,
+      cmpBr: ctx.bridgeCutOverridesBySheet?.[sheetItem.id] ?? undefined,
+      cmpStarts: ctx.customStartPointsBySheet?.[sheetItem.id] ?? undefined,
+      cmpCustomRects: null,
+      comparison: cmp,
+    });
+    // Dùng cùng object rỗng cho override như App.jsx (EMPTY_OBJ)
+    const emptyOverrides = {};
+    const bucket = warmedCache.get(sheetItem.id);
+    bucket.cmpMj = emptyOverrides;
+    bucket.cmpBr = emptyOverrides;
+    bucket.cmpStarts = emptyOverrides;
+    const resWarmed = resolveSheetExportState(sheetItem, {
+      ...ctx,
+      sheetCache: warmedCache,
+      microJointOverridesBySheet: { [sheetItem.id]: emptyOverrides },
+      bridgeCutOverridesBySheet: { [sheetItem.id]: emptyOverrides },
+      customStartPointsBySheet: { [sheetItem.id]: emptyOverrides },
+    });
+    expect(resWarmed.finalProgram).toBe(cmp.optimized.program);
+    expect(resWarmed.resolvedConfig.gapCount).toBe(cmp.optimized.microJoints.length);
+    expect(resWarmed.resolvedConfig.bridgeCount).toBe(cmp.optimized.bridges.length);
+  });
+});
+
 
 
 

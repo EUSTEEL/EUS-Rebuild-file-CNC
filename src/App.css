@@ -1003,7 +1003,7 @@ input:focus-visible {
   flex-direction: column;
   gap: 4px;
   content-visibility: auto;
-  contain-intrinsic-size: 48px;
+  contain-intrinsic-size: auto 56px;
   transition: border-color 0.12s, background 0.12s;
 }
 
@@ -1063,7 +1063,8 @@ input:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  flex-wrap: wrap;
+  gap: 3px 4px;
   font-size: 10.5px;
 }
 
@@ -1071,7 +1072,15 @@ input:focus-visible {
   display: flex;
   align-items: center;
   gap: 4px;
-  min-width: 0;
+  flex-shrink: 0;
+}
+
+.sheet-row-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-top: 1px;
 }
 
 .s-status-ok {
@@ -1130,6 +1139,35 @@ input:focus-visible {
   color: #bfdbfe;
   background: rgba(37, 99, 235, 0.24);
   border: 1px solid rgba(96, 165, 250, 0.55);
+}
+
+.s-badge-gap {
+  color: #ff8787;
+  background: rgba(255, 92, 92, 0.2);
+  border: 1px solid rgba(255, 107, 107, 0.72);
+}
+
+.s-dot-gap {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #ef4444;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85);
+  flex-shrink: 0;
+}
+
+.s-badge-bridge {
+  color: #f0abfc;
+  background: rgba(168, 85, 247, 0.22);
+  border: 1px solid rgba(192, 132, 252, 0.72);
+}
+
+.s-dot-bridge {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #d946ef;
+  flex-shrink: 0;
 }
 
 .sheet-row-metrics {
@@ -2991,6 +3029,112 @@ input:focus-visible {
   border: 1px solid rgba(245, 158, 11, 0.55);
 }
 
+/* --- Hộp thoại chờ giữa màn hình khóa thao tác khi Lưu đè / Đóng gói .ZIP --- */
+.save-progress-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(4, 9, 16, 0.82);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  cursor: wait;
+  user-select: none;
+}
+
+.save-progress-modal {
+  width: 390px;
+  max-width: 100%;
+  padding: 24px 22px 20px;
+  border-radius: 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 28px 60px rgba(0, 0, 0, 0.75);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.save-progress-spinner-wrap {
+  width: 42px;
+  height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  animation: save-progress-spin 0.85s linear infinite;
+  will-change: transform;
+}
+
+.save-progress-spinner-svg {
+  width: 40px;
+  height: 40px;
+  display: block;
+}
+
+@keyframes save-progress-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.save-progress-title {
+  margin: 2px 0 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.save-progress-counter {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.save-progress-counter strong {
+  color: #38bdf8;
+  font-weight: 700;
+}
+
+.save-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(30, 41, 59, 0.95);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.save-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb, #38bdf8);
+  transition: width 0.16s ease-out;
+}
+
+.save-progress-file {
+  margin: 0;
+  max-width: 100%;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.save-progress-hint {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+
 /* --- Responsive tuning for 1280x800 and narrow PC viewports --- */
 @media (max-width: 1360px) {
   .app-header {
@@ -3050,6 +3194,21 @@ input:focus-visible {
     padding: 3px 3px;
     font-size: 10px;
     gap: 2px;
+  }
+
+  .sheet-row-card {
+    padding: 6px 6px;
+  }
+
+  .sheet-row-card .s-badge {
+    padding: 1px 4px;
+    font-size: 9.5px;
+    gap: 2px;
+  }
+
+  .sheet-row-metrics {
+    font-size: 9.8px;
+    letter-spacing: -0.02em;
   }
 
   .edit2d-toolbar-single {
