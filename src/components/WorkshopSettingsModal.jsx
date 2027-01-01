@@ -207,6 +207,24 @@ export function WorkshopSettingsModal({
                         <span className="input-unit">mm</span>
                       </div>
                     </div>
+
+                    <div className="param-field">
+                      <label htmlFor="ws-edit2d-nudge-step">
+                        Bước đẩy tinh chỉnh 2D (0.1 đến 50)
+                      </label>
+                      <div className="input-unit-wrap">
+                        <input
+                          id="ws-edit2d-nudge-step"
+                          type="number"
+                          step="0.1"
+                          min={CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MIN_MM}
+                          max={CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MAX_MM}
+                          value={draft.edit2DNudgeStepMm}
+                          onChange={updateNum('edit2DNudgeStepMm')}
+                        />
+                        <span className="input-unit">mm</span>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="modal-checks-stack">

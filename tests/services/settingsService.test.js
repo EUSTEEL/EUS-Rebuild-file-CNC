@@ -21,8 +21,9 @@ describe('settingsService — Cài đặt xưởng tập trung (Lát 3C-4)', () 
     expect(DEFAULT_WORKSHOP_SETTINGS.smallPartBothLtMm).toBe(200);
     expect(DEFAULT_WORKSHOP_SETTINGS.splitHalfMinSavingPerPierceMm).toBe(150);
     expect(DEFAULT_WORKSHOP_SETTINGS.autoPilotUnsafeMinGainPct).toBe(3);
+    expect(DEFAULT_WORKSHOP_SETTINGS.edit2DNudgeStepMm).toBe(1);
 
-    // Khóa an toàn khe >= 4 mm, tầm với cầu chẻ xương trong [25, 600], ngưỡng tắt AT trong [0, 30]
+    // Khóa an toàn khe >= 4 mm, tầm với cầu chẻ xương trong [25, 600], ngưỡng tắt AT trong [0, 30], bước đẩy 2D trong [0.1, 50]
     const sanitized = sanitizeWorkshopSettings({
       remnantClearanceMm: 1.2,
       remnantMinYMm: 120,
@@ -32,6 +33,7 @@ describe('settingsService — Cài đặt xưởng tập trung (Lát 3C-4)', () 
       clampXToZero: false,
       splitHalfMinSavingPerPierceMm: 220,
       autoPilotUnsafeMinGainPct: 4.5,
+      edit2DNudgeStepMm: 2.5,
     });
     expect(sanitized.remnantClearanceMm).toBe(4);
     expect(sanitized.remnantMinShortMm).toBe(120);
@@ -42,17 +44,22 @@ describe('settingsService — Cài đặt xưởng tập trung (Lát 3C-4)', () 
     expect(sanitized.clampXToZero).toBe(false);
     expect(sanitized.splitHalfMinSavingPerPierceMm).toBe(220);
     expect(sanitized.autoPilotUnsafeMinGainPct).toBe(4.5);
+    expect(sanitized.edit2DNudgeStepMm).toBe(2.5);
 
     const sanitizedLow = sanitizeWorkshopSettings({
       skeletonBridgeMaxDistanceMm: 10,
       autoPilotUnsafeMinGainPct: -5,
+      edit2DNudgeStepMm: 0.01,
     });
     expect(sanitizedLow.skeletonBridgeMaxDistanceMm).toBe(25);
     expect(sanitizedLow.autoPilotUnsafeMinGainPct).toBe(0);
+    expect(sanitizedLow.edit2DNudgeStepMm).toBe(0.1);
 
     const sanitizedHighUnsafe = sanitizeWorkshopSettings({
       autoPilotUnsafeMinGainPct: 99,
+      edit2DNudgeStepMm: 120,
     });
     expect(sanitizedHighUnsafe.autoPilotUnsafeMinGainPct).toBe(30);
+    expect(sanitizedHighUnsafe.edit2DNudgeStepMm).toBe(50);
   });
 });

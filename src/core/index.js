@@ -16,6 +16,7 @@ export {
   detectCamductErrors,
   resolveActualYMaxLimit,
   resolveActualXMinLimit,
+  resolveMaxAllowedPartY,
   validateSheet,
 } from './sheetValidator.js';
 export {
@@ -89,4 +90,10 @@ export {
   redoEditHistory,
   resetEditHistory,
   hasProgramGeometryChanged,
+  resolveEdit2DMaxY,
+  autoFixYOverflowOnProgram,
+  evaluateSheetYOverflowStatus,
+  findBlockingYOverflowSheets,
+  buildOverwriteBlockedYMessage,
+  nudgeProgramSelectionByStep,
 } from './geometryEditor.js';

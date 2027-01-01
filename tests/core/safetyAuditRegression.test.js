@@ -1760,4 +1760,372 @@ describe('TDD Khóa cứng cắt quá biên Trái 5.0 mm (X = -5.0) & validateSh
   });
 });
 
+describe('TDD Tự kéo sửa lỗi Vượt khổ Y, nhãn Đã Fix, chặn Lưu đè thư mục & Bước đẩy tinh chỉnh 2D (4 ca)', () => {
+  function makeRectCncWithRip(minY, maxY, options = {}) {
+    const x1 = options.x1 ?? 20.0;
+    const x2 = options.x2 ?? 520.0;
+    const ripX = options.ripX ?? 600.0;
+    const includeHole = Boolean(options.includeHole);
+    const lines = [
+      `N00 G00 X${x1.toFixed(1)} Y${minY.toFixed(1)} Z0.0`,
+      'N01 T01',
+      'N02 T10',
+      `N03 G01 X${x2.toFixed(1)} Y${minY.toFixed(1)} Z0.0`,
+      `N04 G01 X${x2.toFixed(1)} Y${maxY.toFixed(1)} Z0.0`,
+      `N05 G01 X${x1.toFixed(1)} Y${maxY.toFixed(1)} Z0.0`,
+      `N06 G01 X${x1.toFixed(1)} Y${minY.toFixed(1)} Z0.0`,
+      'N07 T20',
+      'N08 T02',
+    ];
+    let n = 9;
+    if (includeHole) {
+      const hy1 = minY + 80;
+      const hy2 = minY + 180;
+      lines.push(
+        `N${n++} G00 X${(x1 + 80).toFixed(1)} Y${hy1.toFixed(1)} Z0.0`,
+        `N${n++} T01`,
+        `N${n++} T10`,
+        `N${n++} G01 X${(x1 + 180).toFixed(1)} Y${hy1.toFixed(1)} Z0.0`,
+        `N${n++} G01 X${(x1 + 180).toFixed(1)} Y${hy2.toFixed(1)} Z0.0`,
+        `N${n++} G01 X${(x1 + 80).toFixed(1)} Y${hy2.toFixed(1)} Z0.0`,
+        `N${n++} G01 X${(x1 + 80).toFixed(1)} Y${hy1.toFixed(1)} Z0.0`,
+        `N${n++} T20`,
+        `N${n++} T02`,
+      );
+    }
+    // Đường cắt đứt cuối tấm (không được bị dịch khi tự kéo Y)
+    lines.push(
+      `N${n++} G00 X${ripX.toFixed(1)} Y0.0 Z0.0`,
+      `N${n++} T01`,
+      `N${n++} T10`,
+      `N${n++} G01 X${ripX.toFixed(1)} Y1200.0 Z0.0`,
+      `N${n++} T20`,
+      `N${n++} T02`,
+      `N${n++} M03`,
+    );
+    return parseSeYoungCnc(lines.join('\r\n'));
+  }
+
+  it('Ca (1): Mẫu Y = 4.0..1202.8 và 4.0..1202.6 tự kéo -2.0 mm về 2.0..1200.8 / 2.0..1200.6, gắn Đã Fix, giữ nguyên cắt đứt, không tự kéo *_Rebuild.CNC', () => {
+    expect(CNC_GUARDRAILS.Y_OVERFLOW_AUTOFIX).toEqual({
+      MIN_BOTTOM_MARGIN_MM: 2.0,
+      MAX_ALLOWED_Y_MM: 1202.0,
+      STANDARD_MAX_Y_MM: 1200.0,
+    });
+
+    for (const [origMaxY, expectedAfterMaxY] of [
+      [1202.8, 1200.8],
+      [1202.6, 1200.6],
+    ]) {
+      const rawProg = makeRectCncWithRip(4.0, origMaxY, { includeHole: true });
+      const res = coreApi.autoFixYOverflowOnProgram(rawProg, { maxY: 1200.0, isRebuiltFile: false });
+
+      expect(res.applied).toBe(true);
+      expect(res.fixed).toBe(true);
+      expect(res.cannotAutoFix).toBe(false);
+      expect(res.yAutoFix).toMatchObject({
+        originalOverflow: true,
+        fixed: true,
+        cannotAutoFix: false,
+        shiftY: -2.0,
+        beforeMinY: 4.0,
+        beforeMaxY: origMaxY,
+        afterMinY: 2.0,
+        afterMaxY: expectedAfterMaxY,
+      });
+
+      // Đường cắt đứt cuối tấm tuyệt đối không bị dịch xuống -2.0
+      const ripAfter = coreApi.identifyRipCut(res.program.contours);
+      expect(ripAfter).not.toBeNull();
+      expect(ripAfter.startPoint.y).toBe(0);
+      expect(ripAfter.endPoint.y).toBe(1200);
+
+      // Lỗ bên trong cũng được kéo đồng bộ -2.0 mm
+      const valFixed = validateSheet(res.program, {
+        maxY: 1200,
+        excludeRipCutFromYCheck: true,
+        allowFixedYOverflow: true,
+      });
+      expect(valFixed.exceedsMaxY).toBe(false);
+      expect(valFixed.partsBounds.minY).toBeCloseTo(2.0, 1);
+      expect(valFixed.partsBounds.maxY).toBeCloseTo(expectedAfterMaxY, 1);
+      expect(valFixed.holes).toHaveLength(1);
+      expect(valFixed.holes[0].bounds.minY).toBeCloseTo(82.0, 1);
+
+      // Trạng thái hiển thị: giữ nhãn Vượt khổ Y + thêm nhãn Đã Fix + trong chip Cảnh báo + KHÔNG chặn Lưu đè thư mục
+      const sheetObj = {
+        id: `fixed-${origMaxY}`,
+        name: `Test_${origMaxY}.CNC`,
+        isRebuiltFile: false,
+        validation: valFixed,
+        yAutoFix: res.yAutoFix,
+      };
+      const status = coreApi.evaluateSheetYOverflowStatus(sheetObj, { maxY: 1200 });
+      expect(status.showOverYBadge).toBe(true);
+      expect(status.showFixedBadge).toBe(true);
+      expect(status.inWarnFilter).toBe(true);
+      expect(status.isBlocking).toBe(false);
+      expect(coreApi.findBlockingYOverflowSheets([sheetObj], { maxY: 1200 })).toHaveLength(0);
+
+      // Biên trên Chỉnh sửa 2D chấp nhận phôi <= 1202.0 mm sau khi đã fix (không báo đỏ)
+      const edit2DMaxY = coreApi.resolveEdit2DMaxY(1200, res.yAutoFix);
+      expect(edit2DMaxY).toBe(1202.0);
+      const editCheck = coreApi.checkEditCollisions(res.program, {
+        validation: valFixed,
+        maxY: edit2DMaxY,
+        maxX: 6100,
+      });
+      expect(editCheck.hasViolation).toBe(false);
+
+      // Xuất G-code sau tối ưu & kiểm định lại với isRebuiltFile: true chấp nhận <= 1202.0 mm
+      const adj = adjustRipCut(res.program);
+      const opt = optimizeCuttingPath(adj.program, {
+        mode: OPTIMIZE_MODES.OPTIMAL,
+        safeCutEnabled: true,
+        remnantMode: REMNANT_MODES.SMART,
+        ...DEFAULT_WORKSHOP_OPTS,
+      });
+      const outCnc = generateSeYoungCnc(opt.program);
+      const reparsed = parseSeYoungCnc(outCnc);
+      const valRebuilt = validateSheet(reparsed, {
+        maxY: 1200,
+        maxX: 6100,
+        isRebuiltFile: true,
+      });
+      expect(valRebuilt.exceedsMaxY).toBe(false);
+      expect(valRebuilt.isValid).toBe(true);
+
+      // Tuyệt đối KHÔNG tự kéo lại trên *_Rebuild.CNC
+      const rebuiltAutoFix = coreApi.autoFixYOverflowOnProgram(reparsed, {
+        maxY: 1200,
+        isRebuiltFile: true,
+      });
+      expect(rebuiltAutoFix.applied).toBe(false);
+      expect(rebuiltAutoFix.yAutoFix).toBeNull();
+    }
+  });
+
+  it('Ca (2): Mẫu Y = 20.0..1210.0 tự kéo -10.0 mm về đúng 10.0..1200.0 và gắn Đã Fix', () => {
+    const rawProg = makeRectCncWithRip(20.0, 1210.0);
+    const res = coreApi.autoFixYOverflowOnProgram(rawProg, { maxY: 1200.0, isRebuiltFile: false });
+
+    expect(res.applied).toBe(true);
+    expect(res.fixed).toBe(true);
+    expect(res.cannotAutoFix).toBe(false);
+    expect(res.yAutoFix).toMatchObject({
+      originalOverflow: true,
+      fixed: true,
+      cannotAutoFix: false,
+      shiftY: -10.0,
+      beforeMinY: 20.0,
+      beforeMaxY: 1210.0,
+      afterMinY: 10.0,
+      afterMaxY: 1200.0,
+    });
+
+    const valAfter = validateSheet(res.program, {
+      maxY: 1200,
+      excludeRipCutFromYCheck: true,
+      allowFixedYOverflow: true,
+    });
+    expect(valAfter.partsBounds.minY).toBeCloseTo(10.0, 1);
+    expect(valAfter.partsBounds.maxY).toBeCloseTo(1200.0, 1);
+    expect(valAfter.exceedsMaxY).toBe(false);
+
+    const status = coreApi.evaluateSheetYOverflowStatus(
+      { isRebuiltFile: false, validation: valAfter, yAutoFix: res.yAutoFix },
+      { maxY: 1200 },
+    );
+    expect(status.showOverYBadge).toBe(true);
+    expect(status.showFixedBadge).toBe(true);
+    expect(status.isBlocking).toBe(false);
+  });
+
+  it('Ca (3): Mẫu Y = 4.0..1206.0 (span = 1202 > 1200) đánh dấu cannotAutoFix & chặn cứng Lưu đè thư mục; sau chỉnh 2D vượt < 2.0 / > 1202.0 cũng chặn', () => {
+    const rawOverProg = makeRectCncWithRip(4.0, 1206.0);
+    const res = coreApi.autoFixYOverflowOnProgram(rawOverProg, {
+      maxY: 1200.0,
+      isRebuiltFile: false,
+    });
+
+    expect(res.applied).toBe(false);
+    expect(res.fixed).toBe(false);
+    expect(res.cannotAutoFix).toBe(true);
+    expect(res.yAutoFix).toMatchObject({
+      originalOverflow: true,
+      fixed: false,
+      cannotAutoFix: true,
+      shiftY: 0,
+      beforeMinY: 4.0,
+      beforeMaxY: 1206.0,
+      spanY: 1202.0,
+    });
+
+    const valOver = validateSheet(res.program, {
+      maxY: 1200,
+      excludeRipCutFromYCheck: true,
+      allowFixedYOverflow: true,
+    });
+    expect(valOver.exceedsMaxY).toBe(true);
+
+    const blockedSheet = {
+      id: 'sheet-over-1',
+      name: 'TamVuotKho.CNC',
+      isRebuiltFile: false,
+      validation: valOver,
+      yAutoFix: res.yAutoFix,
+    };
+    const status = coreApi.evaluateSheetYOverflowStatus(blockedSheet, { maxY: 1200 });
+    expect(status.showOverYBadge).toBe(true);
+    expect(status.showFixedBadge).toBe(false);
+    expect(status.isBlocking).toBe(true);
+
+    const blockedList = coreApi.findBlockingYOverflowSheets([blockedSheet], { maxY: 1200 });
+    expect(blockedList.map((s) => s.name)).toEqual(['TamVuotKho.CNC']);
+    const blockMsg = coreApi.buildOverwriteBlockedYMessage(blockedList, { maxY: 1200 });
+    expect(blockMsg).toContain('TamVuotKho.CNC');
+    expect(blockMsg).not.toContain('/');
+    expect(blockMsg).not.toContain('_');
+
+    // Tấm vốn đã fix (Y = 2.0..1200.8) nhưng sau chỉnh sửa 2D bị kéo xuống minY = 1.0 (< 2.0) -> phải mất Đã Fix và bị chặn Lưu đè
+    const fixedOrig = coreApi.autoFixYOverflowOnProgram(makeRectCncWithRip(4.0, 1202.8), {
+      maxY: 1200,
+    });
+    const valFixedBase = validateSheet(fixedOrig.program, {
+      maxY: 1200,
+      excludeRipCutFromYCheck: true,
+      allowFixedYOverflow: true,
+    });
+    const shiftedBelow2 = coreApi.translateProgramContours(
+      fixedOrig.program,
+      valFixedBase,
+      [valFixedBase.parts[0].id],
+      0,
+      -1.0,
+    ).program;
+    const valBelow2 = validateSheet(shiftedBelow2, {
+      maxY: 1200,
+      excludeRipCutFromYCheck: true,
+      allowFixedYOverflow: true,
+    });
+    const statusBelow2 = coreApi.evaluateSheetYOverflowStatus(
+      {
+        id: 'sheet-below-2',
+        name: 'SauSua2D.CNC',
+        isRebuiltFile: false,
+        validation: valBelow2,
+        yAutoFix: fixedOrig.yAutoFix,
+      },
+      { maxY: 1200 },
+    );
+    expect(statusBelow2.showOverYBadge).toBe(true);
+    expect(statusBelow2.showFixedBadge).toBe(false);
+    expect(statusBelow2.isBlocking).toBe(true);
+  });
+
+  it('Ca (4): Đẩy tinh chỉnh 2D theo bước 1 mm mặc định và bước tùy chỉnh từ Cài đặt xưởng giữ đúng va chạm 2.0 mm & UI thuần Việt không "/" "_"', () => {
+    // 2 phôi cách nhau đúng 5.0 mm theo trục X (#1: X 50..150 Y 100..300; #2: X 155..255 Y 100..300)
+    const twoPartsCnc = [
+      'N00 G00 X50.0 Y100.0 Z0.0', 'N01 T01', 'N02 T10',
+      'N03 G01 X150.0 Y100.0 Z0.0', 'N04 G01 X150.0 Y300.0 Z0.0',
+      'N05 G01 X50.0 Y300.0 Z0.0', 'N06 G01 X50.0 Y100.0 Z0.0', 'N07 T20', 'N08 T02',
+      'N09 G00 X155.0 Y100.0 Z0.0', 'N10 T01', 'N11 T10',
+      'N12 G01 X255.0 Y100.0 Z0.0', 'N13 G01 X255.0 Y300.0 Z0.0',
+      'N14 G01 X155.0 Y300.0 Z0.0', 'N15 G01 X155.0 Y100.0 Z0.0', 'N16 T20', 'N17 T02',
+      'N18 G00 X500.0 Y0.0 Z0.0', 'N19 T01', 'N20 T10',
+      'N21 G01 X500.0 Y1200.0 Z0.0', 'N22 T20', 'N23 T02', 'N24 M03',
+    ].join('\r\n');
+    const prog = parseSeYoungCnc(twoPartsCnc);
+    const val = validateSheet(prog, { maxY: 1200, maxX: 6100, excludeRipCutFromYCheck: true });
+
+    // 4a. Bước mặc định từ Cài đặt xưởng = 1 mm -> đẩy 4 hướng theo hệ trục Bodor (+Y, -Y, +X, -X)
+    expect(DEFAULT_WORKSHOP_SETTINGS.edit2DNudgeStepMm).toBe(1);
+    const up1 = coreApi.nudgeProgramSelectionByStep(
+      prog,
+      val,
+      [1],
+      'up',
+      DEFAULT_WORKSHOP_SETTINGS.edit2DNudgeStepMm,
+    );
+    expect(up1.moved).toBe(true);
+    expect(up1.appliedDelta).toEqual({ x: 0, y: 1 });
+
+    const down1 = coreApi.nudgeProgramSelectionByStep(
+      prog,
+      val,
+      [1],
+      'down',
+      DEFAULT_WORKSHOP_SETTINGS.edit2DNudgeStepMm,
+    );
+    expect(down1.moved).toBe(true);
+    expect(down1.appliedDelta).toEqual({ x: 0, y: -1 });
+
+    const left1 = coreApi.nudgeProgramSelectionByStep(
+      prog,
+      val,
+      [1],
+      'left',
+      DEFAULT_WORKSHOP_SETTINGS.edit2DNudgeStepMm,
+    );
+    expect(left1.moved).toBe(true);
+    expect(left1.appliedDelta).toEqual({ x: -1, y: 0 });
+
+    const right1 = coreApi.nudgeProgramSelectionByStep(
+      prog,
+      val,
+      [1],
+      'right',
+      DEFAULT_WORKSHOP_SETTINGS.edit2DNudgeStepMm,
+    );
+    expect(right1.moved).toBe(true);
+    expect(right1.appliedDelta).toEqual({ x: 1, y: 0 });
+
+    // 4b. Bước tùy chỉnh 5.0 mm hướng về phôi #2 (khe hiện tại 5.0 mm) -> phải khựng cứng ở dx = 3.0 mm để giữ đúng khe 2.0 mm!
+    const customStep = 5.0;
+    const rightBlocked = coreApi.nudgeProgramSelectionByStep(prog, val, [1], 'right', customStep);
+    expect(rightBlocked.moved).toBe(true);
+    expect(rightBlocked.isBlocked).toBe(true);
+    expect(rightBlocked.appliedDelta.x).toBeGreaterThanOrEqual(2.9);
+    expect(rightBlocked.appliedDelta.x).toBeLessThanOrEqual(3.1);
+    const valAfterBlock = validateSheet(rightBlocked.program, {
+      maxY: 1200,
+      maxX: 6100,
+      excludeRipCutFromYCheck: true,
+    });
+    const p1After = valAfterBlock.parts.find((p) => p.id === 1);
+    const p2After = valAfterBlock.parts.find((p) => p.id === 2);
+    expect(p2After.bounds.minX - p1After.bounds.maxX).toBeGreaterThanOrEqual(1.95);
+
+    // Đẩy tiếp sang phải 1 lần nữa khi đã sát 2.0 mm -> chặn hoàn toàn (moved = false)
+    const rightAgain = coreApi.nudgeProgramSelectionByStep(
+      rightBlocked.program,
+      valAfterBlock,
+      [1],
+      'right',
+      customStep,
+    );
+    expect(rightAgain.moved).toBe(false);
+    expect(rightAgain.isBlocked).toBe(true);
+
+    // 4c. Bước tùy chỉnh 2.5 mm ở hướng trống (+Y) -> dịch chính xác +2.5 mm
+    const upCustom = coreApi.nudgeProgramSelectionByStep(prog, val, [1], 'up', 2.5);
+    expect(upCustom.moved).toBe(true);
+    expect(upCustom.isBlocked).toBe(false);
+    expect(upCustom.appliedDelta).toEqual({ x: 0, y: 2.5 });
+
+    // 4d. Kiểm tra giao diện có đủ nhãn chuẩn tiếng Việt xưởng (không "/" "_")
+    const listSrc = readFileSync(resolve(process.cwd(), 'src/components/SheetListPanel.jsx'), 'utf8');
+    const paramsSrc = readFileSync(resolve(process.cwd(), 'src/components/ParametersPanel.jsx'), 'utf8');
+    const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/WorkshopSettingsModal.jsx'), 'utf8');
+    const canvasSrc = readFileSync(resolve(process.cwd(), 'src/components/CadCanvasPanel.jsx'), 'utf8');
+    expect(listSrc).toContain('Vượt khổ Y');
+    expect(listSrc).toContain('Đã Fix');
+    expect(paramsSrc).toContain('Đã Fix');
+    expect(modalSrc).toContain('Bước đẩy tinh chỉnh 2D');
+    expect(canvasSrc).toContain('edit2d-nudge-group');
+    expect(canvasSrc).toContain('edit2DNudgeStepLabel');
+  });
+});
+
+
 

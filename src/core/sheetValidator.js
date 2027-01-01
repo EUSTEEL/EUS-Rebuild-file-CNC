@@ -1115,12 +1115,26 @@ export function resolveActualXMinLimit(options = {}) {
 }
 
 /**
+ * Tính biên trên trục Y tối đa được phép cho phôi sau khi tự kéo sửa lỗi Vượt khổ Y
+ * (mặc định 1202.0 mm khi khổ chuẩn Y = 1200.0 mm).
+ */
+export function resolveMaxAllowedPartY(maxY = CNC_GUARDRAILS.DEFAULT_MAX_Y_MM, options = {}) {
+  const cfg = CNC_GUARDRAILS.Y_OVERFLOW_AUTOFIX;
+  const allowance = Math.max(0, cfg.MAX_ALLOWED_Y_MM - cfg.STANDARD_MAX_Y_MM);
+  if (Number.isFinite(options?.maxAllowedY)) {
+    return Math.max(maxY, round1(options.maxAllowedY));
+  }
+  return round1(maxY + allowance);
+}
+
+/**
  * Kiểm định toàn bộ tấm CNC:
  * - Bounding box (cả cung G02/G03)
  * - Phân biệt giới hạn trục Y:
- *   + Tệp gốc CAMduct (`isRebuiltFile: false`): phôi/lỗ trong `[0 .. maxY]` (1200 mm), riêng `rip_cut` hợp lệ tới `actualYMax` (1204.0 mm).
+ *   + Tệp gốc CAMduct (`isRebuiltFile: false`): phôi/lỗ trong `[0 .. maxY]` (1200 mm), riêng `rip_cut` hợp lệ tới `actualYMax` (1204.0 mm);
+ *     nếu bật `allowFixedYOverflow: true` (sau tự kéo sửa lỗi vượt khổ Y), chấp nhận phôi trong `[minBottomMargin .. maxAllowedPartY]` (`<= 1202.0 mm`).
  *   + Tệp đã tối ưu (`isRebuiltFile: true`): mọi đường cắt hở (cắt đứt cuối tấm, nét xẻ khung chữ L biên Trên, chia đoạn tôn thừa)
- *     hợp lệ trong `[-0.5 .. actualYMax + 0.5]`, phôi kín độc lập hợp lệ trong `[-0.5 .. maxY + 0.5]`.
+ *     hợp lệ trong `[-0.5 .. actualYMax + 0.5]`, phôi kín độc lập hợp lệ tới `maxAllowedPartY` (`<= 1202.0 mm`).
  * - Giới hạn trục X: chốt phụ `X <= 6100 mm`; khi xem lại tệp đã tối ưu (`isRebuiltFile: true`),
  *   chấp nhận đầu kết thúc đường hở thoát biên Trái tới `actualXMin` (`-5.0 mm ± 0.5 mm`), phôi kín trong `[-0.5 .. maxX]`.
  * - Cây phân cấp lồng phôi đa tầng (part, hole, nestedParts, internal_divider, rip_cut)
@@ -1136,8 +1150,10 @@ export function validateSheet(programOrContours, options = {}) {
   const maxX = options.maxX ?? CNC_GUARDRAILS.DEFAULT_MAX_X_MM;
   const actualYMax = resolveActualYMaxLimit(options, maxY);
   const actualXMin = resolveActualXMinLimit(options);
+  const maxAllowedPartY = resolveMaxAllowedPartY(maxY, options);
   const excludeRipCutFromYCheck = Boolean(options.excludeRipCutFromYCheck);
   const isRebuiltFile = Boolean(options.isRebuiltFile);
+  const allowFixedYOverflow = Boolean(options.allowFixedYOverflow);
 
   const bounds = computeSheetBounds(contours);
   const classifiedContours = classifyContours(contours);
@@ -1155,8 +1171,16 @@ export function validateSheet(programOrContours, options = {}) {
 
   const Y_NEG_TOL_MM = 0.5;
   const REBUILT_Y_TOL_MM = 0.5;
+  const FIXED_PART_Y_TOL_MM = 0.05;
   const RAW_Y_TOL_MM = 1e-4;
   const X_NEG_TOL_MM = 0.5;
+  const minBottomMargin = CNC_GUARDRAILS.Y_OVERFLOW_AUTOFIX.MIN_BOTTOM_MARGIN_MM;
+  // Tệp *_Rebuild.CNC sau tự kéo Vượt khổ Y có biên phôi sát mép dưới <= 2.0 mm (nếu còn khoảng trống dưới > 2.25 mm thì phôi vượt 1200.5 mm vẫn là lỗi chưa fix)
+  const rebuiltAllowsFixedY =
+    allowFixedYOverflow ||
+    (nonRipContours.length > 0 &&
+      partsBounds.minY >= -Y_NEG_TOL_MM &&
+      partsBounds.minY <= minBottomMargin + 0.25);
 
   const overYContourIds = [];
   let maxViolatingY = null;
@@ -1174,12 +1198,23 @@ export function validateSheet(programOrContours, options = {}) {
     let upperLimit;
     let upperTol;
     if (isRebuiltFile) {
-      upperLimit = isRipCut || !isClosed ? actualYMax : maxY;
-      upperTol = REBUILT_Y_TOL_MM;
+      if (isRipCut || !isClosed) {
+        upperLimit = actualYMax;
+        upperTol = REBUILT_Y_TOL_MM;
+      } else if (rebuiltAllowsFixedY) {
+        upperLimit = maxAllowedPartY;
+        upperTol = FIXED_PART_Y_TOL_MM;
+      } else {
+        upperLimit = maxY;
+        upperTol = REBUILT_Y_TOL_MM;
+      }
     } else if (isRipCut) {
       if (excludeRipCutFromYCheck) continue;
       upperLimit = actualYMax;
       upperTol = REBUILT_Y_TOL_MM;
+    } else if (allowFixedYOverflow) {
+      upperLimit = maxAllowedPartY;
+      upperTol = FIXED_PART_Y_TOL_MM;
     } else {
       upperLimit = maxY;
       upperTol = RAW_Y_TOL_MM;
@@ -1259,7 +1294,7 @@ export function validateSheet(programOrContours, options = {}) {
   return {
     bounds,
     partsBounds,
-    limits: { maxX, maxY, actualYMax, actualXMin },
+    limits: { maxX, maxY, actualYMax, actualXMin, maxAllowedPartY },
     classifiedContours,
     parts,
     nestedParts,

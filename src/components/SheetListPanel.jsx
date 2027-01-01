@@ -1,4 +1,5 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { evaluateSheetYOverflowStatus } from '../core/index.js';
 import {
   IconChevronLeft,
   IconClose,
@@ -27,6 +28,8 @@ const SheetRowItem = memo(function SheetRowItem({
   isRebuiltFile,
   hasCamductErr,
   isOverY,
+  isYAutoFixed,
+  isYBlocking,
   isUnsafe,
   isEdited,
   isPendingAuto,
@@ -38,13 +41,14 @@ const SheetRowItem = memo(function SheetRowItem({
   const cardClasses = [
     'sheet-row-card',
     isSelected ? 'sheet-row-card-active' : '',
-    isUnsafe ? 'sheet-row-card-unsafe' : '',
-    hasCamductErr || isOverY ? 'sheet-row-card-danger' : '',
+    isUnsafe || (isOverY && isYAutoFixed) ? 'sheet-row-card-unsafe' : '',
+    hasCamductErr || isYBlocking ? 'sheet-row-card-danger' : '',
   ]
     .filter(Boolean)
     .join(' ');
 
-  const hasSecondaryTags = gapCount > 0 || bridgeCount > 0 || isEdited;
+  const hasSecondaryTags =
+    gapCount > 0 || bridgeCount > 0 || isEdited || (isOverY && isYAutoFixed && isUnsafe);
 
   return (
     <li
@@ -80,11 +84,43 @@ const SheetRowItem = memo(function SheetRowItem({
               Đã tối ưu
             </span>
           ) : hasCamductErr ? (
-            <span className="s-badge s-badge-danger">
-              Lỗi {camductErrorCount}
-            </span>
+            <>
+              <span className="s-badge s-badge-danger">
+                Lỗi {camductErrorCount}
+              </span>
+              {isOverY ? (
+                <span className="s-badge s-badge-danger">Vượt khổ Y</span>
+              ) : null}
+              {isYAutoFixed ? (
+                <span
+                  className="s-badge s-badge-fixed"
+                  title="Đã tự kéo lọt khổ Y cho phép, được phép lưu đè"
+                >
+                  Đã Fix
+                </span>
+              ) : null}
+            </>
           ) : isOverY ? (
-            <span className="s-badge s-badge-danger">Vượt khổ Y</span>
+            <>
+              <span
+                className="s-badge s-badge-danger"
+                title={
+                  isYAutoFixed
+                    ? 'Tấm gốc vượt khổ Y và đã được tự động kéo lọt vùng cho phép'
+                    : 'Tấm vượt khổ Y chưa xử lý được, đang chặn Lưu đè thư mục'
+                }
+              >
+                Vượt khổ Y
+              </span>
+              {isYAutoFixed ? (
+                <span
+                  className="s-badge s-badge-fixed"
+                  title="Đã tự kéo lọt khổ Y cho phép (Y từ 2.0 đến 1202.0 mm), được phép lưu đè"
+                >
+                  Đã Fix
+                </span>
+              ) : null}
+            </>
           ) : isPendingAuto ? (
             <span className="s-badge s-badge-pending">Đang tối ưu</span>
           ) : isUnsafe ? (
@@ -110,6 +146,16 @@ const SheetRowItem = memo(function SheetRowItem({
 
       {hasSecondaryTags ? (
         <div className="sheet-row-tags">
+          {isOverY && isYAutoFixed && isUnsafe ? (
+            <span
+              className="s-badge s-badge-warn"
+              title="Tấm này đang tắt Cắt an toàn, cần kiểm tra va chạm đầu cắt"
+            >
+              <IconWarning className="ui-icon-xxs" />
+              <span>Tắt an toàn</span>
+            </span>
+          ) : null}
+
           {gapCount > 0 ? (
             <span
               className="s-badge s-badge-gap"
@@ -237,7 +283,10 @@ export const SheetListPanel = memo(function SheetListPanel({
       const item = sheets[i];
       const isRebuiltFile = Boolean(item.isRebuiltFile || item.alreadyOptimized);
       const hasCamductErr = !isRebuiltFile && item.validation.hasCamductErrors;
-      const isOverY = item.validation.exceedsMaxY;
+      const yStatus = item.yOverflowStatus ?? evaluateSheetYOverflowStatus(item);
+      const isOverY = !isRebuiltFile && Boolean(yStatus.showOverYBadge);
+      const isYAutoFixed = !isRebuiltFile && Boolean(yStatus.showFixedBadge);
+      const isYBlocking = !isRebuiltFile && Boolean(yStatus.isBlocking);
       const cfg = sheetConfigsById?.[item.id];
       const isUnsafe = !isRebuiltFile && (cfg ? cfg.safeCutEnabled === false : false);
       const hasWarn = hasCamductErr || isOverY || isUnsafe;
@@ -269,6 +318,8 @@ export const SheetListPanel = memo(function SheetListPanel({
         isRebuiltFile,
         hasCamductErr,
         isOverY,
+        isYAutoFixed,
+        isYBlocking,
         isUnsafe,
         isEdited,
         isPendingAuto,
@@ -535,6 +586,8 @@ export const SheetListPanel = memo(function SheetListPanel({
                 isRebuiltFile={row.isRebuiltFile}
                 hasCamductErr={row.hasCamductErr}
                 isOverY={row.isOverY}
+                isYAutoFixed={row.isYAutoFixed}
+                isYBlocking={row.isYBlocking}
                 isUnsafe={row.isUnsafe}
                 isEdited={row.isEdited}
                 isPendingAuto={row.isPendingAuto}

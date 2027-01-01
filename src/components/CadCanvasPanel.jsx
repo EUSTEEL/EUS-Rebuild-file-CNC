@@ -19,6 +19,7 @@ import {
   getDeletableCamductStrayIds,
   resolveConstrainedRotation,
   resolveConstrainedTranslation,
+  resolveEdit2DMaxY,
   resolveScanBounds,
   round1,
   sampleStepPoint,
@@ -1186,16 +1187,38 @@ export const CadCanvasPanel = memo(function CadCanvasPanel({
     [validation, isRebuiltSheet],
   );
 
+  const edit2DMaxY = useMemo(
+    () => resolveEdit2DMaxY(params.maxY, sheet?.yAutoFix),
+    [params.maxY, sheet?.yAutoFix],
+  );
+
+  const edit2DNudgeStepMm = useMemo(() => {
+    const raw = Number(params?.edit2DNudgeStepMm);
+    if (!Number.isFinite(raw) || raw <= 0) {
+      return CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MM;
+    }
+    return round1(
+      Math.max(
+        CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MIN_MM,
+        Math.min(CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MAX_MM, raw),
+      ),
+    );
+  }, [params?.edit2DNudgeStepMm]);
+
+  const edit2DNudgeStepLabel = Number.isInteger(edit2DNudgeStepMm)
+    ? `${edit2DNudgeStepMm} mm`
+    : `${edit2DNudgeStepMm.toFixed(1)} mm`;
+
   const staticEditCollision = useMemo(() => {
     if (!edit2DActive || !sheet?.parsed || !validation) return null;
     return checkEditCollisions(sheet.parsed, {
       validation,
-      maxY: params.maxY,
+      maxY: edit2DMaxY,
       maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
       minGapMm: DEFAULT_MIN_PART_GAP_MM,
       autoShiftRipCut,
     });
-  }, [edit2DActive, sheet?.parsed, validation, params.maxY, autoShiftRipCut]);
+  }, [edit2DActive, sheet?.parsed, validation, edit2DMaxY, autoShiftRipCut]);
 
   const activeEditCollision = dragBlockedBanner?.violation ?? staticEditCollision;
 
@@ -1224,7 +1247,8 @@ export const CadCanvasPanel = memo(function CadCanvasPanel({
     return () => window.removeEventListener('keydown', onKey);
   }, [contextMenu, quickEditPartInfo]);
 
-  // Phím tắt chế độ Chỉnh sửa 2D: đẩy tinh (ArrowUp=+Y, ArrowDown=-Y, ArrowRight=+X, ArrowLeft=-X),
+  // Phím tắt chế độ Chỉnh sửa 2D: đẩy tinh đồng bộ theo Bước đẩy tinh chỉnh 2D
+  // (ArrowUp=+Y, ArrowDown=-Y, ArrowRight=+X, ArrowLeft=-X),
   // Delete xóa đối tượng chọn, Esc hủy/bỏ chọn, Space giữ để kéo bản vẽ (chặn hoàn toàn trong INPUT/TEXTAREA)
   useEffect(() => {
     if (!edit2DActive) return undefined;
@@ -1272,7 +1296,7 @@ export const CadCanvasPanel = memo(function CadCanvasPanel({
       }
 
       if (selectedIds.length > 0) {
-        const step = e.shiftKey ? 10 : 1;
+        const step = e.shiftKey ? round1(edit2DNudgeStepMm * 10) : edit2DNudgeStepMm;
         if (e.key === 'ArrowUp') {
           e.preventDefault();
           onTranslateSelection?.(selectedIds, 0, step, { fromKeyboard: true });
@@ -1309,7 +1333,7 @@ export const CadCanvasPanel = memo(function CadCanvasPanel({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [edit2DActive, selectedIds, onDeleteSelection, onTranslateSelection]);
+  }, [edit2DActive, selectedIds, edit2DNudgeStepMm, onDeleteSelection, onTranslateSelection]);
 
   // Vòng lặp animation mô phỏng ở tốc độ 1x–50x (dừng tại cuối tấm, không quay về gốc)
   useEffect(() => {
@@ -2722,7 +2746,7 @@ export const CadCanvasPanel = memo(function CadCanvasPanel({
         const pivot = computeSelectionPivot(sheet.parsed, subtreeIds);
         const startPointerAngleDeg = Math.atan2(wy - pivot.y, wx - pivot.x) * (180 / Math.PI);
         const collisionContext = buildCollisionContext(validation, subtreeIds, {
-          maxY: params.maxY,
+          maxY: edit2DMaxY,
           maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
           minGapMm: DEFAULT_MIN_PART_GAP_MM,
           autoShiftRipCut,
@@ -2807,7 +2831,7 @@ export const CadCanvasPanel = memo(function CadCanvasPanel({
           const selContours = (sheet.parsed?.contours || []).filter((c) => subtreeIds.has(c.id));
           const selBounds = selContours.length > 0 ? computeSheetBounds(selContours) : null;
           const collisionContext = buildCollisionContext(validation, subtreeIds, {
-            maxY: params.maxY,
+            maxY: edit2DMaxY,
             maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
             minGapMm: DEFAULT_MIN_PART_GAP_MM,
             autoShiftRipCut,
@@ -3495,6 +3519,63 @@ export const CadCanvasPanel = memo(function CadCanvasPanel({
             )}
           </div>
 
+          <div className="edit2d-group edit2d-nudge-group" role="group" aria-label="Đẩy tinh chỉnh phôi đang chọn">
+            <button
+              type="button"
+              className="btn-secondary btn-xs btn-nudge-dir"
+              disabled={selectedIds.length === 0}
+              onClick={() =>
+                onTranslateSelection?.(selectedIds, 0, edit2DNudgeStepMm, { fromKeyboard: true })
+              }
+              title={`Đẩy lên +Y ${edit2DNudgeStepLabel} (phím mũi tên lên)`}
+              aria-label={`Đẩy lên ${edit2DNudgeStepLabel}`}
+            >
+              ↑
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs btn-nudge-dir"
+              disabled={selectedIds.length === 0}
+              onClick={() =>
+                onTranslateSelection?.(selectedIds, 0, -edit2DNudgeStepMm, { fromKeyboard: true })
+              }
+              title={`Đẩy xuống -Y ${edit2DNudgeStepLabel} (phím mũi tên xuống)`}
+              aria-label={`Đẩy xuống ${edit2DNudgeStepLabel}`}
+            >
+              ↓
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs btn-nudge-dir"
+              disabled={selectedIds.length === 0}
+              onClick={() =>
+                onTranslateSelection?.(selectedIds, -edit2DNudgeStepMm, 0, { fromKeyboard: true })
+              }
+              title={`Đẩy trái -X ${edit2DNudgeStepLabel} (phím mũi tên trái)`}
+              aria-label={`Đẩy trái ${edit2DNudgeStepLabel}`}
+            >
+              ←
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs btn-nudge-dir"
+              disabled={selectedIds.length === 0}
+              onClick={() =>
+                onTranslateSelection?.(selectedIds, edit2DNudgeStepMm, 0, { fromKeyboard: true })
+              }
+              title={`Đẩy phải +X ${edit2DNudgeStepLabel} (phím mũi tên phải)`}
+              aria-label={`Đẩy phải ${edit2DNudgeStepLabel}`}
+            >
+              →
+            </button>
+            <span
+              className="edit2d-step-pill mono"
+              title="Bước đẩy tinh chỉnh 2D (chỉnh trong Cài đặt xưởng)"
+            >
+              {edit2DNudgeStepLabel}
+            </span>
+          </div>
+
           <div className="edit2d-group">
             <button
               type="button"
@@ -4153,7 +4234,7 @@ export const CadCanvasPanel = memo(function CadCanvasPanel({
         </span>
         <span className="canvas-footer-right">
           {edit2DActive
-            ? `Lưới 100 mm · khe ≥ ${DEFAULT_MIN_PART_GAP_MM.toFixed(0)} mm · phím ↑↓←→ đẩy tinh · Ctrl+S lưu`
+            ? `Lưới 100 mm · khe ≥ ${DEFAULT_MIN_PART_GAP_MM.toFixed(0)} mm · phím ↑↓←→ đẩy ${edit2DNudgeStepLabel} · Ctrl+S lưu`
             : activeEdgeForCursor
               ? 'Đang kéo cạnh tôn thừa (khóa khe ≥ 4 mm)'
               : hoveredPartId

@@ -1123,6 +1123,12 @@ input:focus-visible {
   border: 1px solid rgba(239, 68, 68, 0.55);
 }
 
+.s-badge-fixed {
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.24);
+  border: 1px solid rgba(52, 211, 153, 0.72);
+}
+
 .s-badge-pending {
   color: #93c5fd;
   background: rgba(47, 129, 247, 0.18);
@@ -1604,6 +1610,75 @@ input:focus-visible {
   color: #bfdbfe;
   font-weight: 600;
   white-space: nowrap;
+}
+
+.edit2d-nudge-group {
+  gap: 3px;
+}
+
+.btn-nudge-dir {
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.edit2d-step-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #93c5fd;
+  background: rgba(30, 58, 138, 0.36);
+  border: 1px solid rgba(96, 165, 250, 0.42);
+  border-radius: 4px;
+  padding: 2px 5px;
+  white-space: nowrap;
+}
+
+.tab-status-pill-fixed {
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.24);
+  border: 1px solid rgba(52, 211, 153, 0.65);
+}
+
+.y-autofix-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.y-autofix-box-ok {
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  color: #d1fae5;
+}
+
+.y-autofix-box-danger {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.48);
+  color: #fee2e2;
+}
+
+.y-autofix-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.y-autofix-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .edit2d-angle-box {
@@ -3224,6 +3299,19 @@ input:focus-visible {
   .edit2d-toolbar-single .btn-xs {
     padding: 3px 5px;
     font-size: 10.5px;
+  }
+
+  .edit2d-toolbar-single .btn-nudge-dir {
+    width: 22px;
+    min-width: 22px;
+    height: 22px;
+    padding: 0;
+    font-size: 11px;
+  }
+
+  .edit2d-toolbar-single .edit2d-step-pill {
+    padding: 1px 4px;
+    font-size: 10px;
   }
 
   .edit2d-toolbar-single .edit2d-angle-input {

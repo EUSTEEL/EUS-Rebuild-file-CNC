@@ -27,12 +27,18 @@ export const DEFAULT_WORKSHOP_SETTINGS = Object.freeze({
     CNC_GUARDRAILS.BRIDGE_CUT_DEFAULTS.SKELETON_BRIDGE_MAX_DISTANCE_MM,
   splitHalfMinSavingPerPierceMm: CNC_GUARDRAILS.SPLIT_HALF_MIN_SAVING_PER_PIERCE_MM,
   autoPilotUnsafeMinGainPct: CNC_GUARDRAILS.AUTO_PILOT_DEFAULTS.UNSAFE_MIN_EXTRA_GAIN_PCT,
+  edit2DNudgeStepMm: CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MM,
 });
 
 function toSafeNumber(value, fallback, minVal, maxVal) {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(minVal, Math.min(maxVal, n));
+}
+
+function roundStep1(value) {
+  const r = Math.round(value * 10) / 10;
+  return Object.is(r, -0) ? 0 : r;
 }
 
 export function sanitizeWorkshopSettings(raw = {}) {
@@ -136,6 +142,14 @@ export function sanitizeWorkshopSettings(raw = {}) {
       DEFAULT_WORKSHOP_SETTINGS.autoPilotUnsafeMinGainPct,
       0,
       30,
+    ),
+    edit2DNudgeStepMm: roundStep1(
+      toSafeNumber(
+        src.edit2DNudgeStepMm,
+        DEFAULT_WORKSHOP_SETTINGS.edit2DNudgeStepMm,
+        CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MIN_MM,
+        CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MAX_MM,
+      ),
     ),
   };
 }

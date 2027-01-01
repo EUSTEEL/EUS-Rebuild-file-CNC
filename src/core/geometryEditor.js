@@ -6,6 +6,7 @@ import {
   distancePointToContourExact,
   identifyRipCut,
   isPointInPolygon,
+  resolveMaxAllowedPartY,
   sampleContourPoints,
   validateSheet,
 } from './sheetValidator.js';
@@ -1827,3 +1828,378 @@ export function hasProgramGeometryChanged(originalProgram, currentProgram) {
   }
   return false;
 }
+
+// ============================================================================
+// TỰ ĐỘNG KÉO SỬA LỖI VƯỢT KHỔ Y KHI NẠP TỆP GỐC & ĐẨY TINH THEO BƯỚC 2D
+// ============================================================================
+
+/**
+ * Xác định biên trên trục Y hợp lệ cho chế độ Chỉnh sửa 2D:
+ * - Tấm gốc có vượt khổ Y đã tự fix (hoặc cần chỉnh lọt khổ): cho phép tới 1202.0 mm (maxY + 2.0 mm).
+ * - Tấm thường: giữ nguyên khổ chuẩn maxY (1200.0 mm).
+ */
+export function resolveEdit2DMaxY(standardMaxY = CNC_GUARDRAILS.DEFAULT_MAX_Y_MM, yAutoFix = null) {
+  if (yAutoFix?.originalOverflow) {
+    return resolveMaxAllowedPartY(standardMaxY);
+  }
+  return standardMaxY;
+}
+
+/**
+ * Tự động kéo sửa lỗi Vượt khổ Y khi nạp tệp gốc (KHÔNG chạy trên *_Rebuild.CNC):
+ * - Chỉ kích hoạt khi phôi gốc (trừ đường cắt đứt cuối tấm) có maxY > 1200.0 mm.
+ * - Nếu tổng bề rộng phôi (maxY - minY) <= 1200.0 mm:
+ *   dịch toàn bộ chi tiết, lỗ, nét chia theo -Y một lượng
+ *   shiftY = -round1(Math.min(maxY - 1200.0, Math.max(0, minY - 2.0)))
+ *   sao cho sau kéo minY >= 2.0 mm và maxY <= 1202.0 mm, giữ metadata yAutoFix.
+ * - Ngược lại đánh dấu cannotAutoFix = true và giữ nguyên chương trình gốc.
+ */
+export function autoFixYOverflowOnProgram(program, options = {}) {
+  if (options.isRebuiltFile || !program || !Array.isArray(program.contours) || program.contours.length === 0) {
+    return {
+      program,
+      applied: false,
+      fixed: false,
+      cannotAutoFix: false,
+      yAutoFix: null,
+    };
+  }
+
+  const cfg = CNC_GUARDRAILS.Y_OVERFLOW_AUTOFIX;
+  const standardMaxY = Number.isFinite(options.maxY) ? round1(options.maxY) : cfg.STANDARD_MAX_Y_MM;
+  const minBottomMargin = Number.isFinite(options.minBottomMarginMm)
+    ? round1(options.minBottomMarginMm)
+    : cfg.MIN_BOTTOM_MARGIN_MM;
+  const maxAllowedY = resolveMaxAllowedPartY(standardMaxY, options);
+
+  const validation =
+    options.validation ??
+    validateSheet(program, {
+      maxY: standardMaxY,
+      maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+      excludeRipCutFromYCheck: true,
+    });
+  const ripCutId = validation.ripCut?.id ?? identifyRipCut(program.contours)?.id ?? null;
+  const nonRipContours = program.contours.filter((c) => c.id !== ripCutId);
+
+  if (nonRipContours.length === 0) {
+    return {
+      program,
+      applied: false,
+      fixed: false,
+      cannotAutoFix: false,
+      yAutoFix: null,
+    };
+  }
+
+  const beforeBounds = computeSheetBounds(nonRipContours);
+  if (beforeBounds.maxY <= standardMaxY + 1e-4) {
+    return {
+      program,
+      applied: false,
+      fixed: false,
+      cannotAutoFix: false,
+      yAutoFix: null,
+    };
+  }
+
+  const beforeMinY = round1(beforeBounds.minY);
+  const beforeMaxY = round1(beforeBounds.maxY);
+  const spanY = round1(beforeBounds.maxY - beforeBounds.minY);
+
+  if (beforeBounds.maxY - beforeBounds.minY > standardMaxY + 1e-4) {
+    const yAutoFix = {
+      originalOverflow: true,
+      fixed: false,
+      cannotAutoFix: true,
+      shiftY: 0,
+      beforeMinY,
+      beforeMaxY,
+      afterMinY: beforeMinY,
+      afterMaxY: beforeMaxY,
+      spanY,
+      standardMaxY,
+      minBottomMargin,
+      maxAllowedY,
+    };
+    return {
+      program,
+      applied: false,
+      fixed: false,
+      cannotAutoFix: true,
+      yAutoFix,
+    };
+  }
+
+  const rawShiftMag = Math.min(
+    beforeBounds.maxY - standardMaxY,
+    Math.max(0, beforeBounds.minY - minBottomMargin),
+  );
+  const shiftMag = round1(rawShiftMag);
+  const shiftY = shiftMag > 0 ? -shiftMag : 0;
+
+  const nextContours =
+    shiftY !== 0
+      ? program.contours.map((contour) =>
+          contour.id === ripCutId
+            ? cloneContour(contour)
+            : transformContourRigid(contour, { dx: 0, dy: shiftY, angleDeg: 0, roundCoords: true }),
+        )
+      : program.contours.map(cloneContour);
+
+  const afterNonRip = nextContours.filter((c) => c.id !== ripCutId);
+  const afterBounds = computeSheetBounds(afterNonRip);
+  const afterMinY = round1(afterBounds.minY);
+  const afterMaxY = round1(afterBounds.maxY);
+  const fitsAfter = afterMinY >= minBottomMargin - 0.05 && afterMaxY <= maxAllowedY + 0.05;
+
+  if (!fitsAfter) {
+    const yAutoFix = {
+      originalOverflow: true,
+      fixed: false,
+      cannotAutoFix: true,
+      shiftY: 0,
+      beforeMinY,
+      beforeMaxY,
+      afterMinY: beforeMinY,
+      afterMaxY: beforeMaxY,
+      spanY,
+      standardMaxY,
+      minBottomMargin,
+      maxAllowedY,
+    };
+    return {
+      program,
+      applied: false,
+      fixed: false,
+      cannotAutoFix: true,
+      yAutoFix,
+    };
+  }
+
+  const nextProgram =
+    shiftY !== 0
+      ? {
+          ...program,
+          contours: nextContours,
+        }
+      : program;
+
+  const yAutoFix = {
+    originalOverflow: true,
+    fixed: true,
+    cannotAutoFix: false,
+    shiftY,
+    beforeMinY,
+    beforeMaxY,
+    afterMinY,
+    afterMaxY,
+    spanY,
+    standardMaxY,
+    minBottomMargin,
+    maxAllowedY,
+  };
+
+  return {
+    program: nextProgram,
+    applied: shiftY !== 0,
+    fixed: true,
+    cannotAutoFix: false,
+    yAutoFix,
+  };
+}
+
+/**
+ * Đánh giá trạng thái vượt khổ Y hiện tại của 1 tấm (kết hợp metadata tự fix & kết quả chỉnh sửa 2D mới nhất):
+ * - Tấm đã tự fix và vẫn nằm trong [2.0 .. 1202.0]: hiện nhãn "Vượt khổ Y" + "Đã Fix", nằm trong chip Cảnh báo, CHO PHÉP lưu đè.
+ * - Tấm không thể tự fix hoặc sau chỉnh sửa 2D vượt > 1202.0 / < 2.0: giữ nhãn đỏ "Vượt khổ Y" (không có "Đã Fix"), CHẶN CỨNG lưu đè.
+ */
+export function evaluateSheetYOverflowStatus(sheetLike, options = {}) {
+  const cfg = CNC_GUARDRAILS.Y_OVERFLOW_AUTOFIX;
+  const standardMaxY = Number.isFinite(options.maxY)
+    ? round1(options.maxY)
+    : sheetLike?.validation?.limits?.maxY ?? cfg.STANDARD_MAX_Y_MM;
+  const minBottomMargin = cfg.MIN_BOTTOM_MARGIN_MM;
+  const maxAllowedY = resolveMaxAllowedPartY(standardMaxY, options);
+
+  if (!sheetLike || sheetLike.isRebuiltFile || !sheetLike.validation) {
+    return {
+      originallyOverY: false,
+      isFixed: false,
+      isBlocking: false,
+      showOverYBadge: false,
+      showFixedBadge: false,
+      inWarnFilter: false,
+      currentMinY: 0,
+      currentMaxY: 0,
+      minBottomMargin,
+      standardMaxY,
+      maxAllowedY,
+    };
+  }
+
+  const pb = sheetLike.validation.partsBounds ?? { minY: 0, maxY: 0 };
+  const currentMinY = round1(pb.minY);
+  const currentMaxY = round1(pb.maxY);
+  const hasOriginalOverflow = Boolean(sheetLike.yAutoFix?.originalOverflow);
+
+  if (hasOriginalOverflow) {
+    const fitsNow = currentMinY >= minBottomMargin - 0.05 && currentMaxY <= maxAllowedY + 0.05;
+    return {
+      originallyOverY: true,
+      isFixed: fitsNow,
+      isBlocking: !fitsNow,
+      showOverYBadge: true,
+      showFixedBadge: fitsNow,
+      inWarnFilter: true,
+      currentMinY,
+      currentMaxY,
+      minBottomMargin,
+      standardMaxY,
+      maxAllowedY,
+    };
+  }
+
+  const currentOverY =
+    Boolean(sheetLike.validation.exceedsMaxY) ||
+    currentMaxY > maxAllowedY + 0.05 ||
+    currentMinY < -0.5;
+
+  return {
+    originallyOverY: false,
+    isFixed: false,
+    isBlocking: currentOverY,
+    showOverYBadge: currentOverY,
+    showFixedBadge: false,
+    inWarnFilter: currentOverY,
+    currentMinY,
+    currentMaxY,
+    minBottomMargin,
+    standardMaxY,
+    maxAllowedY,
+  };
+}
+
+/**
+ * Lọc danh sách các tấm đang bị vượt khổ Y chưa xử lý được và phải chặn thao tác Lưu đè thư mục.
+ */
+export function findBlockingYOverflowSheets(sheets, options = {}) {
+  if (!Array.isArray(sheets) || sheets.length === 0) return [];
+  const blocked = [];
+  for (const s of sheets) {
+    if (!s || s.isRebuiltFile) continue;
+    const status = s.yOverflowStatus ?? evaluateSheetYOverflowStatus(s, options);
+    if (status.isBlocking) {
+      blocked.push(s);
+    }
+  }
+  return blocked;
+}
+
+/**
+ * Tạo câu thông báo tiếng Việt xưởng (không ký tự "/" "_") khi chặn Lưu đè thư mục do tấm vượt khổ Y.
+ */
+export function buildOverwriteBlockedYMessage(blockingSheets, options = {}) {
+  const cfg = CNC_GUARDRAILS.Y_OVERFLOW_AUTOFIX;
+  const standardMaxY = Number.isFinite(options.maxY) ? round1(options.maxY) : cfg.STANDARD_MAX_Y_MM;
+  const maxAllowedY = resolveMaxAllowedPartY(standardMaxY, options);
+  const names = (blockingSheets || []).map((s) => s?.name || 'Không tên').join(', ');
+  return `Không thể lưu đè thư mục: còn ${blockingSheets.length} tấm vượt khổ Y chưa xử lý được (${names}). Vui lòng vào Chỉnh sửa 2D kéo cho lọt khổ (Y từ ${cfg.MIN_BOTTOM_MARGIN_MM.toFixed(1)} đến ${maxAllowedY.toFixed(1)} mm) hoặc bỏ tấm đó trước khi lưu đè.`;
+}
+
+/**
+ * Đẩy tinh chỉnh cụm chi tiết đang chọn đúng 1 bước theo hệ trục máy Bodor:
+ * up = +Y, down = -Y, right = +X, left = -X; luôn tuân thủ khóa va chạm cứng 2.0 mm.
+ */
+export function nudgeProgramSelectionByStep(
+  program,
+  validation,
+  selectedIds,
+  direction,
+  stepMm = CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MM,
+  options = {},
+) {
+  const rawStep = Number(stepMm);
+  const step = Number.isFinite(rawStep) && rawStep > 0
+    ? round1(
+        Math.max(
+          CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MIN_MM,
+          Math.min(CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MAX_MM, rawStep),
+        ),
+      )
+    : CNC_GUARDRAILS.EDIT_2D_DEFAULTS.NUDGE_STEP_MM;
+
+  let dx = 0;
+  let dy = 0;
+  if (direction === 'up') dy = step;
+  else if (direction === 'down') dy = -step;
+  else if (direction === 'right') dx = step;
+  else if (direction === 'left') dx = -step;
+  else {
+    return {
+      program,
+      moved: false,
+      appliedDelta: { x: 0, y: 0 },
+      isBlocked: false,
+      violation: null,
+      movedContourIds: [],
+    };
+  }
+
+  const subtreeIds = collectSubtreeContourIds(validation, selectedIds);
+  if (subtreeIds.size === 0) {
+    return {
+      program,
+      moved: false,
+      appliedDelta: { x: 0, y: 0 },
+      isBlocked: false,
+      violation: null,
+      movedContourIds: [],
+    };
+  }
+
+  const collisionCtx =
+    options.collisionContext ??
+    buildCollisionContext(validation, subtreeIds, {
+      maxY: options.maxY ?? CNC_GUARDRAILS.DEFAULT_MAX_Y_MM,
+      maxX: options.maxX ?? CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
+      minGapMm: options.minGapMm ?? DEFAULT_MIN_PART_GAP_MM,
+      autoShiftRipCut: Boolean(options.autoShiftRipCut),
+    });
+
+  const constrained = resolveConstrainedTranslation(
+    collisionCtx,
+    { x: 0, y: 0 },
+    { x: dx, y: dy },
+  );
+
+  const effDx = constrained.appliedDelta.x;
+  const effDy = constrained.appliedDelta.y;
+  if (Math.abs(effDx) < 0.05 && Math.abs(effDy) < 0.05) {
+    return {
+      program,
+      moved: false,
+      appliedDelta: { x: 0, y: 0 },
+      isBlocked: true,
+      violation: constrained.violation,
+      movedContourIds: [],
+    };
+  }
+
+  const res = translateProgramContours(program, validation, selectedIds, effDx, effDy);
+  let finalProgram = res.program;
+  if (options.autoShiftRipCut) {
+    const ripShift = applyAutoShiftRipCutIfNeeded(finalProgram, validation?.ripCut?.id ?? null);
+    finalProgram = ripShift.program;
+  }
+
+  return {
+    program: finalProgram,
+    moved: res.movedContourIds.length > 0,
+    appliedDelta: { x: effDx, y: effDy },
+    isBlocked: constrained.isBlocked,
+    violation: constrained.violation,
+    movedContourIds: res.movedContourIds,
+  };
+}
+

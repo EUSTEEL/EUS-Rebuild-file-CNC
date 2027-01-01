@@ -6,8 +6,10 @@ import {
   REMNANT_MODES,
   adjustRipCut,
   applyAutoShiftRipCutIfNeeded,
+  autoFixYOverflowOnProgram,
   autoPilotOptimizeSheet,
   buildCollisionContext,
+  buildOverwriteBlockedYMessage,
   checkDragCollisions,
   checkRotateCollisions,
   cloneProgram,
@@ -19,6 +21,8 @@ import {
   computeTier1RemnantPlan,
   deleteProgramContours,
   detectSmallPartIds,
+  evaluateSheetYOverflowStatus,
+  findBlockingYOverflowSheets,
   generateSeYoungCnc,
   getDeletableCamductStrayIds,
   hasProgramGeometryChanged,
@@ -27,6 +31,7 @@ import {
   resolveActiveBridgePartIds,
   resolveActiveMicroJointIds,
   resolveConstrainedTranslation,
+  resolveEdit2DMaxY,
   rotateProgramContours,
   scheduleSynchronizedCycle,
   translateProgramContours,
@@ -136,8 +141,8 @@ function getCachedSeYoungCnc(program) {
   return text;
 }
 
-function buildValidationCacheKey(params, isRebuiltFile) {
-  return `${params.maxY}|${params.actualSheetWidthMm}|${params.edgeSeekOffsetY}|${params.overcutMm}|${params.clampYToZero ? 1 : 0}|${isRebuiltFile ? 1 : 0}`;
+function buildValidationCacheKey(params, isRebuiltFile, allowFixedYOverflow = false) {
+  return `${params.maxY}|${params.actualSheetWidthMm}|${params.edgeSeekOffsetY}|${params.overcutMm}|${params.clampYToZero ? 1 : 0}|${isRebuiltFile ? 1 : 0}|${allowFixedYOverflow ? 1 : 0}`;
 }
 
 function buildAdjustedCacheKey(params) {
@@ -771,18 +776,34 @@ export function App() {
       const key = (file.name || '').trim().toLowerCase();
       const existing = existingMap.get(key);
       const isRebuiltFile = Boolean(file.isRebuiltFile || isRebuiltCncFilename(file.name));
-      const parsed = parseSeYoungCnc(file.rawText);
+      const originalParsed = parseSeYoungCnc(file.rawText);
+      const autoFixRes = isRebuiltFile
+        ? { program: originalParsed, applied: false, fixed: false, cannotAutoFix: false, yAutoFix: null }
+        : autoFixYOverflowOnProgram(originalParsed, {
+            maxY: params.maxY,
+            isRebuiltFile,
+          });
+      const effectiveParsed = autoFixRes.program;
+      const yAutoFix = autoFixRes.yAutoFix;
+      const allowFixedYOverflow = Boolean(!isRebuiltFile && yAutoFix?.originalOverflow);
       const val = validateSheet(
-        parsed,
-        buildSheetValidationOptions(params, { isRebuiltFile }),
+        effectiveParsed,
+        buildSheetValidationOptions(params, { isRebuiltFile, allowFixedYOverflow }),
+      );
+      const yOverflowStatus = evaluateSheetYOverflowStatus(
+        { isRebuiltFile, validation: val, yAutoFix },
+        { maxY: params.maxY },
       );
       const alreadyOptimized = Boolean(file.alreadyOptimized || isRebuiltFile);
       return {
         id: existing ? existing.id : `sheet-${sheetSeq++}`,
         name: file.name,
         rawText: file.rawText,
-        originalParsed: parsed,
-        parsed,
+        originalParsed,
+        baseParsed: effectiveParsed,
+        parsed: effectiveParsed,
+        yAutoFix,
+        yOverflowStatus,
         isRebuiltFile,
         alreadyOptimized,
         validation: val,
@@ -800,20 +821,26 @@ export function App() {
           name: item.name,
           rawText: item.rawText,
           originalParsed: item.originalParsed,
+          baseParsed: item.baseParsed,
           parsed: item.parsed,
+          yAutoFix: item.yAutoFix,
           isRebuiltFile: item.isRebuiltFile,
           alreadyOptimized: item.alreadyOptimized,
         };
         nextRaw.push(entry);
         nextConfigs[item.id] = item.initialConfig;
+        const allowFixedYOverflow = Boolean(!item.isRebuiltFile && item.yAutoFix?.originalOverflow);
         sheetCacheRef.current.set(item.id, {
           valParsed: item.parsed,
           valOrigParsed: item.originalParsed,
-          valKey: buildValidationCacheKey(params, Boolean(item.isRebuiltFile)),
+          valBaseParsed: item.baseParsed,
+          valYAutoFix: item.yAutoFix,
+          valKey: buildValidationCacheKey(params, Boolean(item.isRebuiltFile), allowFixedYOverflow),
           sheetWithValidation: {
             ...entry,
             hasGeometryEdits: false,
             validation: item.validation,
+            yOverflowStatus: item.yOverflowStatus,
           },
         });
       }
@@ -842,18 +869,24 @@ export function App() {
         name: item.name,
         rawText: item.rawText,
         originalParsed: item.originalParsed,
+        baseParsed: item.baseParsed,
         parsed: item.parsed,
+        yAutoFix: item.yAutoFix,
         isRebuiltFile: item.isRebuiltFile,
         alreadyOptimized: item.alreadyOptimized,
       };
+      const allowFixedYOverflow = Boolean(!item.isRebuiltFile && item.yAutoFix?.originalOverflow);
       sheetCacheRef.current.set(item.id, {
         valParsed: item.parsed,
         valOrigParsed: item.originalParsed,
-        valKey: buildValidationCacheKey(params, Boolean(item.isRebuiltFile)),
+        valBaseParsed: item.baseParsed,
+        valYAutoFix: item.yAutoFix,
+        valKey: buildValidationCacheKey(params, Boolean(item.isRebuiltFile), allowFixedYOverflow),
         sheetWithValidation: {
           ...entry,
           hasGeometryEdits: false,
           validation: item.validation,
+          yOverflowStatus: item.yOverflowStatus,
         },
       });
     }
@@ -868,7 +901,9 @@ export function App() {
           name: item.name,
           rawText: item.rawText,
           originalParsed: item.originalParsed,
+          baseParsed: item.baseParsed,
           parsed: item.parsed,
+          yAutoFix: item.yAutoFix,
           isRebuiltFile: item.isRebuiltFile,
           alreadyOptimized: item.alreadyOptimized,
         };
@@ -1341,12 +1376,16 @@ export function App() {
     const cache = sheetCacheRef.current;
     return rawSheets.map((s) => {
       const isRebuiltFile = Boolean(s.isRebuiltFile);
-      const valKey = buildValidationCacheKey(params, isRebuiltFile);
+      const allowFixedYOverflow = Boolean(!isRebuiltFile && s.yAutoFix?.originalOverflow);
+      const valKey = buildValidationCacheKey(params, isRebuiltFile, allowFixedYOverflow);
+      const baseRef = s.baseParsed ?? s.originalParsed;
       let bucket = cache.get(s.id);
       if (
         bucket &&
         bucket.valParsed === s.parsed &&
         bucket.valOrigParsed === s.originalParsed &&
+        bucket.valBaseParsed === baseRef &&
+        bucket.valYAutoFix === s.yAutoFix &&
         bucket.valKey === valKey &&
         bucket.sheetWithValidation &&
         bucket.sheetWithValidation.name === s.name &&
@@ -1355,12 +1394,17 @@ export function App() {
       ) {
         return bucket.sheetWithValidation;
       }
+      const nextVal = validateSheet(
+        s.parsed,
+        buildSheetValidationOptions(params, { isRebuiltFile, allowFixedYOverflow }),
+      );
       const nextSheet = {
         ...s,
-        hasGeometryEdits: hasProgramGeometryChanged(s.originalParsed, s.parsed),
-        validation: validateSheet(
-          s.parsed,
-          buildSheetValidationOptions(params, { isRebuiltFile }),
+        hasGeometryEdits: hasProgramGeometryChanged(baseRef, s.parsed),
+        validation: nextVal,
+        yOverflowStatus: evaluateSheetYOverflowStatus(
+          { isRebuiltFile, validation: nextVal, yAutoFix: s.yAutoFix },
+          { maxY: params.maxY },
         ),
       };
       if (!bucket) {
@@ -1369,6 +1413,8 @@ export function App() {
       }
       bucket.valParsed = s.parsed;
       bucket.valOrigParsed = s.originalParsed;
+      bucket.valBaseParsed = baseRef;
+      bucket.valYAutoFix = s.yAutoFix;
       bucket.valKey = valKey;
       bucket.sheetWithValidation = nextSheet;
       return nextSheet;
@@ -1935,10 +1981,18 @@ export function App() {
   // Dữ liệu bản nháp 60 FPS cho chế độ Chỉnh sửa 2D
   const draftValidation = useMemo(() => {
     if (!isDraftActive || !edit2DDraft?.parsed) return null;
-    return validateSheet(edit2DDraft.parsed, buildSheetValidationOptions(params));
+    const allowFixedYOverflow = Boolean(
+      !selectedSheet?.isRebuiltFile && selectedSheet?.yAutoFix?.originalOverflow,
+    );
+    return validateSheet(
+      edit2DDraft.parsed,
+      buildSheetValidationOptions(params, { allowFixedYOverflow }),
+    );
   }, [
     isDraftActive,
     edit2DDraft?.parsed,
+    selectedSheet?.isRebuiltFile,
+    selectedSheet?.yAutoFix,
     params.maxY,
     params.actualSheetWidthMm,
     params.edgeSeekOffsetY,
@@ -2052,13 +2106,22 @@ export function App() {
 
   const canvasSheet = useMemo(() => {
     if (!isDraftActive || !selectedSheet || !draftValidation) return selectedSheet;
+    const baseRef = selectedSheet.baseParsed ?? selectedSheet.originalParsed;
     return {
       ...selectedSheet,
       parsed: edit2DDraft.parsed,
       validation: draftValidation,
-      hasGeometryEdits: hasProgramGeometryChanged(selectedSheet.originalParsed, edit2DDraft.parsed),
+      yOverflowStatus: evaluateSheetYOverflowStatus(
+        {
+          isRebuiltFile: selectedSheet.isRebuiltFile,
+          validation: draftValidation,
+          yAutoFix: selectedSheet.yAutoFix,
+        },
+        { maxY: params.maxY },
+      ),
+      hasGeometryEdits: hasProgramGeometryChanged(baseRef, edit2DDraft.parsed),
     };
-  }, [isDraftActive, selectedSheet, edit2DDraft, draftValidation]);
+  }, [isDraftActive, selectedSheet, edit2DDraft, draftValidation, params.maxY]);
 
   const canvasValidation = isDraftActive ? draftValidation : selectedSheet?.validation ?? null;
   const canvasRipCutInfo = isDraftActive
@@ -2500,10 +2563,11 @@ export function App() {
     const subtreeIds = collectSubtreeContourIds(workingValidation, selectedIds);
     if (subtreeIds.size === 0) return;
 
+    const edit2DMaxY = resolveEdit2DMaxY(params.maxY, selectedSheet?.yAutoFix);
     const collisionCtx =
       options.collisionContext ??
       buildCollisionContext(workingValidation, subtreeIds, {
-        maxY: params.maxY,
+        maxY: edit2DMaxY,
         maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
         minGapMm: DEFAULT_MIN_PART_GAP_MM,
         autoShiftRipCut,
@@ -2586,10 +2650,11 @@ export function App() {
     if (subtreeIds.size === 0) return;
 
     const pivot = options.pivot ?? computeSelectionPivot(workingParsed, subtreeIds);
+    const edit2DMaxY = resolveEdit2DMaxY(params.maxY, selectedSheet?.yAutoFix);
     const collisionCtx =
       options.collisionContext ??
       buildCollisionContext(workingValidation, subtreeIds, {
-        maxY: params.maxY,
+        maxY: edit2DMaxY,
         maxX: CNC_GUARDRAILS.DEFAULT_MAX_X_MM,
         minGapMm: DEFAULT_MIN_PART_GAP_MM,
         autoShiftRipCut,
@@ -2793,17 +2858,19 @@ export function App() {
   };
 
   const handleResetGeometryToOriginal = () => {
-    if (!selectedSheet || selectedSheet.isRebuiltFile || !selectedSheet.originalParsed) return;
+    if (!selectedSheet || selectedSheet.isRebuiltFile) return;
+    const resetTarget = selectedSheet.baseParsed ?? selectedSheet.originalParsed;
+    if (!resetTarget) return;
     const workingParsed = isDraftActive ? edit2DDraft.parsed : selectedSheet.parsed;
     const workingValidation = isDraftActive ? draftValidation : selectedSheet.validation;
-    if (!hasProgramGeometryChanged(selectedSheet.originalParsed, workingParsed)) return;
+    if (!hasProgramGeometryChanged(resetTarget, workingParsed)) return;
     const allPartIds = (workingValidation?.parts || []).map((p) => p.id);
     if (isDraftActive) {
-      applyDraftGeometryChange(cloneProgram(selectedSheet.originalParsed), 'Khôi phục bố trí gốc', {
+      applyDraftGeometryChange(cloneProgram(resetTarget), 'Khôi phục bố trí gốc', {
         affectedPartIds: allPartIds,
       });
     } else {
-      commitGeometryChange(cloneProgram(selectedSheet.originalParsed), 'Khôi phục bố trí gốc', {
+      commitGeometryChange(cloneProgram(resetTarget), 'Khôi phục bố trí gốc', {
         affectedPartIds: allPartIds,
       });
     }
@@ -3079,6 +3146,11 @@ export function App() {
     }
   };
 
+  const blockingYOverflowSheets = useMemo(
+    () => findBlockingYOverflowSheets(sheetsWithValidation, { maxY: params.maxY }),
+    [sheetsWithValidation, params.maxY],
+  );
+
   const handleRequestOverwriteDirectory = async () => {
     if (
       !activeDirHandle ||
@@ -3087,6 +3159,14 @@ export function App() {
       isSavingDir ||
       isSaveBlocking
     ) {
+      return;
+    }
+    const blockedYSheets = findBlockingYOverflowSheets(sheetsWithValidation, {
+      maxY: params.maxY,
+    });
+    if (blockedYSheets.length > 0) {
+      setConfirmOverwriteOpen(false);
+      setErrorMsg(buildOverwriteBlockedYMessage(blockedYSheets, { maxY: params.maxY }));
       return;
     }
     const allowDirectBackupChild = activeDirIsRootLoose;
@@ -3115,6 +3195,14 @@ export function App() {
 
   const handleConfirmOverwriteDirectory = async () => {
     if (!activeDirHandle || !sheetsWithValidation.length || isSavingDir || isSaveBlocking) return;
+    const blockedYSheets = findBlockingYOverflowSheets(sheetsWithValidation, {
+      maxY: params.maxY,
+    });
+    if (blockedYSheets.length > 0) {
+      setConfirmOverwriteOpen(false);
+      setErrorMsg(buildOverwriteBlockedYMessage(blockedYSheets, { maxY: params.maxY }));
+      return;
+    }
     const allowDirectBackupChild = activeDirIsRootLoose;
     let effectiveBackupHandle = backupRootHandle;
     if (!effectiveBackupHandle) {
@@ -3248,7 +3336,9 @@ export function App() {
               name: savedInfo.outputName,
               rawText: nextRawText,
               originalParsed: nextParsed,
+              baseParsed: nextParsed,
               parsed: nextParsed,
+              yAutoFix: null,
               isRebuiltFile: true,
               alreadyOptimized: true,
             };
@@ -3667,13 +3757,22 @@ export function App() {
           {supportsDirectoryAccess && activeDirHandle ? (
             <button
               type="button"
-              className="btn-dir-overwrite btn-header"
+              className={`btn-dir-overwrite btn-header ${
+                blockingYOverflowSheets.length > 0 ? 'btn-header-warn' : ''
+              }`}
               disabled={!canDownloadBatch || isSavingDir}
               onClick={handleRequestOverwriteDirectory}
-              title={`Sao lưu bản gốc ra ngoài (${backupTargetPathPreview}) rồi ghi đè trực tiếp vào "${activeDirectoryName}"`}
+              title={
+                blockingYOverflowSheets.length > 0
+                  ? buildOverwriteBlockedYMessage(blockingYOverflowSheets, { maxY: params.maxY })
+                  : `Sao lưu bản gốc ra ngoài (${backupTargetPathPreview}) rồi ghi đè trực tiếp vào "${activeDirectoryName}"`
+              }
             >
               <IconSave className="ui-icon-sm" />
               <span>{isSavingDir ? 'Đang lưu...' : 'Lưu đè thư mục'}</span>
+              {blockingYOverflowSheets.length > 0 ? (
+                <i className="header-dot-warn" aria-hidden="true" />
+              ) : null}
             </button>
           ) : null}
 

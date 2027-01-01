@@ -1,5 +1,10 @@
 import { memo, useMemo, useState } from 'react';
-import { CNC_GUARDRAILS, REMNANT_MODES, getDeletableCamductStrayIds } from '../core/index.js';
+import {
+  CNC_GUARDRAILS,
+  REMNANT_MODES,
+  evaluateSheetYOverflowStatus,
+  getDeletableCamductStrayIds,
+} from '../core/index.js';
 import { IconSettings, IconWarning } from './UiIcons.jsx';
 
 const COMPACT_MODE_LABELS = {
@@ -72,7 +77,16 @@ export const ParametersPanel = memo(function ParametersPanel({
     [validation, isRebuiltSheet],
   );
   const errorCount = !isRebuiltSheet ? (validation?.camductErrors?.length ?? 0) : 0;
-  const hasInspectAlert = errorCount > 0 || Boolean(validation?.exceedsMaxY);
+  const yOverflowStatus = useMemo(
+    () =>
+      sheet?.yOverflowStatus ??
+      (sheet && validation
+        ? evaluateSheetYOverflowStatus({ ...sheet, validation }, { maxY: params.maxY })
+        : null),
+    [sheet, validation, params.maxY],
+  );
+  const hasInspectAlert = errorCount > 0 || Boolean(yOverflowStatus?.isBlocking);
+  const hasFixedYAlert = !hasInspectAlert && Boolean(yOverflowStatus?.showFixedBadge);
   const activeBridgeCount = activeRow?.bridgeCount ?? 0;
 
   return (
@@ -98,10 +112,20 @@ export const ParametersPanel = memo(function ParametersPanel({
           {sheet && validation ? (
             <span
               className={`tab-status-pill ${
-                hasInspectAlert ? 'tab-status-pill-danger' : 'tab-status-pill-ok'
+                hasInspectAlert
+                  ? 'tab-status-pill-danger'
+                  : hasFixedYAlert
+                    ? 'tab-status-pill-fixed'
+                    : 'tab-status-pill-ok'
               }`}
             >
-              {errorCount > 0 ? `${errorCount} lỗi` : validation.exceedsMaxY ? 'Quá khổ' : '0 lỗi'}
+              {errorCount > 0
+                ? `${errorCount} lỗi`
+                : yOverflowStatus?.isBlocking
+                  ? 'Vượt khổ Y'
+                  : yOverflowStatus?.showFixedBadge
+                    ? 'Đã Fix'
+                    : '0 lỗi'}
             </span>
           ) : null}
         </button>
@@ -600,14 +624,74 @@ export const ParametersPanel = memo(function ParametersPanel({
 
                 <div className="summary-row">
                   <span>Trạng thái khổ Y</span>
-                  <strong className={validation.exceedsMaxY ? 'text-danger' : 'text-ok'}>
-                    {validation.exceedsMaxY ? 'Vượt khổ Y' : 'Đạt'}
-                  </strong>
+                  <div className="inline-action-pair">
+                    {yOverflowStatus?.showOverYBadge ? (
+                      <>
+                        <span className="s-badge s-badge-danger">Vượt khổ Y</span>
+                        {yOverflowStatus.showFixedBadge ? (
+                          <span className="s-badge s-badge-fixed">Đã Fix</span>
+                        ) : null}
+                      </>
+                    ) : (
+                      <strong className="text-ok">Đạt</strong>
+                    )}
+                  </div>
                 </div>
 
+                {sheet.yAutoFix?.originalOverflow && !isRebuiltSheet && (
+                  <div
+                    className={`y-autofix-box ${
+                      yOverflowStatus?.showFixedBadge ? 'y-autofix-box-ok' : 'y-autofix-box-danger'
+                    }`}
+                  >
+                    <div className="y-autofix-row mono">
+                      <span>Tệp gốc:</span>
+                      <strong>
+                        Y {sheet.yAutoFix.beforeMinY.toFixed(1)} → {sheet.yAutoFix.beforeMaxY.toFixed(1)}{' '}
+                        mm (rộng {sheet.yAutoFix.spanY.toFixed(1)} mm)
+                      </strong>
+                    </div>
+                    {sheet.yAutoFix.fixed ? (
+                      <div className="y-autofix-row mono">
+                        <span>Sau tự kéo ({sheet.yAutoFix.shiftY.toFixed(1)} mm):</span>
+                        <strong>
+                          Y {sheet.yAutoFix.afterMinY.toFixed(1)} → {sheet.yAutoFix.afterMaxY.toFixed(1)}{' '}
+                          mm
+                        </strong>
+                      </div>
+                    ) : (
+                      <p className="y-autofix-note">
+                        Tổng bề rộng phôi vượt {sheet.yAutoFix.standardMaxY} mm nên không thể tự kéo.
+                        Đang chặn Lưu đè thư mục — vui lòng mở Chỉnh sửa 2D kéo cho lọt khổ hoặc xóa
+                        tấm này.
+                      </p>
+                    )}
+                    {yOverflowStatus && !yOverflowStatus.showFixedBadge && sheet.yAutoFix.fixed && (
+                      <p className="y-autofix-note">
+                        Sau chỉnh sửa 2D hiện tại: Y {yOverflowStatus.currentMinY.toFixed(1)} →{' '}
+                        {yOverflowStatus.currentMaxY.toFixed(1)} mm (vượt vùng cho phép từ{' '}
+                        {yOverflowStatus.minBottomMargin.toFixed(1)} đến{' '}
+                        {yOverflowStatus.maxAllowedY.toFixed(1)} mm). Đang chặn Lưu đè thư mục.
+                      </p>
+                    )}
+                    {yOverflowStatus?.showFixedBadge && !sheet.yAutoFix.fixed && (
+                      <div className="y-autofix-row mono">
+                        <span>Sau chỉnh sửa 2D:</span>
+                        <strong>
+                          Y {yOverflowStatus.currentMinY.toFixed(1)} →{' '}
+                          {yOverflowStatus.currentMaxY.toFixed(1)} mm (đã lọt khổ, cho phép lưu đè)
+                        </strong>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="summary-row">
-                  <span>Rộng lớn nhất Y</span>
-                  <strong className="mono">{validation.partsBounds.maxY.toFixed(1)} mm</strong>
+                  <span>Phạm vi phôi trục Y</span>
+                  <strong className="mono">
+                    {validation.partsBounds.minY.toFixed(1)} → {validation.partsBounds.maxY.toFixed(1)}{' '}
+                    mm
+                  </strong>
                 </div>
 
                 <div className="summary-row">
@@ -688,6 +772,9 @@ export const ParametersPanel = memo(function ParametersPanel({
               </span>
               <span>
                 Tự tắt an toàn: <strong>≥ {params.autoPilotUnsafeMinGainPct}%</strong>
+              </span>
+              <span>
+                Bước đẩy 2D: <strong>{params.edit2DNudgeStepMm} mm</strong>
               </span>
             </div>
           </section>

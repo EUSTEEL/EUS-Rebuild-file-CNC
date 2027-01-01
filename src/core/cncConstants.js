@@ -161,10 +161,20 @@ export const CNC_GUARDRAILS = Object.freeze({
     TOP_STRIP_GAP_AVOID_MM: 30,
     TOP_STRIP_MAJORITY_COL_RATIO: 0.7,
   }),
+  /** Tự động kéo sửa lỗi Vượt khổ Y khi nạp tệp gốc (kéo -Y giữ mép dưới >= 2.0 mm, tối đa <= 1202.0 mm). */
+  Y_OVERFLOW_AUTOFIX: Object.freeze({
+    MIN_BOTTOM_MARGIN_MM: 2.0,
+    MAX_ALLOWED_Y_MM: 1202.0,
+    STANDARD_MAX_Y_MM: 1200.0,
+  }),
   /** Thông số mặc định cho chế độ Chỉnh sửa 2D trực tiếp (mm). */
   EDIT_2D_DEFAULTS: Object.freeze({
     /** Khe hở tối thiểu giữa các phôi khi kéo/xoay/kiểm tra va chạm Chỉnh sửa 2D (tránh báo đỏ oan tấm CAMduct xếp khe 2–3 mm). */
     MIN_PART_GAP_MM: 2.0,
+    /** Bước đẩy tinh chỉnh mặc định (mm) và phạm vi hợp lệ trong Cài đặt xưởng. */
+    NUDGE_STEP_MM: 1,
+    NUDGE_STEP_MIN_MM: 0.1,
+    NUDGE_STEP_MAX_MM: 50,
   }),
   /** Khóa điểm hạ tia đầu tiên bám gần gốc máy (0,0), phá vỡ bất đẳng thức tam giác & cấm kéo sang cuối phôi dài để nối cầu. */
   FIRST_PIERCE_ORIGIN_GUARD: Object.freeze({
